@@ -16,29 +16,52 @@ import { Preview } from "./preview";
 import { itemPath } from "./hierarchy";
 import { Transfers, resume } from "./transfers";
 import { TransferContext, type Intent } from "./transfer-actions";
+import { Temporary } from "./guest";
+import { Pending } from "./guest-panel";
+import { recoverGuest, signIn } from "./guest-sync";
 import "./style.css";
 
-function Login({ enter }: { enter: (i: Identity) => void }) {
+function Login({
+  enter,
+  dialog,
+}: {
+  enter: (i: Identity) => void;
+  dialog?: boolean;
+}) {
+  const [waiting, wait] = useState(false);
   const [error, setError] = useState("");
   return (
-    <main className="login">
+    <main className={dialog ? "guest-login" : "login"}>
       <div className="brand">✳ Outline</div>
-      <h1>Welcome back</h1>
+      {!dialog && <h1>Welcome back</h1>}
       <form
         onSubmit={async (e) => {
           e.preventDefault();
+          if (waiting) return;
+          wait(true);
           try {
             const form = new FormData(e.currentTarget);
-            await request("/login", undefined, Object.fromEntries(form));
-            const i = await request<Identity>("/me");
+            const i = await signIn(async (captureAttempt) => {
+              const result = await request<{ accountId: string }>(
+                "/login",
+                undefined,
+                { ...Object.fromEntries(form), captureAttempt },
+              );
+              return request<Identity>("/me", result.accountId);
+            });
             await quarantine(i).catch(() => {});
             await remember(i).catch(() => {});
-            channel.postMessage({ changed: i.accountId });
+            if (dialog || location.pathname === "/login")
+              window.history.replaceState(null, "", "/");
             enter(i);
-          } catch {
+          } catch (e) {
             setError(
-              "Couldn’t sign in. Check your connection and credentials.",
+              e instanceof DOMException && e.name === "TimeoutError"
+                ? "Finish saving temporary edits in the other tab, then try again."
+                : "Couldn’t sign in. Check your connection and credentials.",
             );
+          } finally {
+            wait(false);
           }
         }}
       >
@@ -64,7 +87,14 @@ function Login({ enter }: { enter: (i: Identity) => void }) {
           Use a trusted browser. Workspace content stays readable here offline.
           Changes on this device can be lost if you clear browser storage.
         </p>
-        <button className="primary">Sign in</button>
+        <button disabled={waiting} className="primary">
+          Sign in
+        </button>
+        {!dialog && (
+          <p>
+            <a href="/">Write without signing in</a>
+          </p>
+        )}
         <p role="alert">{error}</p>
       </form>
     </main>
@@ -269,6 +299,7 @@ function Workspace({
           set={setTransfer}
         />
       )}
+      <Pending key={me.accountId} me={me} sync={sync} />
       <header>
         <strong className="brand">✳ Outline</strong>
         <select
@@ -378,8 +409,10 @@ function Workspace({
 function App() {
   const [me, setMe] = useState<Identity | null>();
   const [ready, setReady] = useState(false);
+  const [guest, allowGuest] = useState(false);
 
   function update(i?: Identity) {
+    allowGuest(false);
     setMe(i ?? null);
     void remember(i, me?.accountId).catch(() => {});
   }
@@ -400,18 +433,36 @@ function App() {
       }
       try {
         const verified = await request<Identity>("/me");
+        await recoverGuest(verified).catch(() => {});
         await quarantine(verified).catch(() => {});
         update(verified);
       } catch (e) {
         if (e instanceof HttpError && e.status === 401) {
+          allowGuest(
+            !last &&
+              (location.pathname === "/" ||
+                location.pathname.startsWith("/w/guest")),
+          );
           setMe(null);
           if (last) void remember(undefined, last.accountId).catch(() => {});
-        } else setMe(last ?? null);
+        } else {
+          allowGuest(
+            !last &&
+              (location.pathname === "/" ||
+                location.pathname.startsWith("/w/guest")),
+          );
+          setMe(last ?? null);
+        }
       }
     })();
   }, []);
   if (me === undefined) return <main>Opening Outline…</main>;
-  if (!me) return <Login enter={setMe} />;
+  if (!me)
+    return guest ? (
+      <Temporary login={<Login enter={update} dialog />} offlineReady={ready} />
+    ) : (
+      <Login enter={update} />
+    );
   const space =
     me.workspaces.find((s) => s.id === location.pathname.split("/")[2]) ??
     me.workspaces[0];

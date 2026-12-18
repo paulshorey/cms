@@ -2,7 +2,7 @@
 
 **Design proposal · December 2026**
 
-**Implementation update.** The [shipped content backup scope](backups.md) supersedes the earlier product sketches below. One ZIP contains one workspace or branch. The header chooses a workspace. Item actions are fixed to that item. Account-wide packages, multiple workspace selections, history supplements, guest capture and editor handoff are outside this release. The app still requires a login. The sections below preserve the broader proposal and its original baseline for future work.
+**Implementation update.** The [shipped content backup scope](backups.md) supersedes the earlier product sketches below. One ZIP contains one workspace or branch. The header chooses a workspace. Item actions are fixed to that item. The [temporary editing guide](temporary.md) describes local editing, guest tab switching and explicit merge into an existing account. Account-wide packages, multiple workspace selections, history supplements, public signup and signed-in editor handoff remain outside this release. The sections below preserve the broader proposal and its original baseline for future work.
 
 ## Recommendation
 

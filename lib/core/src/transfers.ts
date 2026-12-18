@@ -52,7 +52,13 @@ export type Artifact = {
   size: number;
   description: Description;
 };
+export type DeviceRequest = {
+  claim: string;
+  hashes: Record<string, string>;
+};
 type BaseJob = {
+  guest: boolean;
+  request_hash: string;
   actor: string;
   id: string;
   status: TransferStatus["status"];
@@ -68,7 +74,11 @@ export type Job = BaseJob &
     | { kind: "export"; request: ExportScope; document: Artifact }
     | {
         kind: "import";
-        request: { key: string; target?: TransferStatus["target"] };
+        request: {
+          key: string;
+          device?: DeviceRequest;
+          target?: TransferStatus["target"];
+        };
         document: SourceDocument;
       }
   );
@@ -83,6 +93,35 @@ export async function getJob(db: DB, { actor, id }: JobKey, lock = false) {
   ).rows[0];
   requireThat(job);
   return job;
+}
+export async function canRegister(
+  db: DB,
+  { actor, id }: JobKey,
+  kind: Job["kind"],
+  requestHash: string,
+) {
+  await db.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [actor]);
+  const prior = (
+    await db.query(
+      "SELECT kind,request_hash FROM transfer_jobs WHERE actor=$1 AND id=$2",
+      [actor, id],
+    )
+  ).rows[0];
+  if (prior) {
+    requireThat(
+      prior.kind === kind && prior.request_hash === requestHash,
+      409,
+      "job_reused",
+    );
+    return false;
+  }
+
+  const active = await db.query(
+    `SELECT 1 FROM transfer_jobs WHERE actor=$1 AND status IN ('queued','working','ready') AND expires_at>now()`,
+    [actor],
+  );
+  requireThat(active.rows.length < 6, 429, "transfer_quota");
+  return true;
 }
 export async function register(
   db: DB,
@@ -111,28 +150,9 @@ export async function register(
             ]),
           )
           .digest("hex");
-  await db.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [actor]);
-  const prior = (
-    await db.query(
-      "SELECT kind,request_hash FROM transfer_jobs WHERE actor=$1 AND id=$2",
-      [actor, id],
-    )
-  ).rows[0];
-  if (prior) {
-    requireThat(
-      prior.kind === input.kind && prior.request_hash === requestHash,
-      409,
-      "job_reused",
-    );
-    return false;
-  }
+  if (!(await canRegister(db, key, input.kind, requestHash))) return false;
   if (input.kind === "import" && input.target)
     await access(db, actor, input.target.workspace, "editor");
-  const active = await db.query(
-    `SELECT 1 FROM transfer_jobs WHERE actor=$1 AND status IN ('queued','working','ready') AND expires_at>now()`,
-    [actor],
-  );
-  requireThat(active.rows.length < 6, 429, "transfer_quota");
   await db.query(
     "INSERT INTO transfer_jobs(actor,id,kind,status,request,digest,request_hash) VALUES($1,$2,$3,'queued',$4,$5,$6)",
     [
@@ -235,6 +255,7 @@ export async function repeated(db: DB, job: Job) {
 }
 export async function status(db: DB, key: JobKey): Promise<TransferStatus> {
   const j = await getJob(db, key);
+  requireThat(!j.guest || j.status === "complete");
   const result: TransferStatus = {
     kind: j.kind,
     id: j.id,
@@ -286,7 +307,7 @@ export async function recent(db: DB, actor: string) {
   return (
     await db.query(
       `SELECT id,kind,status,created_at "createdAt" FROM transfer_jobs WHERE actor=$1
- AND ((status IN ('queued','working','ready','failed') AND expires_at>now()) OR (kind='import' AND status='complete') OR EXISTS
+ AND (NOT guest OR status='complete') AND ((status IN ('queued','working','ready','failed') AND expires_at>now()) OR (kind='import' AND status='complete') OR EXISTS
  (SELECT 1 FROM transfer_receipts r WHERE r.actor=$1 AND r.job=transfer_jobs.id)) ORDER BY created_at DESC LIMIT 40`,
       [actor],
     )

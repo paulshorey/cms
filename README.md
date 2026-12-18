@@ -20,7 +20,11 @@ pnpm db:migrate
 pnpm dev
 ```
 
-Open [localhost](http://localhost:4380) and sign in as `paul` with the configured initial password. The migration provisions this account once. Changing its bootstrap value later leaves the existing account unchanged. Optional `pnpm db:seed` adds a three-level example to its local Personal workspace. Each invocation adds a new branch. Development builds and serves the same offline shell as production. Rebuild after source edits and close all old tabs to activate a waiting service worker.
+Open [localhost](http://localhost:4380) to type immediately in **Temporary**, or sign in as `paul` with the configured initial password. The migration provisions this account once. Changing its bootstrap value later leaves the existing account unchanged. Optional `pnpm db:seed` adds a three-level example to its local Personal workspace. Each invocation adds a new branch. Development builds and serves the same offline shell as production. Rebuild after source edits and close all old tabs to activate a waiting service worker.
+
+## Start without an account
+
+[Temporary editing](docs/temporary.md) keeps guest notes, files and relationships in this browser. Download a local backup, or sign in to choose a destination and confirm the merge. Open [sign in](http://localhost:4380/login) to go directly to the login screen.
 
 ## Views
 
@@ -44,7 +48,7 @@ Use **Backup & restore** in the header to select one workspace. Use **Backup** o
 
 ## Design plans
 
-[Portable backups, restore and guest capture](docs/portable-content.md) records the design history and future plans for guest capture and editor handoff.
+[Portable backups, restore and guest capture](docs/portable-content.md) records the design history and future plans for signed-in editor handoff.
 
 ## Development
 

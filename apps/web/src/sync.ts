@@ -154,6 +154,13 @@ export class Sync {
     this.key = account + "/" + space.id;
     this.path = "/workspaces/" + space.id;
   }
+  get guest(): boolean {
+    return false;
+  }
+  async localFile(_id: string): Promise<Blob> {
+    throw Error("No local file");
+  }
+  protectedChange = false;
   get editable() {
     return (
       this.leader &&

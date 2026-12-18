@@ -698,3 +698,85 @@ nav {
     min-width: 265px;
   }
 }
+
+.guest-banner {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1.3rem;
+  padding: 0.85rem 2vw;
+  background: #fff6de;
+  color: #563d0e;
+  border-bottom: 1px solid #ead9ac;
+  overflow-wrap: anywhere;
+  max-height: 45dvh;
+  overflow-y: auto;
+}
+.guest-banner .count {
+  font-weight: 650;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  text-decoration: underline;
+  text-underline-offset: 0.2rem;
+}
+.guest-banner p {
+  font-size: 0.9rem;
+  margin: 0.15rem 0 0;
+  color: #695326;
+}
+.guest-banner .actions {
+  margin: 0;
+}
+.guest-banner .actions button {
+  overflow-wrap: anywhere;
+}
+.temporary-menu {
+  position: relative;
+}
+.temporary-menu summary,
+.transfer summary {
+  cursor: pointer;
+  color: var(--green);
+  font-weight: 550;
+  padding: 0.5rem 0;
+}
+.temporary-menu button {
+  position: absolute;
+  z-index: 4;
+  white-space: nowrap;
+  max-width: min(240px, 90vw);
+  left: -4rem;
+  box-shadow: 0 4px 24px #21493722;
+}
+.guest-login {
+  padding: 0;
+}
+.guest-login label {
+  display: grid;
+  gap: 0.4rem;
+}
+.guest-banner[role="alert"] {
+  background: #ffebe0;
+}
+@media (max-width: 730px) {
+  .guest-banner {
+    padding: 0.6rem 1rem;
+    gap: 0.4rem;
+  }
+  .guest-banner p {
+    font-size: 0.8rem;
+    line-height: 1.3;
+  }
+  .guest-banner button {
+    font-size: 0.8rem;
+    padding: 0.4rem 0.55rem;
+  }
+  .guest-banner .actions {
+    gap: 0.3rem;
+  }
+}

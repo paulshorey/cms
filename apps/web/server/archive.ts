@@ -11,14 +11,12 @@ import {
   limits,
   check,
   InvalidTransfer,
-  features,
-  json,
-  slug,
+  archiveEntries,
+  validPath,
+  entryLimit,
   manifestSchema,
   metadataSchema,
   validateForest,
-  walk,
-  labelOf,
   summarize,
   type Forest,
   type ExportData,
@@ -30,135 +28,6 @@ import { inspect } from "./files.ts";
 
 const hash = (value: Buffer) =>
   createHash("sha256").update(value).digest("hex");
-function escape(s: string) {
-  return s
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
-function validPath(p: string) {
-  return (
-    p.length <= 160 &&
-    p
-      .split("/")
-      .every(
-        (s) =>
-          /^[a-z0-9_-]+(?:\.[a-z0-9]+)?$/.test(s) &&
-          !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/.test(s),
-      )
-  );
-}
-function readingView(forest: Forest, manifest: Manifest) {
-  const lines = [
-    `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
- <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
- <title>Outline backup</title><style>body{color:#193c32;background:#fcfcfa;font:16px/1.55 system-ui;margin:3% auto;padding:0 4%;max-width:62rem;overflow-wrap:anywhere}
- h1,h2{font-family:Georgia,serif}article{padding:1rem;border-left:1px solid #b3cec0;border-bottom:1px solid #ddd}
- a{color:#166548}pre{white-space:pre-wrap;font:inherit}img{display:block;max-width:100%;max-height:70vh}small{color:#506b61}</style>
- <h1 id="top">Outline backup</h1><p>${manifest.exportedAt} · ${manifest.counts.items} items · ${manifest.counts.files} files</p>`,
-  ];
-  lines.push(
-    "<p>Excluded — " + manifest.exclusions.map(escape).join(", ") + "</p>",
-  );
-  for (const [i, section] of forest.entries()) {
-    const dirs = manifest.workspaces[i].directories,
-      ordered = walk(section),
-      incoming = new Map<string, string[]>();
-    const labels = new Map(
-      section.nodes.map((n) => [n.ref, escape(labelOf(n))]),
-    );
-    const link = (r: string) =>
-      '<a href="#' + r + '">' + labels.get(r) + "</a>";
-    const indent = (depth: number) =>
-      ' style="margin-left:min(' + depth * 1.3 + 'rem,18%)"';
-    const level = (depth: number) =>
-      depth >= 4 ? " · Level " + (depth + 1) : "";
-    lines.push("<h2>" + escape(section.name) + "</h2><nav>");
-    for (const { node: n, depth, hidden } of ordered) {
-      for (const target of n.outgoing) {
-        const list = incoming.get(target) ?? [];
-        list.push(n.ref);
-        incoming.set(target, list);
-      }
-      lines.push(
-        "<div" +
-          indent(depth) +
-          ">" +
-          link(n.ref) +
-          "<small>" +
-          level(depth) +
-          (hidden ? " · Archived" : "") +
-          "</small></div>",
-      );
-    }
-    lines.push("</nav>");
-    for (const { node: n, depth, hidden } of ordered) {
-      const dir = dirs[n.ref];
-      lines.push(
-        '<article id="' +
-          n.ref +
-          '"' +
-          indent(depth) +
-          "><small>" +
-          (n.parent ? link(n.parent) + " / " : "") +
-          labels.get(n.ref) +
-          level(depth) +
-          (n.archived ? " · Archived" : hidden ? " · Hidden by parent" : "") +
-          "</small>",
-        "<pre>" + escape(n.body) + "</pre>",
-        [
-          n.numberValue,
-          n.dateValue,
-          n.taskStatus,
-          n.dueOn && "Due " + n.dueOn,
-          n.completedAt && "Completed " + n.completedAt,
-        ]
-          .filter(Boolean)
-          .join(" · "),
-      );
-      for (const f of n.attachments) {
-        const path = dir + "/" + f.path;
-        lines.push(
-          '<p><a href="' + path + '">' + escape(f.originalName) + "</a></p>",
-        );
-        if (f.mediaType.startsWith("image/"))
-          lines.push(
-            '<img loading="lazy" alt="' +
-              escape(f.originalName) +
-              '" src="' +
-              path +
-              '">',
-          );
-      }
-      if (n.outgoing.length || n.unresolved.length)
-        lines.push(
-          "<p>Links · " +
-            [
-              ...n.outgoing.map(link),
-              ...n.unresolved.map(() => "Outside this backup"),
-            ].join(", ") +
-            "</p>",
-        );
-      if (incoming.has(n.ref))
-        lines.push(
-          "<p>Linked from · " +
-            incoming.get(n.ref)!.map(link).join(", ") +
-            "</p>",
-        );
-      lines.push(
-        '<p><a href="' +
-          dir +
-          '/item.json">Metadata</a> · <a href="' +
-          dir +
-          '/text.md">Text</a> · ' +
-          '<a href="#top">Top</a></p></article>',
-      );
-    }
-  }
-  lines.push("</html>");
-  return lines.join("\n");
-}
 export type Bytes = (file: PortableFile) => Promise<Readable>;
 // Payload bytes are pulled only when their entry reaches the front of the ZIP stream.
 export async function writeArchive(
@@ -170,60 +39,7 @@ export async function writeArchive(
   open: Bytes,
   verified: (ref: string, digest: string) => Promise<void>,
 ) {
-  const totals = summarize(data.forest);
-  const manifest: Manifest = {
-    format: "outline-portable",
-    version: { major: 1, minor: 0 },
-    requiredFeatures: [...features],
-    scope: data.scope,
-    exportId: data.exportId,
-    exportedAt: data.exportedAt,
-    workspaces: [],
-    counts: {
-      workspaces: data.forest.length,
-      items: totals.items,
-      files: totals.files,
-      internalLinks: totals.links,
-      externalReferences: totals.outside,
-    },
-    exclusions: data.exclusions,
-  };
-  const entries = new Map<string, Buffer | PortableFile>();
-  for (const { nodes, ...section } of data.forest) {
-    const directories: Record<string, string> = {};
-    manifest.workspaces.push({ ...section, directories });
-    const folder = section.ref + "-" + slug(section.name);
-    for (const { node: n } of walk({ ...section, nodes })) {
-      const { body, ...metadata } = n;
-      const proposed =
-        (n.parent ? directories[n.parent] : folder) +
-        "/" +
-        n.order.padStart(3, "0") +
-        "-" +
-        slug(labelOf(n)) +
-        "--" +
-        n.ref;
-      const dir = (directories[n.ref] =
-        proposed.length <= 110 ? proposed : folder + "/deep/" + n.ref);
-      entries.set(dir + "/text.md", Buffer.from(body));
-      entries.set(dir + "/item.json", Buffer.from(json(metadata)));
-      for (const f of n.attachments) entries.set(dir + "/" + f.path, f);
-    }
-  }
-  check(manifestSchema.safeParse(manifest).success, "backup_limit");
-  entries.set("manifest.json", Buffer.from(json(manifest)));
-  entries.set("index.html", Buffer.from(readingView(data.forest, manifest)));
-  let expanded = 0;
-  for (const [key, v] of entries) {
-    check(validPath(key), "invalid_path");
-    expanded += Buffer.isBuffer(v) ? v.length : Number(v.byteSize);
-    if (Buffer.isBuffer(v)) check(v.length <= entryLimit(key), "backup_limit");
-    expanded += key.length + 67;
-  }
-  check(
-    entries.size + 1 <= limits.entries && expanded <= limits.expanded,
-    "backup_limit",
-  );
+  const entries = archiveEntries(data);
   const zip = new ZipFile(),
     sums: string[] = [];
   const output = zip.outputStream as Readable;
@@ -242,9 +58,9 @@ export async function writeArchive(
   for (const [key, value] of entries)
     lazy(key, async function* () {
       let digest: string;
-      if (Buffer.isBuffer(value)) {
-        digest = hash(value);
-        yield value;
+      if (value instanceof Uint8Array) {
+        digest = hash(Buffer.from(value));
+        yield Buffer.from(value);
       } else {
         const h = createHash("sha256");
         let size = 0;
@@ -269,13 +85,6 @@ export async function writeArchive(
   const size = (await stat(path)).size;
   check(size <= limits.archive, "backup_limit");
   return size;
-}
-const MiB = 1024 * 1024;
-function entryLimit(key: string) {
-  if (key === "index.html") return 64 * MiB;
-  if (key === "manifest.json" || key === "checksums.sha256") return 8 * MiB;
-
-  return MiB;
 }
 function decode(b: Buffer) {
   try {
