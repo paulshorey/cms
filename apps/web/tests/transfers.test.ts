@@ -10,9 +10,10 @@ import type {
   Snapshot,
   Selection,
 } from "@cms/core/model";
-import { writeFile } from "node:fs/promises";
+import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { readArchive } from "../server/archive.ts";
+import { transferWorker } from "../server/transfers.ts";
 
 type Client = Awaited<
   ReturnType<Awaited<ReturnType<typeof fixture>>["client"]>
@@ -162,6 +163,9 @@ test("branch into its own descendant, reciprocal links, file-first, outside link
   assert.equal(item.body, before.items.find((i) => i.id === a)!.body);
   const copied = after.items.filter((i) => i.parentId === root);
   assert.equal(copied[0].numberValue, "-99999999999999999999.0500");
+  assert.equal(copied[0].dateValue, "2028-02-29");
+  assert.equal(copied[0].dueOn, "2027-01-01");
+  assert.equal(copied[0].taskStatus, "done");
   assert.equal(
     copied[0].completedAt,
     before.items.find((i) => i.id === b)!.completedAt,
@@ -202,6 +206,11 @@ test("branch into its own descendant, reciprocal links, file-first, outside link
   });
   assert.notEqual(again.roots[0], root);
   await c.call(replay.path + "/archive", { operation: again.operation });
+  assert.equal(
+    (await db.query("SELECT archived FROM items WHERE id=$1", [again.roots[0]]))
+      .rows[0].archived,
+    true,
+  );
   await c.call(path + "/archive", { operation: requests[0].operation }, 409);
   const referenceId = copied[1].unresolved![0];
   await send(
@@ -216,10 +225,9 @@ test("branch into its own descendant, reciprocal links, file-first, outside link
     referenceId,
     targetId: root,
   });
-  assert.equal(
-    (await c.call(c.path + "/items/" + copied[1].id)).unresolved.length,
-    0,
-  );
+  const resolved = await c.call(c.path + "/items/" + copied[1].id);
+  assert.deepEqual(resolved.unresolved, []);
+  assert.deepEqual(resolved.outgoing, [root]);
 });
 test("single workspace, cross-account restore, empty space and archive flags", async (t) => {
   const { db, client, dir } = await fixture(t),
@@ -281,6 +289,28 @@ test("single workspace, cross-account restore, empty space and archive flags", a
   assert.equal(saved.rows[1].archived, false);
   assert.equal(saved.rows[1].parent_id, saved.rows[0].id);
   assert.equal(saved.rows[1].number_value, "0");
+  const hidden = await download(other, {
+    scope: "branch",
+    workspace: first.workspace,
+    item: saved.rows[1].id,
+    includeArchived: true,
+  });
+  const prepared = await upload(c, hidden.bytes);
+  const hiddenPlan = await c.call(prepared.path + "/plan", {
+    selections: [pick(c.w)],
+  });
+  const hiddenCopy = await c.call(prepared.path + "/commit", {
+    ...confirmation(hiddenPlan),
+    acceptShared: true,
+  });
+  assert.equal(
+    (
+      await db.query("SELECT archived FROM items WHERE id=$1", [
+        hiddenCopy.roots[0],
+      ])
+    ).rows[0].archived,
+    true,
+  );
   const again = await download(other, {
     scope: "workspace",
     workspace: first.workspace,
@@ -303,6 +333,7 @@ test("single workspace, cross-account restore, empty space and archive flags", a
 test("permissions, audience recheck, cancellation and import retry boundary", async (t) => {
   const { client, db } = await fixture(t);
   const c = await client("paul"),
+    editor = await client("editor"),
     viewer = await client("viewer"),
     other = await client("other"),
     a = randomUUID(),
@@ -315,14 +346,41 @@ test("permissions, audience recheck, cancellation and import retry boundary", as
     200,
     "PUT",
   );
-  const branch = await download(viewer, {
+  await c.call(
+    c.path + "/members/" + editor.actor,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  const scope = {
     scope: "branch",
     workspace: c.w,
     item: a,
     includeArchived: false,
-  });
+  } as const;
+  const branch = await download(viewer, scope);
   await send(c, b, "1", "setArchived", { archived: true });
   await viewer.call(branch.path + "/download", undefined, 409);
+  const active = await download(editor, scope);
+  assert.equal(active.status.description?.summary.items, 1);
+  assert(active.status.description?.exclusions.includes("Archived items"));
+  const archived = { ...scope, includeArchived: true };
+  const full = await download(c, archived);
+  assert.equal(full.status.description?.summary.items, 2);
+  assert.equal(full.status.description?.summary.archived, 1);
+  const denied = job();
+  await editor.call(denied + "/export", archived);
+  assert.equal(
+    (await poll(editor, denied, "failed")).problem?.code,
+    "forbidden",
+  );
+  const pinned = zip(branch.bytes);
+  pinned.set("workspace", c.w);
+  pinned.set("parent", "root");
+  assert.equal(
+    (await viewer.call(job() + "/import", pinned, 403)).code,
+    "forbidden",
+  );
   const result = await upload(other, branch.bytes);
   await other.call(result.path + "/plan", { selections: [pick(c.w)] }, 404);
   const plan = await other.call(result.path + "/plan", {
@@ -387,6 +445,11 @@ test("a pinned import rejects changed retries and appends all roots in order", a
     "job_reused",
   );
   await poll(other, path);
+  assert.equal(
+    (await other.call(path + "/plan", { selections: [pick(other.w)] }, 422))
+      .code,
+    "destination_changed",
+  );
   const plan = await other.call(path + "/plan", {
     selections: [pick(other.w, "w01", p)],
   });
@@ -455,7 +518,7 @@ test("portable round trip at 5,000 items, 100 levels, 10,000 links and a private
   assert.equal(snapshot.attachments.length, 1);
 });
 
-test("file corruption aborts export, failures release staged bytes and stale workers cannot publish", async (t) => {
+test("file corruption aborts export, failures release staged bytes and missing reservations abort commit", async (t) => {
   const { client, db, dir, files } = await fixture(t),
     c = await client("paul");
   const form = new FormData();
@@ -474,14 +537,33 @@ test("file corruption aborts export, failures release staged bytes and stale wor
   assert.equal((await poll(c, failed, "failed")).problem?.code, "file_changed");
   await c.call(failed + "/download", undefined, 409);
   const originalPut = files.put;
+  const failedObjects: string[] = [];
   files.put = async (path, size, key) => {
+    const object = await originalPut(path, size, key);
+    failedObjects.push(object.slice("cms/".length));
     if (key) throw new Error("staging failure");
-    return originalPut(path, size);
+    return object;
   };
   const broken = job();
   await c.call(broken + "/import", zip(out.bytes));
-  await poll(c, broken, "failed");
+  const failure = await poll(c, broken, "failed");
   files.put = originalPut;
+  assert.equal(failedObjects.length, 2);
+  async function remaining() {
+    return (await readdir(join(dir, "cms"))).filter((object) =>
+      failedObjects.includes(object),
+    );
+  }
+  for (let i = 0; i < 100 && (await remaining()).length; i++) await wait(10);
+  assert.deepEqual(await remaining(), []);
+  assert.equal(
+    (
+      await db.query("SELECT 1 FROM transfer_objects WHERE job=$1", [
+        failure.id,
+      ])
+    ).rowCount,
+    0,
+  );
   assert.equal((await db.query("SELECT 1 FROM items")).rowCount, 1);
   const result = await upload(c, out.bytes);
   const plan = await c.call(result.path + "/plan", { selections: [pick(c.w)] });
@@ -502,6 +584,47 @@ test("file corruption aborts export, failures release staged bytes and stale wor
   assert.equal((await db.query("SELECT 1 FROM items")).rowCount, 1);
   await c.call(result.path + "/cancel", {});
 });
+test(
+  "a stopping worker finishes its active job and leaves the next job queued",
+  { timeout: 10000 },
+  async (t) => {
+    const { client, db, files } = await fixture(t),
+      c = await client("paul");
+    const { transaction, register } = await import("@cms/core");
+    const scope = { scope: "workspace", workspace: c.w } as const;
+    for (let i = 0; i < 2; i++)
+      await transaction(db, (conn) =>
+        register(
+          conn,
+          { actor: c.actor, id: randomUUID() },
+          {
+            kind: "export",
+            scope,
+            digest: "test",
+          },
+        ),
+      );
+    const started = Promise.withResolvers<void>(),
+      finish = Promise.withResolvers<void>();
+    const put = files.put;
+    files.put = async (...args) => {
+      started.resolve();
+      await finish.promise;
+      return put(...args);
+    };
+    const worker = transferWorker(db, files, 32768);
+    worker();
+    await started.promise;
+    worker.stop();
+    worker();
+    finish.resolve();
+    await worker.idle();
+    assert.deepEqual(
+      (await db.query("SELECT status FROM transfer_jobs ORDER BY status")).rows,
+      [{ status: "queued" }, { status: "ready" }],
+    );
+  },
+);
 test("a device tree can use planning, validation, reservations and the same commit without a ZIP", async (t) => {
   const { client, db } = await fixture(t),
     c = await client("paul");
@@ -524,6 +647,7 @@ test("a device tree can use planning, validation, reservations and the same comm
     return (await claim(conn))!;
   });
   const now = new Date().toISOString();
+  const info = { scope: "workspace" as const, exportedAt: now, exclusions: [] };
   const source = prepareSource(
     [
       {
@@ -554,7 +678,16 @@ test("a device tree can use planning, validation, reservations and the same comm
       },
     ],
     {},
-    { scope: "workspace", exportedAt: now, exclusions: [] },
+    info,
+  );
+  assert.throws(
+    () =>
+      prepareSource(
+        source.forest,
+        {},
+        { ...info, exclusions: ["before\0after"] },
+      ),
+    { reason: "invalid_description" },
   );
   await db.query(
     "UPDATE transfer_jobs SET lease_until=now()-interval '1 second' WHERE id=$1",

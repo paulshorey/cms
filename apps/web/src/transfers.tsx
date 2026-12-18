@@ -3,6 +3,7 @@ import type {
   ExportScope,
   Identity,
   Plan,
+  Receipt,
   Selection,
   TransferStatus,
 } from "@cms/core/model";
@@ -81,15 +82,18 @@ export function Transfers({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const actor = me.accountId,
-    { mode, workspace, item } = intent;
+    { mode } = intent;
   const [recent, list] = useState<Recent[]>([]),
     [job, show] = useState<TransferStatus>(),
     [plan, preview] = useState<Plan>();
   const [busy, working] = useState(""),
     [error, report] = useState(""),
     [archived, include] = useState(false);
-  const [unsaved, warn] = useState<number>(),
+  const [pendingChanges, warn] = useState<Partial<Record<string, number>>>({}),
     [retry, refresh] = useState(0);
+  const workspace = job?.target?.workspace ?? intent.workspace;
+  const item = job?.target ? (job.target.parent ?? undefined) : intent.item;
+  const unsaved = pendingChanges[workspace];
   const selected = me.workspaces.find((w) => w.id === workspace);
   const tree = sync.view && indexTree(sync.view);
   const current = item && tree?.visible.get(item);
@@ -107,6 +111,7 @@ export function Transfers({
   }
   useEffect(() => {
     const el = dialog.current!;
+    active.current = true;
     el.showModal();
     return () => {
       active.current = false;
@@ -115,9 +120,9 @@ export function Transfers({
   }, []);
   function fail(e: unknown) {
     report(
-      e instanceof HttpError
+      e instanceof HttpError && typeof e.code === "string"
         ? message(e.code)
-        : "Connection interrupted. Check progress before starting another copy.",
+        : "Connection interrupted. Check this transfer before retrying.",
     );
   }
   async function run(label: string, fn: () => Promise<void>) {
@@ -142,7 +147,7 @@ export function Transfers({
     const here = !scope || scope === sync.space.id;
     const count =
       n === undefined ? -1 : Math.max(n, here ? sync.meta.queue.length : 0);
-    warn(count);
+    warn((counts) => ({ ...counts, [workspace]: count }));
     return count;
   }
   useEffect(() => {
@@ -155,20 +160,20 @@ export function Transfers({
         if (mode === "backup") await localChanges();
         return;
       }
-      const result = await request<TransferStatus>(root, actor);
-      if (stopped) return;
-      if (
-        result.target &&
-        (result.target.workspace !== workspace ||
-          result.target.parent !== (item ?? null))
-      ) {
-        navigate({
-          ...intent,
-          workspace: result.target.workspace,
-          item: result.target.parent ?? undefined,
-        });
-        return;
-      }
+      const result = await request<TransferStatus>(root, actor).catch(
+        (error) => {
+          if (!(error instanceof HttpError) || error.status !== 404)
+            throw error;
+          if (stopped) return;
+          show(undefined);
+          preview(undefined);
+          remember(actor);
+          report(
+            "Couldn’t find this transfer. Check Recent activity or try again.",
+          );
+        },
+      );
+      if (stopped || !result) return;
       show(result);
       preview(result.plan);
       if (["queued", "working"].includes(result.status))
@@ -180,7 +185,7 @@ export function Transfers({
       stopped = true;
       clearTimeout(timer);
     };
-  }, [intent.job, retry]);
+  }, [intent.job, intent.workspace, retry]);
   async function start(body: ExportScope | FormData) {
     const id = uuid(),
       next = { ...intent, job: id };
@@ -229,27 +234,31 @@ export function Transfers({
     anotherCopy: boolean,
   ) {
     void run("Restoring your copy…", async () => {
+      preview(undefined);
+      let receipt: Receipt;
       try {
-        await request(root + "/commit", actor, {
+        receipt = await request<Receipt>(root + "/commit", actor, {
           planId: plan.id,
           operation: plan.operation,
           acceptShared,
           anotherCopy,
         });
-        await syncAfter(plan.destination.workspace);
       } catch (error) {
-        const latest = await request<TransferStatus>(root, actor);
-        show(latest);
-        if (latest.status !== "complete") {
-          preview(undefined);
-          throw error;
-        }
+        const latest = await request<TransferStatus>(root, actor).catch(
+          () => undefined,
+        );
+        if (latest) show(latest);
+        if (latest?.status !== "complete") throw error;
         await syncAfter(plan.destination.workspace);
         return;
       }
-      const latest = await request<TransferStatus>(root, actor);
-      show(latest);
-      preview(latest.plan);
+      show({
+        ...job!,
+        status: "complete",
+        plan: undefined,
+        receipts: [receipt],
+      });
+      await syncAfter(receipt.workspace);
     });
   }
   function cancel() {
@@ -294,14 +303,16 @@ export function Transfers({
       {error && (
         <p role="alert" className="note">
           {error}{" "}
-          <button
-            onClick={() => {
-              report("");
-              refresh(retry + 1);
-            }}
-          >
-            Check progress
-          </button>
+          {intent.job && (
+            <button
+              onClick={() => {
+                report("");
+                refresh(retry + 1);
+              }}
+            >
+              Check progress
+            </button>
+          )}
         </p>
       )}
       {busy && <p role="status">{busy}</p>}
@@ -485,7 +496,7 @@ export function Transfers({
         )}
         {intent.job && (
           <>
-            {(!job || workingJob) && (
+            {((!job && !error) || workingJob) && (
               <p role="status">
                 {job?.kind === "import"
                   ? "Checking the ZIP, files and relationships…"
@@ -568,7 +579,7 @@ export function Transfers({
                           if (!res.ok)
                             throw new HttpError(
                               res.status,
-                              (await res.json()).code,
+                              (await res.json().catch(() => null))?.code,
                             );
                           const blob = await res.blob();
                           if (blob.size !== job.size) throw Error();
@@ -601,7 +612,7 @@ export function Transfers({
                       me={me}
                       job={job}
                       plan={plan}
-                      intent={intent}
+                      intent={{ ...intent, workspace, item }}
                       review={review}
                       confirm={confirmPlan}
                       edit={() => preview(undefined)}
@@ -611,7 +622,7 @@ export function Transfers({
               </>
             )}
             <div className="actions">
-              {!finished && (
+              {job && !finished && (
                 <button onClick={cancel}>
                   {job?.status === "failed"
                     ? "Dismiss"
@@ -620,7 +631,7 @@ export function Transfers({
                       : "Cancel transfer"}
                 </button>
               )}
-              {(finished || job?.status === "failed") && (
+              {(finished || job?.status === "failed" || (!job && error)) && (
                 <button onClick={() => navigate({ mode: "recent", workspace })}>
                   Recent activity
                 </button>

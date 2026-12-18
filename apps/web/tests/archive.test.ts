@@ -105,12 +105,20 @@ test("portable v1 decoder accepts a fixed independent fixture and rejects damage
     { unlisted: "payload" },
     { "A.md": "unexpected path" },
     {
+      "manifest.json": JSON.stringify({
+        ...manifest,
+        workspaces: [
+          { ...workspace, directories: { n01: "w01-space/../item" } },
+        ],
+      }),
+    },
+    {
       [meta]: JSON.stringify({
         ...metadata,
         extensions: { unknown: { id: "n02" } },
       }),
     },
-    { [md]: "x".repeat(1024 * 1024 + 1) },
+    { [meta]: "x".repeat(1024 * 1024 + 1) },
   ))
     await assert.rejects(open(overrides), InvalidTransfer);
   for (const changes of [
@@ -132,6 +140,14 @@ test("selection cuts links without dropping the only content, rejects disconnect
     body: "",
     outgoing: ["n01"],
   };
+  const file = {
+    ref: "f01",
+    path: "files/f01-example.pdf",
+    originalName: "example.pdf",
+    mediaType: "application/pdf",
+    byteSize: "1",
+    createdAt: node.createdAt,
+  };
   const tree = validateForest([
     {
       ...workspace,
@@ -144,6 +160,7 @@ test("selection cuts links without dropping the only content, rejects disconnect
   assert.equal(branch.nodes[0].unresolved.length, 1);
   assert.deepEqual(validateForest([branch]), [branch]);
   assert(!selectBranch(tree, "n02", false).nodes[0].archived);
+  assert(selectBranch(tree, "n01", false).nodes[0].archived);
   for (const nodes of [
     [
       node,
@@ -157,6 +174,8 @@ test("selection cuts links without dropping the only content, rejects disconnect
     [{ ...node, body: "   " }, child],
     [node, { ...child, outgoing: ["n01", "n01"] }],
     [{ ...node, taskStatus: "done" }],
+    [{ ...node, attachments: [{ ...file, mediaType: "text/html" }] }],
+    [{ ...node, attachments: [{ ...file, mediaType: "application/pdf\r\n" }] }],
   ])
     assert.throws(
       () => validateForest([{ ...workspace, nodes }]),

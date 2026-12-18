@@ -12,6 +12,16 @@ export const limits = {
   expanded: 192 * 1024 ** 2,
   text: 16 * 1024 ** 2,
 };
+export const attachmentTypes = {
+  "image/jpeg": [".jpeg", ".jpg"],
+  "image/png": [".png"],
+  "image/gif": [".gif"],
+  "image/webp": [".webp"],
+  "image/avif": [".avif"],
+  "application/pdf": [".pdf"],
+  "text/plain": [".txt", ".md"],
+  "text/csv": [".csv"],
+};
 export function check(
   ok: unknown,
   reason = "invalid_backup",
@@ -41,13 +51,15 @@ const fileName = z
   .min(1)
   .max(240)
   .refine((s) => s === s.toWellFormed() && !/[\\/\p{Cc}]/u.test(s));
+const persistedString = (s: string) =>
+  s === s.toWellFormed() && !s.includes("\0");
 export const spaceRef = z.string().regex(/^w\d{1,8}$/),
   nodeRef = z.string().regex(/^n\d{1,8}$/);
 export const attachmentSchema = z.strictObject({
   ref: z.string().regex(/^f\d{1,8}$/),
   path: z.string().regex(/^files\/[a-z0-9_-]+\.[a-z0-9]+$/),
   originalName: fileName,
-  mediaType: z.string().min(1).max(64),
+  mediaType: z.enum(Object.keys(attachmentTypes)),
   byteSize: version,
   createdAt: iso,
 });
@@ -103,9 +115,12 @@ export const manifestSchema = z.strictObject({
   scope: z.enum(["branch", "workspace"]),
   workspaces: z
     .array(
-      sectionSchema
-        .omit({ nodes: true })
-        .extend({ directories: z.record(nodeRef, z.string().max(160)) }),
+      sectionSchema.omit({ nodes: true }).extend({
+        directories: z.record(
+          nodeRef,
+          z.string().max(160).refine(persistedString),
+        ),
+      }),
     )
     .min(1)
     .max(limits.workspaces),
@@ -116,7 +131,12 @@ export const manifestSchema = z.strictObject({
     internalLinks: z.int(),
     externalReferences: z.int(),
   }),
-  exclusions: z.array(z.string().max(300)).max(200),
+  exclusions: z.array(z.string().max(300).refine(persistedString)).max(200),
+});
+export const sourceInfoSchema = manifestSchema.pick({
+  scope: true,
+  exclusions: true,
+  exportedAt: true,
 });
 export type Manifest = z.infer<typeof manifestSchema>;
 export const scopeSchema = z.discriminatedUnion("scope", [
@@ -303,6 +323,7 @@ export function validateForest(input: unknown): Forest {
     ids = new Set<string>();
   let edges = 0,
     files = 0,
+    bytes = 0,
     items = 0,
     text = 0;
   function claim(ref: string) {
@@ -342,12 +363,13 @@ export function validateForest(input: unknown): Forest {
       for (const f of n.attachments) {
         claim(f.ref);
         files++;
-        check(BigInt(f.byteSize) <= BigInt(limits.expanded), "backup_limit");
+        bytes += Number(f.byteSize);
       }
       check(
         items <= limits.nodes &&
           edges <= limits.edges &&
           files <= limits.files &&
+          bytes <= limits.expanded &&
           text <= limits.text,
         "backup_limit",
       );

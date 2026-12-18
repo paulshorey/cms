@@ -122,7 +122,8 @@ async function processJob(
 // One streaming job per process. PostgreSQL fences publication across replicas and restarts.
 export function transferWorker(pool: pg.Pool, storage: Storage, limit: number) {
   let running: Promise<void> | undefined,
-    requested = false;
+    requested = false,
+    stopping = false;
   async function sweep() {
     const disposable = await transaction(pool, collect);
     for (const { object_key } of disposable)
@@ -133,6 +134,7 @@ export function transferWorker(pool: pg.Pool, storage: Storage, limit: number) {
       do {
         requested = false;
         await sweep();
+        if (stopping) break;
         const job = await transaction(pool, claim);
         if (!job) continue;
         requested = true;
@@ -161,7 +163,7 @@ export function transferWorker(pool: pg.Pool, storage: Storage, limit: number) {
           clearInterval(timer);
           if (dir) await rm(dir, { recursive: true, force: true });
         }
-      } while (requested);
+      } while (requested && !stopping);
     } catch {
       console.error("Transfer worker interrupted");
     } finally {
@@ -170,10 +172,16 @@ export function transferWorker(pool: pg.Pool, storage: Storage, limit: number) {
   }
   return Object.assign(
     () => {
+      if (stopping) return;
       requested = true;
       running ??= run();
     },
-    { idle: () => running },
+    {
+      idle: () => running,
+      stop: () => {
+        stopping = true;
+      },
+    },
   );
 }
 function key(req: Request, res: Response): JobKey {

@@ -27,6 +27,7 @@ const server = app.listen(Number(env.PORT ?? 4380), "0.0.0.0", () =>
 server.requestTimeout = 180000;
 process.on("SIGTERM", () => {
   clearInterval(timer);
+  app.locals.transferWorker?.stop();
   server.close(async () => {
     await app.locals.transferWorker?.idle();
     await pool.end();

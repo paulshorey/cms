@@ -82,4 +82,8 @@ Example preview request for all the roots in a backup.
 
 An unbound API import may also request a new private workspace with null workspace and parent, optionally providing a name. The app uses the workspace or item chosen before upload. Restore preserves stored archive flags. `keepHidden` controls a selected root hidden by an omitted ancestor. An outside reference appears on its source item as an opaque UUID in `unresolved`. Submit `resolveLink` with `{referenceId,targetId}` through the command endpoint. A null target removes it. All normal checks including the last-content constraint apply.
 
+Supply both destination fields on upload or omit both. Use `parent: "root"` in multipart requests and `parent: null` in a plan for the workspace root. A plan that changes a pinned workspace or parent returns 422 `destination_changed`. For an unbound import that creates a workspace, include the optional `name` field in its selection.
+
+Registration errors such as a wrong account or destination role are returned directly. Accepted jobs move through `queued` and `working` to `ready` or `failed`. Export access checks and ZIP or file validation run in the worker. A failure there appears on `GET T` as `failed` with `problem.code`, such as `forbidden`, `file_changed` or `checksum_mismatch`. A changed active-branch revision returns 409 `branch_changed` on download. Unfinished jobs that are cancelled or expire become `closed`. A committed import is `complete`.
+
 The next command after a restore must use a fresh snapshot. Never derive updated base versions for queued offline work from a restore receipt.

@@ -69,7 +69,25 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
   await button("Sign in").click();
   await page.getByRole("status").filter({ hasText: "Synced" }).waitFor();
   await button("Backup & restore").click();
-  await dialog.getByLabel("Workspace to back up").selectOption(w);
+  const workspacePicker = dialog.getByLabel("Workspace to back up");
+  await workspacePicker.focus();
+  await workspacePicker.selectOption(w);
+  assert(await workspacePicker.evaluate((el) => document.activeElement === el));
+  await page.route("**/transfers/*/export", (route) => route.abort(), {
+    times: 1,
+  });
+  await action("Prepare backup").click();
+  await dialog
+    .getByRole("alert")
+    .getByText(/Couldn’t find this transfer/)
+    .waitFor();
+  await action("Recent activity").waitFor();
+  assert.equal(await action("Cancel transfer").count(), 0);
+  await page.reload();
+  await page.getByRole("status").filter({ hasText: "Synced" }).waitFor();
+  assert.equal(await dialog.count(), 0);
+  await button("Backup & restore").click();
+  await workspacePicker.selectOption(w);
   await shot("header");
   await action("Prepare backup").click();
   await dialog.getByText(/Travel · revision 0/).waitFor();
@@ -77,9 +95,20 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
   await button("Backup").click();
   assert.equal(await dialog.locator("select").count(), 0);
   await action("Prepare backup").click();
+  const downloadZip = dialog.getByRole("button", { name: /Download ZIP/ });
+  await page.route(
+    "**/transfers/*/download",
+    (route) => route.fulfill({ status: 503, json: {} }),
+    { times: 1 },
+  );
+  await downloadZip.click();
+  await dialog
+    .getByRole("alert")
+    .getByText(/Connection interrupted/)
+    .waitFor();
   const [download] = await Promise.all([
     page.waitForEvent("download"),
-    dialog.getByRole("button", { name: /Download ZIP/ }).click(),
+    downloadZip.click(),
   ]);
   const archive = await download.path();
   assert(archive);

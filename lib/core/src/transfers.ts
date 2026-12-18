@@ -5,6 +5,7 @@ import { allowDownload, type Guard } from "./export.ts";
 import {
   check,
   describe,
+  sourceInfoSchema,
   validateForest,
   type Description,
   type Forest,
@@ -29,6 +30,7 @@ export function prepareSource(
 ): SourceDocument {
   const forest = validateForest(input),
     keys = new Set<string>();
+  check(sourceInfoSchema.safeParse(info).success, "invalid_description");
   for (const section of forest)
     for (const node of section.nodes)
       for (const file of node.attachments) {

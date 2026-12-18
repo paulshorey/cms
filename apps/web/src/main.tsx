@@ -262,7 +262,7 @@ function Workspace({
     <TransferContext.Provider value={transferActions}>
       {me.transfers !== false && transfer && (
         <Transfers
-          key={JSON.stringify(transfer)}
+          key={JSON.stringify([transfer.mode, transfer.item, transfer.job])}
           me={me}
           sync={sync}
           intent={transfer}

@@ -12,19 +12,10 @@ import { join, extname } from "node:path";
 import type { Readable } from "node:stream";
 import type pg from "pg";
 import { fileTypeFromFile } from "file-type";
-import { Fault, requireThat } from "@cms/core";
+import { attachmentTypes, Fault, requireThat } from "@cms/core";
 import { z } from "zod";
 
-const types: Record<string, string[]> = {
-  "image/jpeg": [".jpeg", ".jpg"],
-  "image/png": [".png"],
-  "image/gif": [".gif"],
-  "image/webp": [".webp"],
-  "image/avif": [".avif"],
-  "application/pdf": [".pdf"],
-  "text/plain": [".txt", ".md"],
-  "text/csv": [".csv"],
-};
+const types: Record<string, string[]> = attachmentTypes;
 export async function inspect(
   file: Pick<Express.Multer.File, "originalname" | "size" | "path">,
 ) {

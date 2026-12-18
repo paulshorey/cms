@@ -337,7 +337,7 @@ export async function readArchive(
       check(
         expanded <= limits.expanded &&
           e.uncompressedSize <=
-            (key.includes("/files/") ? fileLimit : entryLimit(key)),
+            (/\/files\/[^/]+$/.test(key) ? fileLimit : entryLimit(key)),
         "backup_limit",
       );
       entries.set(key, e);
@@ -379,6 +379,9 @@ export async function readArchive(
       );
     }
     async function text(key: string) {
+      const entry = entries.get(key);
+      if (entry)
+        check(entry.uncompressedSize <= entryLimit(key), "backup_limit");
       const buffers = [];
       for await (const b of chunks(key)) buffers.push(b);
       return decode(Buffer.concat(buffers));
@@ -422,11 +425,6 @@ export async function readArchive(
         );
         paths.add(dir);
         const key = dir + "/item.json";
-        check(
-          entries.get(key)?.uncompressedSize !== undefined &&
-            entries.get(key)!.uncompressedSize <= MiB,
-          "invalid_entry",
-        );
         const meta = metadataSchema.safeParse(parse(await text(key)));
         check(meta.success && meta.data.ref === ref, "invalid_fields", key);
         const n = meta.data;
