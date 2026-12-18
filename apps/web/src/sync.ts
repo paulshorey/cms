@@ -114,8 +114,12 @@ export class Sync {
   data?: Snapshot;
   meta = empty();
   leader = false;
+  prepared = false;
   online = false;
-  busy = false;
+  private cycle?: Promise<void>;
+  get busy() {
+    return !!this.cycle;
+  }
   failed = false;
   stopped = false;
   denied = false;
@@ -135,6 +139,7 @@ export class Sync {
     public space: Space,
     public draw: () => void,
     public identity: (i?: Identity) => void,
+    public preview = false,
   ) {
     this.key = account + "/" + space.id;
     this.path = "/workspaces/" + space.id;
@@ -169,6 +174,10 @@ export class Sync {
   }
   async start() {
     try {
+      if (this.preview) {
+        await this.sync();
+        return;
+      }
       await this.load();
       if (this.stopped) return;
       if (!navigator.locks) throw Error();
@@ -205,6 +214,7 @@ export class Sync {
         this.space.role === "viewer" && data?.role !== "viewer"
           ? undefined
           : data;
+      this.prepared = !!this.data;
       this.meta = meta ?? empty();
       if (this.space.role === "viewer" && this.meta.queue.length)
         this.meta.held = true;
@@ -331,7 +341,12 @@ export class Sync {
       if (this.leader) await this.save(true);
       this.draw();
     }
-    if (!this.leader && !this.unsupported && !space) await quarantine(me);
+    if (
+      !this.leader &&
+      !this.unsupported &&
+      (!space || space.role === "viewer")
+    )
+      await quarantine(me);
     if (this.stopped) return false;
     this.identity(me);
     if (space) this.space = space;
@@ -427,6 +442,39 @@ export class Sync {
         entry.check = entry.check || check;
       }
   }
+  // Preview never joins the queue of writer tabs. Only cache a clean snapshot
+  // if no editor has the lock and the previous generation still matches.
+  private async cachePreview(generation: number, data: Snapshot) {
+    if (!navigator.locks || this.meta.queue.length) return;
+    await navigator.locks.request(
+      "cms/" + this.key,
+      { ifAvailable: true },
+      async (lock) => {
+        if (!lock || this.stopped) return;
+        const db = await database;
+        const tx = db.transaction(["meta", "data", "user"], "readwrite");
+        const previous: Meta | undefined = await tx
+          .objectStore("meta")
+          .get(this.key);
+        const user: Identity | undefined = await tx
+          .objectStore("user")
+          .get("last");
+        if (
+          this.stopped ||
+          user?.accountId !== this.account ||
+          (previous?.generation ?? 0) !== generation ||
+          previous?.queue.length
+        )
+          return;
+        await tx.objectStore("data").put(data, this.key);
+        await tx
+          .objectStore("meta")
+          .put({ ...this.meta, generation: generation + 1 }, this.key);
+        await tx.done;
+        this.prepared = true;
+      },
+    );
+  }
   private async refresh() {
     const generation = this.meta.generation;
     const data = await request<Snapshot>(this.path + "/snapshot", this.account);
@@ -451,6 +499,10 @@ export class Sync {
     this.meta.high = data.revision;
     this.meta.lastSync = Date.now();
     if (this.leader) await this.save(true);
+    else if (this.preview && !this.unsupported)
+      await this.cachePreview(generation, data).catch(() => {
+        this.unsupported = true;
+      });
   }
   async sync(manual = false) {
     if (this.stopped || this.failed) return;
@@ -458,17 +510,25 @@ export class Sync {
       this.attempt = 0;
       this.retryAt = 0;
     }
-    if (this.busy) {
+    if (this.cycle) {
       this.again = true;
-      return;
+      return this.cycle;
     }
-    this.busy = true;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.cycle = promise;
     this.draw();
     let current: Entry | undefined;
     try {
-      if (!this.leader && !this.unsupported) await this.load();
+      if (!this.leader && !this.unsupported) {
+        if (this.preview)
+          await this.load().catch(() => {
+            this.unsupported = true;
+          });
+        else await this.load();
+      }
       if (!(await this.verify()) || this.stopped) return;
-      if (!this.leader && !this.unsupported && this.data) return;
+      if (!this.preview && !this.leader && !this.unsupported && this.data)
+        return;
       if (
         !this.data &&
         this.leader &&
@@ -546,7 +606,8 @@ export class Sync {
         } else this.message = e.code;
       } else this.retry(e instanceof HttpError ? e.delay : 0);
     } finally {
-      this.busy = false;
+      this.cycle = undefined;
+      resolve();
       this.draw();
       if (this.again) {
         this.again = false;
