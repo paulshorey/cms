@@ -1,0 +1,22 @@
+{
+  "name": "@cms/core",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./model": "./src/model.ts"
+  },
+  "scripts": {
+    "build": "tsc",
+    "check": "tsc",
+    "test": "node --import tsx --test src/*.test.ts"
+  },
+  "dependencies": {
+    "pg": "^8",
+    "zod": "^4"
+  },
+  "devDependencies": {
+    "@types/pg": "^8",
+    "tsx": "^4"
+  }
+}

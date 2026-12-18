@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.turbo/
+.env*
+!.env.example
+*.log
+*.tsbuildinfo
+coverage/
+.storage/
+test-results/
+playwright-report/
+.DS_Store
+.railway/*plan*.json
+.codex-attachments/

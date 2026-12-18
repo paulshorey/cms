@@ -1,0 +1,21 @@
+{
+  "$schema": "https://turborepo.com/schema.json",
+  "tasks": {
+    "build": { "dependsOn": ["^build"], "outputs": ["dist/**"] },
+    "check": { "dependsOn": ["^check"] },
+    "test": {
+      "dependsOn": ["build"],
+      "cache": false,
+      "passThroughEnv": [
+        "PGHOST",
+        "PGUSER",
+        "PGPASSWORD",
+        "PGPORT",
+        "CI",
+        "CMS_TEST_ADMIN_URL"
+      ]
+    },
+    "dev": { "cache": false, "persistent": true },
+    "@cms/core#build": { "outputs": [] }
+  }
+}

@@ -1,0 +1,45 @@
+import pg from "pg";
+import { promisify } from "node:util";
+import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
+import { migrate, provision } from "@cms/core";
+import { z } from "zod";
+const derive = promisify(scrypt);
+export function poolFor(
+  url = z.string().min(1).parse(process.env.DATABASE_URL),
+) {
+  const pool = new pg.Pool({
+    connectionString: url,
+    connectionTimeoutMillis: 5000,
+    max: 12,
+  });
+  pool.on("error", () => console.error("database connection lost"));
+  return pool;
+}
+export async function hash(password: string) {
+  const salt = randomBytes(24).toString("hex");
+  return (
+    salt + ":" + ((await derive(password, salt, 64)) as Buffer).toString("hex")
+  );
+}
+export async function login(pool: pg.Pool, subject: string, password: string) {
+  const row = (
+    await pool.query(
+      "SELECT id,password_hash FROM accounts WHERE auth_subject=$1",
+      [subject],
+    )
+  ).rows[0];
+  const [salt, digest] = String(row?.password_hash ?? "missing:").split(":");
+  const candidate = (await derive(password, salt, 64)) as Buffer;
+  return row && timingSafeEqual(candidate, Buffer.from(digest, "hex"))
+    ? (row.id as string)
+    : undefined;
+}
+export async function install(pool: pg.Pool) {
+  await migrate(pool);
+  if (process.env.OWNER_PASSWORD)
+    await provision(
+      pool,
+      "paul",
+      await hash(z.string().min(16).parse(process.env.OWNER_PASSWORD)),
+    );
+}

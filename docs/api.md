@@ -1,0 +1,49 @@
+# HTTP API v1
+
+All paths start with `/api/v1`. Use same-origin requests, JSON and the HTTP-only session cookie. Writes require `X-CMS: 1` and a matching Origin when sent. After login include `X-Expected-Account-Id` on every write and retry. The session defines the actor. No public registration is exposed. Calendar dates are YYYY-MM-DD. Timestamps are ISO UTC. Versions, revision counters, sort keys, byte sizes and signed decimal values travel as strings.
+
+| Request                               | Result or body                                                                    |
+| ------------------------------------- | --------------------------------------------------------------------------------- |
+| POST /login                           | username and password, returns accountId                                          |
+| GET /me                               | accountId and workspaces with name, role and revision                             |
+| POST /logout                          | empty JSON object, destroys session                                               |
+| POST /workspaces                      | id and name. An exact owner retry is safe                                         |
+| GET W/members                         | Owner and grants, owner only                                                      |
+| PUT or DELETE W/members/{accountId}   | Owner sets role to editor or viewer, or revokes a grant                           |
+| GET W/snapshot                        | Complete active items, links and attachment metadata at one revision              |
+| GET W/items/{id}                      | Active item with outgoing IDs, backlinks and files                                |
+| POST W/commands                       | One command and a compact version receipt                                         |
+| GET W/receipts/{mutationId}           | Same authorized editor and workspace only                                         |
+| GET W/items/{id}/history              | Descending pages of 25, optional beforeVersion                                    |
+| GET W/items/{id}/history/{version}    | Recorded state and action details                                                 |
+| POST W/items/{id}/attachments         | One multipart file, mutationId, baseVersion, plus parentId on file-first creation |
+| GET W/items/{id}/attachments/{fileId} | Private authenticated download of that exact active file                          |
+
+W means `/workspaces/{workspaceId}`. Viewers can read active data and download files. Editors can change content and inspect all revisions of active items, including earlier text. Ownership alone controls membership. A workspace grant covers future items too.
+
+```json
+{
+  "op": "create",
+  "mutationId": "69eeed25-a401-4bcb-be9d-fc0849b683a7",
+  "itemId": "94b0f281-4601-424a-ac31-dff46e6196ec",
+  "baseVersion": "0",
+  "data": { "body": "Renew passport", "parentId": null }
+}
+```
+
+Generate fresh UUIDs locally. Retry a lost response with the identical command, including its ID and original base version. A receipt contains mutationId, itemId, changed, version, workspaceRevision, actorId, sortKey, recordedAt and completedAt. An upload adds safe attachment metadata. Never use a receipt as a complete snapshot.
+
+| Operation        | Allowed data                                                                                              |
+| ---------------- | --------------------------------------------------------------------------------------------------------- |
+| create           | Required nullable parentId, optional body, targetId and field values. At least one content value required |
+| setText          | Complete body, up to 250,000 UTF-16 code units                                                            |
+| move             | parentId or null for root, appended under the destination                                                 |
+| setLink          | targetId and boolean present                                                                              |
+| setFields        | Any subset of numberValue, dateValue, taskStatus and dueOn. Omit to keep, null to clear                   |
+| setArchived      | Boolean archived. Undo uses the archive acknowledgement version                                           |
+| restoreText      | fromVersion from this item                                                                                |
+| removeAttachment | attachmentId owned by this item                                                                           |
+
+An open or done task counts as content. Setting a deadline creates an open task if necessary. Removing task status clears both task dates. A decimal has up to 200 digits on each side of the point. Outgoing links count even while an archived target is hidden. A child, inbound link or empty body alone never qualifies. The database verifies this rule on commit. A new file-only item uses baseVersion 0 and multipart parentId equal to a UUID or `root`. Later uploads omit parentId. Default limit 25 MiB. Supported formats are JPEG, PNG, GIF, WebP, AVIF, PDF and UTF-8 TXT, Markdown or CSV. Downloads are attachments. There is no public object route.
+
+Errors include a stable code. Authentication failure is 401, insufficient role or wrong account 403, unavailable resources 404, stale version or mutation reuse 409, oversized upload 413, unsupported file 415 and invalid input, cycles or missing content 422. Honor 429 Retry-After. A stale edit includes current authorized state when visible. Compare it against the latest draft. Issue a fresh command against the displayed version only after an explicit choice.
