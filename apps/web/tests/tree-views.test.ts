@@ -308,7 +308,13 @@ test("T20 · Preview learning of a role change preserves the writer's durable ed
   await status(writer, "Synced · Available offline");
 
   const preview = await context.newPage();
-  await preview.goto(url + "/preview");
+  // The cached body can render before Preview's initial request finishes.
+  // Consume that response before changing access and requesting another one.
+  const [opening] = await Promise.all([
+    preview.waitForResponse("**/snapshot"),
+    preview.goto(url + "/preview"),
+  ]);
+  assert.equal((await opening.json()).role, "editor");
   const body = preview.locator(".preview-body");
   await body.waitFor();
   const gate = Promise.withResolvers<void>();
@@ -324,17 +330,16 @@ test("T20 · Preview learning of a role change preserves the writer's durable ed
     await writer.getByLabel("Text", { exact: true }).fill("Local draft");
     await status(writer, "Saved on this device");
     await owner.call(member, { role: "viewer" }, 200, "PUT");
-    const refreshed = preview.waitForResponse("**/snapshot");
-    await button(preview, "Sync").click();
-    await refreshed;
+    const [refreshed] = await Promise.all([
+      preview.waitForResponse("**/snapshot"),
+      button(preview, "Sync").click(),
+    ]);
+    assert.equal((await refreshed.json()).role, "viewer");
+    await preview
+      .getByRole("status")
+      .filter({ hasText: "Available offline" })
+      .waitFor({ state: "detached" });
     await preview.getByText("Shared original", { exact: true }).waitFor();
-    assert.equal(
-      await preview
-        .getByRole("status")
-        .filter({ hasText: "Available offline" })
-        .count(),
-      0,
-    );
     assert.equal(
       await preview.getByText("Local draft", { exact: true }).count(),
       0,
