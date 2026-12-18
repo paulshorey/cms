@@ -13,6 +13,7 @@ export function Attachment({
 }) {
   const [local, set] = useState<string>();
   useEffect(() => {
+    set(undefined);
     if (!sync.guest) return;
     let active = true,
       url: string | undefined;
@@ -33,7 +34,7 @@ export function Attachment({
       active = false;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [sync, file.id]);
+  }, [sync, file.id, file.mediaType]);
   const url = sync.guest
     ? local
     : sync.online
@@ -55,11 +56,11 @@ export function Attachment({
       >
         {file.originalName}
       </a>
-      {local === "" && <small>File unavailable</small>}
+      {sync.guest && local === "" && <small>File unavailable</small>}
       {preview && (
         <small>
           {file.mediaType} · {file.byteSize} bytes
-          {!sync.online && " · Connect to download"}
+          {!sync.guest && !sync.online && " · Connect to download"}
         </small>
       )}
     </>

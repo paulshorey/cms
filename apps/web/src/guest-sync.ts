@@ -49,6 +49,16 @@ export async function signIn(
   });
 }
 
+export async function recoverGuest({ accountId, captureAttempt }: Identity) {
+  if (!captureAttempt) return;
+  const [set] = await pendingSets("");
+  if (
+    set?.login === captureAttempt &&
+    (await withGuestLock(() => bindGuest(accountId, captureAttempt)))
+  )
+    channel.postMessage({ changed: accountId });
+}
+
 export class GuestSync extends Sync {
   saved?: Capture;
   current?: Capture;
@@ -58,6 +68,7 @@ export class GuestSync extends Sync {
   private unlock?: () => void;
   private polling?: number;
   private acquiring = false;
+  private yieldPending = false;
   private paused = false;
   private generation = 0;
   constructor(draw: () => void, preview: boolean) {
@@ -122,9 +133,9 @@ export class GuestSync extends Sync {
           ? { signal: AbortSignal.timeout(4500) }
           : { ifAvailable: true },
         async (lock) => {
-          if (!lock || this.stopped) return;
+          if (!lock || this.stopped || this.yieldPending) return;
           const [set] = await pendingSets("");
-          if (this.stopped) return;
+          if (this.stopped || this.yieldPending) return;
           if (!set || set.id !== this.saved?.id) {
             location.reload();
             return;
@@ -150,10 +161,12 @@ export class GuestSync extends Sync {
       this.draw();
     } finally {
       this.acquiring = false;
+      this.yieldPending = false;
     }
   }
   override async sync() {
-    if (this.stopped || this.failed || this.unsupported) return;
+    if (!this.prepared || this.stopped || this.failed || this.unsupported)
+      return;
     if (!this.leader) {
       const generation = ++this.generation;
       try {
@@ -173,18 +186,25 @@ export class GuestSync extends Sync {
     }
   }
   async yieldWriter() {
-    if (!this.leader || this.paused) return;
-    this.paused = true;
-    this.draw();
-    await this.flush();
-    if (this.failed || this.invalid || this.protectedChange) {
-      this.paused = false;
-      this.message = "Finish saving temporary edits here before continuing.";
-      this.draw();
+    if (!this.leader) {
+      // A waiter may ask us to yield before loading the saved capture.
+      if (this.acquiring) this.yieldPending = true;
       return;
     }
-    this.leader = false;
-    this.unlock?.();
+    if (this.paused) return;
+    if (!this.failed && !this.invalid && !this.protectedChange) {
+      this.paused = true;
+      this.draw();
+      await this.flush();
+      if (!this.failed && !this.invalid && !this.protectedChange) {
+        this.leader = false;
+        this.unlock?.();
+        this.draw();
+        return;
+      }
+      this.paused = false;
+    }
+    this.message = "Finish saving temporary edits here before continuing.";
     this.draw();
   }
   override stop() {
@@ -204,7 +224,8 @@ export class GuestSync extends Sync {
   retryLocal() {
     this.failed = false;
     this.message = "";
-    this.persist();
+    if (this.invalid) this.draw();
+    else this.persist();
   }
   abandonUnsaved() {
     if (!this.saved) return;
@@ -315,6 +336,8 @@ export class GuestSync extends Sync {
     this.current = {
       ...this.current,
       data: next,
+      // A delayed sign-in acknowledgement applies to the revision it reviewed.
+      login: undefined,
       undo,
       hashes,
       timestamps: {

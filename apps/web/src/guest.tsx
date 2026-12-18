@@ -146,7 +146,10 @@ export function Temporary({
         {has ? (
           <details className="temporary-menu">
             <summary>Temporary</summary>
-            <button disabled={warning} onClick={() => show("discard")}>
+            <button
+              disabled={warning || sync.protectedChange}
+              onClick={() => show("discard")}
+            >
               Discard anonymous content
             </button>
           </details>

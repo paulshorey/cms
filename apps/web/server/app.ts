@@ -66,6 +66,7 @@ export function application({
 }: Options) {
   const app = express();
   const api = express.Router();
+  const transfers = process.env.CMS_TRANSFERS !== "off";
   const Store = connectPgSimple(session);
   const name = secure ? "__Host-cms" : "cms";
   if (secure) app.set("trust proxy", 1);
@@ -195,8 +196,8 @@ export function application({
         ])
       ).rows[0].auth_subject,
       workspaces: await transaction(pool, (db) => spaces(db, accountId), true),
-      transfers: process.env.CMS_TRANSFERS !== "off",
-      guestMerge: process.env.CMS_GUEST !== "off",
+      transfers,
+      guestMerge: transfers && process.env.CMS_GUEST !== "off",
     });
   });
   api.post("/workspaces", async (req, res) => {
@@ -407,7 +408,7 @@ export function application({
     });
     await pipeline(stream, res);
   });
-  if (process.env.CMS_TRANSFERS !== "off") {
+  if (transfers) {
     const wake = transferWorker(pool, storage, limit);
     app.locals.transferWorker = wake;
     routes(api, pool, storage, wake);

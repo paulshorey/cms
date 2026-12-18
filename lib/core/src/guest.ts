@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { access, requireThat, type DB } from "./db.ts";
+import { access, Fault, requireThat, type DB } from "./db.ts";
 import { uuid, version } from "./model.ts";
 import { snapshot } from "./read.ts";
 import { planTransfer } from "./import.ts";
@@ -52,7 +52,12 @@ export async function guestTarget(db: DB, actor: string, workspace: string) {
 
 // The wire digest binds the reviewed tree, file digests and destination to a single intent.
 // Stage into an ordinary transfer job with no ZIP object and no worker lease.
-export async function beginGuest(db: DB, key: JobKey, bytes: Buffer) {
+export async function beginGuest(
+  db: DB,
+  key: JobKey,
+  bytes: Buffer,
+  fileLimit: number,
+) {
   const digest = hash(bytes);
   if (!(await canRegister(db, key, "import", digest))) return;
   let value: unknown;
@@ -84,10 +89,13 @@ export async function beginGuest(db: DB, key: JobKey, bytes: Buffer) {
       files.length === Object.keys(hashes).length &&
       files.length <= guestLimits.files &&
       description.summary.bytes <= guestLimits.total &&
-      files.every(
-        (f) => hashes[f.ref] && Number(f.byteSize) <= guestLimits.file,
-      ),
+      files.every((f) => hashes[f.ref]),
     "invalid_capture",
+  );
+  requireThat(
+    files.every((f) => Number(f.byteSize) <= fileLimit),
+    413,
+    "too_large",
   );
   const { workspace, parent } = target;
   await db.query(
@@ -127,9 +135,14 @@ export async function guestProgress(
   const digest = job.request_hash;
   if (job.status === "complete") {
     const [result] = await receipts(db, key);
-    await access(db, key.actor, result.workspace, "editor");
+    await access(db, key.actor, result.workspace, "viewer").catch((error) => {
+      if (error instanceof Fault && error.status === 404)
+        throw new Fault(403, "receipt_unavailable");
+      throw error;
+    });
     return { digest, status: "complete", receipt: result };
   }
+  if (job.status === "ready" && !job.live) await retire(db, key);
   if (job.status !== "ready" || !job.live) return { digest, status: "closed" };
   const { operation, id: planId } = job.plan!;
   const missing = Object.keys(job.request.device!.hashes).filter(

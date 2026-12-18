@@ -288,6 +288,49 @@ test("bound sets stay separate after sign-out, review before discard and merge m
   assert.equal(await banner(p).count(), 0);
 });
 
+test("a tab opening its guest writer lock yields to a queued sign-in", async (t) => {
+  const { p, context, origin, login } = await setup(t);
+  await p.addInitScript(() => {
+    const locks = navigator.locks;
+    const request = locks.request.bind(locks);
+    Object.defineProperty(locks, "request", {
+      value(
+        name: string,
+        options: LockOptions | LockGrantedCallback<unknown>,
+        run: LockGrantedCallback<unknown>,
+      ) {
+        if (typeof options === "function") return request(name, options);
+        if (name !== "outline-temporary-writer" || !options.ifAvailable)
+          return request(name, options, run);
+        return request(name, options, async (lock) => {
+          if (lock && !document.body.dataset.writerWaiting) {
+            const events = new BroadcastChannel("cms-events");
+            events.addEventListener("message", (e) => {
+              if (e.data.pauseGuest) document.body.dataset.writerPause = "yes";
+            });
+            document.body.dataset.writerWaiting = "yes";
+            await new Promise<void>((resolve) =>
+              window.addEventListener("releaseWriter", () => resolve(), {
+                once: true,
+              }),
+            );
+            events.close();
+          }
+          return run(lock);
+        });
+      },
+    });
+  });
+  await p.goto(origin);
+  await p.waitForFunction(() => document.body.dataset.writerWaiting === "yes");
+  const loginTab = await context.newPage();
+  await loginTab.goto(origin + "/login");
+  await login(loginTab);
+  await p.waitForFunction(() => document.body.dataset.writerPause === "yes");
+  await p.evaluate(() => window.dispatchEvent(new Event("releaseWriter")));
+  await load(loginTab);
+});
+
 test("invalid file-only parent can be repaired, changed audience needs new consent", async (t) => {
   const { p, c, client, login, origin, snapshot, attach } = await setup(t);
   const editor = await client("editor");
@@ -423,6 +466,92 @@ test("dropped login, staged upload and cleanup acknowledgements recover one merg
   );
   assert.equal((await snapshot()).items.length, 1);
   assert.equal(await banner(p).count(), 0);
+});
+
+test("account sign-in works when the temporary database cannot be opened", async (t) => {
+  const { p, origin, login } = await setup(t);
+  await p.addInitScript(() => {
+    const original = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function (name, version) {
+      if (name === "outline-temporary")
+        throw new DOMException("Storage denied", "SecurityError");
+      return original.call(this, name, version);
+    };
+  });
+  await p.goto(origin);
+  await p.getByText("Storage unavailable", { exact: true }).waitFor();
+  await login();
+  await load(p);
+  await p.getByText(/Temporary storage unavailable/).waitFor();
+  assert.equal(await banner(p).count(), 0);
+});
+
+test("a dropped sign-in acknowledgement cannot bind a later guest revision", async (t) => {
+  const { p, origin, login, snapshot } = await setup(t);
+  await p.goto(origin);
+  await text(p).fill("Before sign-in");
+  await count(p, "1 item, 0 files");
+  await loseResponse(p, "/login$");
+  await login();
+  await p.getByText(/Couldn’t sign in/).waitFor();
+  await click(p, "Close");
+  await text(p).fill("After sign-in was interrupted");
+  await p
+    .getByRole("status")
+    .filter({ hasText: "Saved in this browser" })
+    .waitFor();
+  await p.reload();
+  await load(p);
+  assert.equal(await banner(p).count(), 0);
+  assert.equal((await snapshot()).items.length, 0);
+  await click(p, "Sign out");
+  await p.getByRole("link", { name: "Write without signing in" }).click();
+  await count(p, "1 item, 0 files");
+  await click(p, "After sign-in was interrupted");
+  assert.equal(await text(p).inputValue(), "After sign-in was interrupted");
+});
+
+test("a rejected registration closes its job before a late registration can arrive", async (t) => {
+  const { p, origin, login, snapshot } = await setup(t);
+  await p.goto(origin);
+  await text(p).fill("Keep this draft");
+  await count(p, "1 item, 0 files");
+  await login();
+  await load(p);
+  await p.evaluate(() => {
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (
+        /\/guest\/[0-9a-f-]+$/.test(String(args[0])) &&
+        args[1]?.method === "POST"
+      ) {
+        window.fetch = fetch;
+        window.addEventListener(
+          "releaseRegistration",
+          async () => {
+            const response = await fetch(...args);
+            const state = await response.json();
+            document.body.dataset.lateRegistration = state.status;
+          },
+          { once: true },
+        );
+        return Response.json({ code: "invalid_capture" }, { status: 422 });
+      }
+      return fetch(...args);
+    };
+  });
+  await click(p, "Merge to Personal");
+  await click(p, "Confirm merge");
+  await p.getByText(/Some content couldn’t be accepted/).waitFor();
+  await button(p, "Merge to Personal").waitFor();
+  await p.evaluate(() =>
+    window.dispatchEvent(new Event("releaseRegistration")),
+  );
+  await p.waitForFunction(
+    () => document.body.dataset.lateRegistration === "closed",
+  );
+  assert.equal((await snapshot()).items.length, 0);
+  await count(p, "1 item, 0 files");
 });
 
 test("read-only destinations stay disabled and a delayed upload can be cancelled", async (t) => {

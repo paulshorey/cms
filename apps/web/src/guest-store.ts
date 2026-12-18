@@ -98,6 +98,7 @@ export function same(a: Capture | undefined, b: Capture) {
     a?.id === b.id &&
     a.owner === b.owner &&
     a.data.revision === b.data.revision &&
+    a.login === b.login &&
     a.intent?.id === b.intent?.id
   );
 }
@@ -142,22 +143,25 @@ export async function changeSet(
 // Only a random sign-in attempt id is included with credentials. A reload
 // after losing the login response can finish binding the matching local set.
 export async function prepareLogin() {
-  const [set] = await pendingSets("");
-  if (!set) return;
+  // An unreadable temporary database must not disable account sign-in.
+  // If we can read a saved capture, preserve it unless we can record the link.
+  const [set] = await pendingSets("").catch(() => []);
+  if (!set?.data.items.length) return;
   const login = uuid();
   await changeSet(set, { ...set, login });
   return login;
 }
 export async function bindGuest(owner: string, attempt?: string) {
-  if (!attempt) return;
+  if (!attempt) return false;
   const [set] = await pendingSets("");
-  if (set && set.login === attempt)
-    await changeSet(
-      set,
-      set.data.items.length
-        ? { ...set, login: undefined, owner, captured: Date.now() }
-        : undefined,
-    );
+  if (!set || set.login !== attempt) return false;
+  await changeSet(
+    set,
+    set.data.items.length
+      ? { ...set, login: undefined, owner, captured: Date.now() }
+      : undefined,
+  );
+  return true;
 }
 export async function readBlob(set: Capture, id: string) {
   const tx = (await connection()).transaction(["sets", "files"]);
@@ -171,6 +175,10 @@ export async function readBlob(set: Capture, id: string) {
   const bytes = await tx.objectStore("files").get([set.id, id]);
   if (!bytes) throw Error("File unavailable");
   return new Blob([bytes]);
+}
+export async function captureFile(file: File) {
+  // Digest and persist a single copy of the selected bytes.
+  return new File([await file.arrayBuffer()], file.name, { type: file.type });
 }
 export function fileInfo(file: File, itemId: string): FileInfo {
   const originalName = file.name.normalize("NFC"),

@@ -385,6 +385,8 @@ type Mode = "root" | "folder" | "discard" | "review";
 function issue(e: unknown) {
   if (e instanceof Changed)
     return "Temporary edits changed in another tab. Review the latest copy.";
+  if (e instanceof HttpError && e.code === "receipt_unavailable")
+    return "Access to the destination was removed. Download a backup and ask the workspace owner to restore access so you can check the receipt.";
   if (e instanceof HttpError && [403, 409].includes(e.status))
     return e.code === "already_claimed"
       ? "This temporary workspace has already been merged. Check recent activity."
@@ -399,9 +401,11 @@ export function Pending({ me, sync }: { me: Identity; sync: Sync }) {
   const [message, tell] = useState(""),
     [result, done] = useState<Receipt>();
   const [progress, report] = useState("");
+  const [runningIntent, trackIntent] = useState<string>();
   const [cancelling, cancel] = useState(false);
   const [set] = sets;
-  const running = useRef(false);
+  const running = useRef<AbortController>(undefined);
+  const cancellingIntent = useRef<string>(undefined);
   const mounted = useRef(true);
   const actor = me.accountId;
   useEffect(() => {
@@ -438,32 +442,43 @@ export function Pending({ me, sync }: { me: Identity; sync: Sync }) {
     open(undefined);
     if (set?.intent && !running.current) void run("check");
   }, [revision]);
+  async function showReceipt(receipt?: Receipt) {
+    if (!receipt) return;
+    done(receipt);
+    channel.postMessage({
+      checkAccess: actor,
+      workspaceId: receipt.workspace,
+    });
+    if (mounted.current && sync.space.id === receipt.workspace)
+      await sync.sync(true);
+  }
   async function run(
     action: "resume" | "check" | "cancel",
     target?: Target,
     path?: string,
   ) {
     if (!set || running.current) return;
-    running.current = true;
+    const controller = new AbortController();
+    running.current = controller;
     report("Checking merge…");
     tell("");
     open(undefined);
+    let id = set.intent?.id;
     try {
       const source = target ? await freeze(set, target, path!) : set;
-      const result = await merge(source, action, report);
-      if (result) {
-        done(result);
-        channel.postMessage({
-          checkAccess: actor,
-          workspaceId: result.workspace,
-        });
-        if (mounted.current && sync.space.id === result.workspace)
-          await sync.sync(true);
-      }
+      id = source.intent?.id;
+      trackIntent(id);
+      await showReceipt(await merge(source, action, report, controller.signal));
     } catch (e) {
-      if (action !== "check") tell(issue(e));
+      if (
+        action !== "check" &&
+        !controller.signal.aborted &&
+        (!id || cancellingIntent.current !== id)
+      )
+        tell(issue(e));
     } finally {
-      running.current = false;
+      running.current = undefined;
+      trackIntent(undefined);
       report("");
     }
   }
@@ -524,22 +539,21 @@ export function Pending({ me, sync }: { me: Identity; sync: Sync }) {
               {progress ? (
                 <>
                   <strong>{progress}</strong>
-                  {set.intent && (
+                  {runningIntent && set.intent?.id === runningIntent && (
                     <button
                       disabled={cancelling}
                       onClick={async () => {
+                        const controller = running.current;
+                        cancellingIntent.current = runningIntent;
                         cancel(true);
                         try {
                           const receipt = await merge(set, "cancel", () => {});
-                          if (receipt) {
-                            done(receipt);
-                            await sync.sync(true);
-                          }
-                        } catch {
-                          tell(
-                            "Check recent activity to verify the merge status.",
-                          );
+                          controller?.abort();
+                          await showReceipt(receipt);
+                        } catch (e) {
+                          if (!(e instanceof Changed)) tell(issue(e));
                         } finally {
+                          cancellingIntent.current = undefined;
                           cancel(false);
                         }
                       }}

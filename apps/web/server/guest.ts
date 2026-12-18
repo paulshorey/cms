@@ -28,6 +28,7 @@ export function guestRoutes(
   wake: () => void,
 ) {
   const path = "/guest/:job";
+  const fileLimit = Math.min(limit, guestLimits.file);
   const key = (req: Request, res: Response) => ({
     actor: res.locals.actor as string,
     id: uuid.parse(req.params.job),
@@ -60,7 +61,7 @@ export function guestRoutes(
       requireThat(process.env.CMS_GUEST !== "off", 503, "guest_disabled");
       requireThat(Buffer.isBuffer(req.body), 422, "invalid_request");
       const job = key(req, res);
-      await transaction(pool, (db) => beginGuest(db, job, req.body));
+      await transaction(pool, (db) => beginGuest(db, job, req.body, fileLimit));
       res.json(await transaction(pool, (db) => guestProgress(db, job)));
     },
   );
@@ -80,7 +81,7 @@ export function guestRoutes(
     dest: tmpdir(),
     limits: {
       files: 1,
-      fileSize: Math.min(limit, guestLimits.file) + 1,
+      fileSize: fileLimit + 1,
       fields: 0,
       parts: 2,
     },
@@ -93,6 +94,7 @@ export function guestRoutes(
       const file = req.file;
       requireThat(file, 422, "missing_file");
       try {
+        requireThat(file.size <= fileLimit, 413, "too_large");
         const job = key(req, res),
           ref = String(req.params.ref);
         const expected = await transaction(
@@ -105,8 +107,7 @@ export function guestRoutes(
           originalname: expected.file.originalName,
         });
         requireThat(
-          file.size <= limit &&
-            info.digest === expected.hash &&
+          info.digest === expected.hash &&
             info.originalName === expected.file.originalName &&
             info.mediaType === expected.file.mediaType &&
             info.byteSize === expected.file.byteSize,

@@ -9,6 +9,7 @@ import {
   same,
   pendingSets,
   hasContent,
+  captureFile,
   fileInfo,
   validateSize,
   type Capture,
@@ -36,6 +37,7 @@ export async function merge(
   set: Capture,
   action: "resume" | "cancel" | "check",
   progress: (s: string) => void,
+  signal?: AbortSignal,
 ): Promise<Receipt | undefined> {
   const { intent, owner } = set;
   if (!intent || !owner) throw new Changed();
@@ -49,10 +51,15 @@ export async function merge(
   };
   const close = () =>
     request<GuestProgress>(root + "/cancel", owner, { digest: intent.digest });
+  const settle = (next?: Capture) =>
+    changeSet(set, next).catch((error: unknown) => {
+      // A parallel resume or cancel may have settled this exact intent first.
+      if (!(error instanceof Changed)) throw error;
+    });
   const finish = async (state: GuestProgress) => {
     if (state.digest !== intent.digest) throw new Changed();
     if (state.status === "closed") {
-      await changeSet(set, { ...set, intent: undefined });
+      await settle({ ...set, intent: undefined });
       return;
     }
     if (state.status === "complete") {
@@ -67,22 +74,22 @@ export async function merge(
       )
         throw new Changed();
       // Only a receipt for these exact bytes and destination retires the frozen set.
-      await changeSet(set);
+      await settle();
       return result;
     }
   };
   await verify();
   if ((await digest(bytes)) !== intent.digest) throw new Changed();
-  let state: GuestProgress | undefined;
   progress("Checking merge…");
   try {
+    let state: GuestProgress;
     if (action === "cancel") return await finish(await close());
     try {
-      state = await request<GuestProgress>(root, owner);
+      state = await request<GuestProgress>(root, owner, undefined, signal);
     } catch (e) {
       if (!(e instanceof HttpError && e.status === 404)) throw e;
       if (action === "check") return;
-      state = await request<GuestProgress>(root, owner, bytes);
+      state = await request<GuestProgress>(root, owner, bytes, signal);
     }
     if (state.digest !== intent.digest) throw new Changed();
     if (state.status !== "ready" || action === "check")
@@ -95,19 +102,22 @@ export async function merge(
       if (!fileId) throw new Changed();
       const form = new FormData();
       form.set("file", await readBlob(set, fileId), "file");
-      await request(root + "/files/" + ref, owner, form);
+      await request(root + "/files/" + ref, owner, form, signal);
     }
     await verify();
     progress("Merging into " + intent.path + "…");
-    const receipt = await request<Receipt>(job + "/commit", owner, {
-      planId,
-      operation,
-      acceptShared: target.shared,
-      anotherCopy: false,
-    });
+    const receipt = await request<Receipt>(
+      job + "/commit",
+      owner,
+      { planId, operation, acceptShared: target.shared, anotherCopy: false },
+      signal,
+    );
     return await finish({ digest: intent.digest, status: "complete", receipt });
   } catch (error) {
+    if (signal?.aborted) return;
     if (action !== "resume" || error instanceof Changed) throw error;
+    if (error instanceof HttpError && error.code === "receipt_unavailable")
+      throw error;
     // An interrupted response is ambiguous. Consult the original job before
     // offering a retry. Release the intent only after a terminal state.
     const rejected =
@@ -116,15 +126,24 @@ export async function merge(
       error.code !== "wrong_account";
     let latest: GuestProgress | undefined;
     try {
-      latest = await request<GuestProgress>(root, owner);
+      latest = await request<GuestProgress>(root, owner, undefined, signal);
     } catch (e) {
-      if (rejected && !state && e instanceof HttpError && e.status === 404)
-        await changeSet(set, { ...set, intent: undefined });
-      throw error;
+      if (!rejected || !(e instanceof HttpError) || e.status !== 404)
+        throw error;
+      // A GET can miss a registering transaction. Close by id and wait for
+      // the result before unlocking this capture for repair or another plan.
+      latest = await close();
     }
+    if (latest.digest !== intent.digest) throw new Changed();
     if (latest.status === "ready" && rejected) latest = await close();
     const receipt = await finish(latest);
     if (receipt) return receipt;
+    if (
+      latest.status === "closed" &&
+      error instanceof HttpError &&
+      error.code === "job_closed"
+    )
+      return;
     throw error;
   }
 }
@@ -145,9 +164,10 @@ export async function repair(
   const added = new Map<string, Blob>();
   if (file) {
     const info = fileInfo(file, old.itemId);
+    const captured = await captureFile(file);
     data.attachments[index] = info;
-    hashes[info.id] = await digest(file);
-    added.set(info.id, file);
+    hashes[info.id] = await digest(captured);
+    added.set(info.id, captured);
   } else data.attachments.splice(index, 1);
   const row = data.items.find((i) => i.id === old.itemId)!;
   if (!hasContent(data, row.id)) {

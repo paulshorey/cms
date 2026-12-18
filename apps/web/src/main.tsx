@@ -18,8 +18,7 @@ import { Transfers, resume } from "./transfers";
 import { TransferContext, type Intent } from "./transfer-actions";
 import { Temporary } from "./guest";
 import { Pending } from "./guest-panel";
-import { signIn } from "./guest-sync";
-import { bindGuest } from "./guest-store";
+import { recoverGuest, signIn } from "./guest-sync";
 import "./style.css";
 
 function Login({
@@ -434,9 +433,7 @@ function App() {
       }
       try {
         const verified = await request<Identity>("/me");
-        await bindGuest(verified.accountId, verified.captureAttempt).catch(
-          () => {},
-        );
+        await recoverGuest(verified).catch(() => {});
         await quarantine(verified).catch(() => {});
         update(verified);
       } catch (e) {

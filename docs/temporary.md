@@ -15,6 +15,8 @@ The persistent banner counts saved items at every depth and each attachment, inc
 
 Sign-out hides account-bound temporary work. Sign back into that account in the same browser to continue. If you captured more work between visits, unfinished transfers appear first, followed by the most recent set. Each set has its own decision. A cancelled or rejected merge leaves the temporary content intact.
 
+If sign-in is interrupted and you keep editing, those edits stay in Temporary. If a later reload opens your account, sign out and return to Temporary to continue or try signing in again.
+
 **Resume merge** reuses the original request and uploads missing files. If confirmation was interrupted, the app checks the saved receipt first. **Cancel merge** closes the attempt or returns an already committed result. Keep your browser data until recovery completes. You cannot discard or repair a set while the commit is uncertain. If access to the destination has been revoked, keep a backup and ask its owner to restore access before checking the receipt.
 
 ## Limits

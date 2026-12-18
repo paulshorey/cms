@@ -11,6 +11,7 @@ import { TextTree } from "./text-tree";
 import { itemPath, title, treeRows } from "./hierarchy";
 import { indexTree, apply } from "./tree";
 import { uuid, request, digest } from "./http";
+import { captureFile } from "./guest-store";
 import type { Sync } from "./sync";
 
 function Recovery({ sync }: { sync: Sync }) {
@@ -289,7 +290,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
     } else sync.enqueue({ op: "setText", itemId: row.id, data: { body } });
   }
   async function attach(selected: File) {
-    if (!item || !connected) return;
+    if (!item || !sync.connected) return;
     if (sync.guest && selected.size > 10 * 1024 ** 2) {
       report("Choose a file up to 10 MiB.");
       return;
@@ -299,6 +300,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
       return;
     }
     sync.protectedChange = true;
+    if (sync.guest) sync.draw();
     upload(true);
     try {
       if (sync.guest && navigator.storage?.estimate) {
@@ -314,7 +316,8 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
           return;
         }
       }
-      const checksum = await digest(selected);
+      const captured = sync.guest ? await captureFile(selected) : selected;
+      const checksum = await digest(captured);
       const ok = sync.enqueue(
         {
           op: "upload",
@@ -327,7 +330,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
             digest: checksum,
           },
         },
-        selected,
+        captured,
       );
       if (ok) {
         setDraft((prev) => (prev?.id === item.id ? undefined : prev));
@@ -341,6 +344,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
       report("File could not be read.");
     } finally {
       sync.protectedChange = false;
+      if (sync.guest) sync.draw();
       upload(false);
     }
   }
