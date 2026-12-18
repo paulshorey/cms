@@ -90,6 +90,7 @@ function Workspace({
   );
   const [notice, setNotice] = useState("");
   const [leaving, setLeaving] = useState(false);
+  const navigation = React.useRef(0);
   useEffect(() => {
     void sync.start();
     const check = () => void sync.sync(true);
@@ -105,6 +106,12 @@ function Workspace({
     };
     document.addEventListener("visibilitychange", visible);
     const broadcast = async (e: MessageEvent) => {
+      if (
+        sync.leader &&
+        e.data.checkAccess === me.accountId &&
+        e.data.workspaceId === space.id
+      )
+        check();
       if (e.data.freeze === me.accountId) {
         sync.stop();
         setLeaving(true);
@@ -129,14 +136,22 @@ function Workspace({
     };
   }, [sync]);
   const go = async (w: string, target = mode, selected?: string) => {
+    const intent = ++navigation.current;
+    const hadProblem = !!sync.meta.problem;
     // Preview deliberately leaves pending writes to an editor. Give the
     // current editor a chance to send the last keystrokes before leaving.
     if (target === "preview" && sync.connected && sync.meta.queue.length) {
-      if (sync.busy) await sync.sync();
+      await sync.waitForSync();
       if (sync.connected && sync.meta.queue.length) await sync.sync();
     }
     await sync.flush();
-    if (sync.failed || sync.stopped) return;
+    if (
+      intent !== navigation.current ||
+      sync.failed ||
+      sync.stopped ||
+      (target === "preview" && !hadProblem && sync.meta.problem)
+    )
+      return;
     const id =
       selected && sync.view?.items.some((i) => i.id === selected)
         ? selected
@@ -208,9 +223,9 @@ function Workspace({
   const status = sync.failed
     ? "Not saved — copy your text"
     : sync.preview
-      ? sync.online
-        ? "Read only"
-        : "Read only · Offline"
+      ? "Read only" +
+        (sync.online ? "" : " · Offline") +
+        (sync.meta.problem ? " · Review needed" : "")
       : sync.unsupported
         ? "Read only · local storage or locks unavailable"
         : !sync.leader

@@ -217,7 +217,7 @@ test("T18 · rapid parent, child and grandchild edits survive a delayed save and
 });
 
 test("T19 · resolving a stale parent preserves interleaved edits on children and siblings", async (t) => {
-  const { page: p, login, create, send, snapshot } = await setup(t);
+  const { page: p, url, login, create, send, snapshot } = await setup(t);
   const root = await create("Parent");
   const a = await create("Same label", root);
   const b = await create("Same label", root);
@@ -261,5 +261,134 @@ test("T19 · resolving a stale parent preserves interleaved edits on children an
   assert.equal(
     (await snapshot()).items.find((i) => i.id === b)?.body,
     "Saved before preview",
+  );
+
+  await button(p, "Text tree").click();
+  await status(p, "Synced");
+  await send(root, "2", "setText", { body: "Remote change before preview" });
+  await field(root).fill("Local change before preview");
+  await button(p, "Preview").click();
+  await status(p, "Review needed");
+  assert.equal(p.url(), url + "/text");
+  assert.equal(
+    await p.getByLabel("Mine", { exact: true }).inputValue(),
+    "Local change before preview",
+  );
+  await button(p, "Preview").click();
+  await status(p, "Read only · Review needed");
+  await p
+    .getByText("A pending change needs review.", { exact: false })
+    .waitFor();
+});
+
+test("T20 · Preview learning of a role change preserves the writer's durable edits", async (t) => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const { origin, password, client } = await fixture(t);
+  const owner = await client("paul");
+  const editor = await client("editor");
+  const member = owner.path + "/members/" + editor.actor;
+  await owner.call(member, { role: "editor" }, 200, "PUT");
+  const id = randomUUID();
+  await owner.call(owner.path + "/commands", {
+    itemId: id,
+    mutationId: randomUUID(),
+    baseVersion: "0",
+    op: "create",
+    data: { body: "Shared original", parentId: null },
+  });
+  const context = await browser.newContext();
+  context.setDefaultTimeout(7000);
+  const writer = await context.newPage();
+  const url = origin + "/w/" + owner.w;
+  await writer.goto(url + "/i/" + id);
+  await writer.getByLabel("Username").fill("editor");
+  await writer.getByLabel("Password").fill(password);
+  await button(writer, "Sign in").click();
+  await status(writer, "Synced · Available offline");
+
+  const preview = await context.newPage();
+  await preview.goto(url + "/preview");
+  const body = preview.locator(".preview-body");
+  await body.waitFor();
+  const gate = Promise.withResolvers<void>();
+  await writer.route(
+    "**/api/v1/me",
+    async (route) => {
+      await gate.promise;
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  try {
+    await writer.getByLabel("Text", { exact: true }).fill("Local draft");
+    await status(writer, "Saved on this device");
+    await owner.call(member, { role: "viewer" }, 200, "PUT");
+    const refreshed = preview.waitForResponse("**/snapshot");
+    await button(preview, "Sync").click();
+    await refreshed;
+    await preview.getByText("Shared original", { exact: true }).waitFor();
+    assert.equal(
+      await preview
+        .getByRole("status")
+        .filter({ hasText: "Available offline" })
+        .count(),
+      0,
+    );
+    assert.equal(
+      await preview.getByText("Local draft", { exact: true }).count(),
+      0,
+    );
+  } finally {
+    gate.resolve();
+  }
+
+  await button(writer, "Sync").click();
+  await writer.getByText(/Edits paused after an access change/).waitFor();
+  const input = writer.getByLabel("Text", { exact: true });
+  await input.waitFor();
+  assert.equal(await input.inputValue(), "Shared original");
+  assert.equal(await writer.getByText(/Not saved/).count(), 0);
+
+  await button(preview, "Sync").click();
+  await status(preview, "Available offline");
+  await context.setOffline(true);
+  await preview.reload();
+  await status(preview, "Read only · Offline · Available offline");
+  assert.equal(await body.textContent(), "Shared original");
+  await context.setOffline(false);
+  await owner.call(member, { role: "editor" }, 200, "PUT");
+  await button(writer, "Sync").click();
+  await button(writer, "Resume pending edits").click();
+  await status(writer, "Synced");
+  assert.equal(await input.inputValue(), "Local draft");
+
+  await writer.route("**/api/v1/me", (route) =>
+    route.abort("internetdisconnected"),
+  );
+  await input.fill("Retained after revocation");
+  await status(writer, "Saved on this device");
+  await owner.call(member, undefined, 200, "DELETE");
+  await button(preview, "Sync").click();
+  await preview.getByText("No active items in this workspace.").waitFor();
+  await writer.close();
+  await context.setOffline(true);
+  await preview.reload();
+  await status(preview, "Read only · Offline");
+  assert.equal(await preview.getByLabel("Workspace").inputValue(), editor.w);
+  assert.equal(await body.count(), 0);
+  await owner.call(member, { role: "editor" }, 200, "PUT");
+  await context.setOffline(false);
+  await preview.goto(url + "/i/" + id);
+  await preview.getByText(/Edits paused after an access change/).waitFor();
+  assert.equal(
+    await preview.getByLabel("Text", { exact: true }).inputValue(),
+    "Local draft",
+  );
+  await button(preview, "Resume pending edits").click();
+  await status(preview, "Synced");
+  assert.equal(
+    (await owner.call(owner.path + "/items/" + id)).body,
+    "Retained after revocation",
   );
 });

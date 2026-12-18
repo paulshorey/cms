@@ -83,7 +83,9 @@ export function Preview({ sync }: { sync: Sync }) {
       </div>
       {!!sync.meta.queue.length && !sync.meta.held && (
         <p className="notice">
-          Includes pending changes from this device. Open an editor to sync.
+          {sync.meta.problem
+            ? "A pending change needs review. Open an editor to review it."
+            : "Includes pending changes from this device. Open an editor to sync."}
         </p>
       )}
       {!rows.length && <p>No active items in this workspace.</p>}
