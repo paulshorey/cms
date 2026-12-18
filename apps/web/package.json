@@ -1,0 +1,42 @@
+{
+  "name": "@cms/web",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "vite build && node --import tsx server/shell.ts",
+    "dev": "pnpm build && pnpm start",
+    "start": "node --env-file-if-exists=.env --import tsx server/main.ts",
+    "check": "tsc",
+    "admin": "node --env-file-if-exists=.env --import tsx server/admin.ts",
+    "db:migrate": "pnpm admin migrate",
+    "test": "node --import tsx --test --test-concurrency=1 tests/*.test.ts"
+  },
+  "dependencies": {
+    "@cms/core": "workspace:*",
+    "@aws-sdk/client-s3": "^3",
+    "express": "^5",
+    "express-session": "^1",
+    "connect-pg-simple": "^10",
+    "express-rate-limit": "^8",
+    "helmet": "^8",
+    "file-type": "^21",
+    "multer": "^2",
+    "idb": "^8",
+    "react": "^19",
+    "react-dom": "^19",
+    "pg": "^8",
+    "tsx": "^4",
+    "zod": "^4"
+  },
+  "devDependencies": {
+    "@types/pg": "^8",
+    "@types/express": "^5",
+    "@types/express-session": "^1",
+    "@types/connect-pg-simple": "^7",
+    "@types/multer": "^2",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "playwright": "^1.58",
+    "vite": "^8"
+  }
+}

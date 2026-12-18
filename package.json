@@ -1,0 +1,29 @@
+{
+  "name": "cms",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.28.1",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "pnpm --filter @cms/web dev",
+    "start": "pnpm --filter @cms/web start",
+    "test": "turbo run test",
+    "check": "turbo run check && tsc --noEmit",
+    "verify": "pnpm check && pnpm build && pnpm test",
+    "db:migrate": "pnpm --filter @cms/web db:migrate",
+    "db:seed": "pnpm --filter @cms/web admin seed",
+    "files:cleanup": "pnpm --filter @cms/web admin cleanup",
+    "format": "prettier --write .",
+    "railway:plan": "railway config plan --file .railway/railway.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "turbo": "^2",
+    "typescript": "5.9.3",
+    "railway": "3.26.0",
+    "prettier": "^3"
+  }
+}

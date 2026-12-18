@@ -1,0 +1,250 @@
+import { test } from "node:test";
+import { randomUUID } from "node:crypto";
+import assert from "node:assert/strict";
+import { fixture } from "./fixture.ts";
+import { mutate, transaction, snapshot } from "@cms/core";
+import { indexTree, apply } from "../src/tree.ts";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+test("T01–05,09,10,12 · real API, PostgreSQL and private objects", async (t) => {
+  const { db, client, files, dir } = await fixture(t);
+  const { actor, call, w, path } = await client("paul"),
+    editor = await client("editor"),
+    viewer = await client("viewer"),
+    other = await client("other");
+  const a = randomUUID(),
+    b = randomUUID(),
+    c = randomUUID(),
+    d = randomUUID(),
+    e = randomUUID();
+  const command = (
+    itemId: string,
+    baseVersion: string,
+    op: string,
+    data: unknown,
+    mutationId = randomUUID(),
+  ) => ({ op, itemId, baseVersion, data, mutationId });
+  const send = (
+    id: string,
+    v: string,
+    op: string,
+    data: unknown,
+    status = 200,
+  ) => call(path + "/commands", command(id, v, op, data), status);
+  const item = (id: string) => path + "/items/" + id;
+  const read = () => call(path + "/snapshot");
+  await call(path + "/members/" + actor, { role: "editor" }, 422, "PUT");
+  await call(path + "/members/" + editor.actor, { role: "editor" }, 200, "PUT");
+  await call(path + "/members/" + viewer.actor, { role: "viewer" }, 200, "PUT");
+  await viewer.call(path + "/members", undefined, 403);
+  await other.call(path + "/snapshot", undefined, 404);
+  await viewer.call(
+    path + "/commands",
+    command(a, "0", "create", { parentId: null, body: "No" }),
+    403,
+  );
+  await call(
+    path + "/commands",
+    command(a, "0", "create", { parentId: null, body: "no" }),
+    403,
+    "POST",
+    editor.actor,
+  );
+  await send(a, "0", "create", { body: " ", parentId: null }, 422);
+  await send(a, "0", "create", { body: "Japan trip", parentId: null });
+  await send(b, "0", "create", { body: "Renew passport", parentId: a });
+  await send(c, "0", "create", { body: "Take photo", parentId: b });
+  await send(d, "0", "create", { numberValue: "0", parentId: null });
+  await send(d, "1", "setFields", { numberValue: null }, 422);
+  await send(a, "1", "move", { parentId: c }, 422);
+  await send(a, "1", "move", { parentId: a }, 422);
+  await send(
+    b,
+    "1",
+    "setFields",
+    { taskStatus: null, dueOn: "2026-12-24" },
+    422,
+  );
+  await send(b, "1", "setFields", {
+    dueOn: "2026-12-24",
+    dateValue: "2027-01-01",
+    numberValue: "-123456789987654321.123000",
+  });
+  await send(b, "2", "setFields", { taskStatus: "done" });
+  const b3 = await call(item(b));
+  assert(b3.completedAt);
+  assert.equal(b3.numberValue, "-123456789987654321.123000");
+  assert.equal(b3.dueOn, "2026-12-24");
+  await send(b, "3", "setFields", { taskStatus: null });
+  const b4 = await call(item(b));
+  assert.equal(b4.completedAt, null);
+  assert.equal(b4.dueOn, null);
+  assert.equal(b4.dateValue, "2027-01-01");
+  await send(b, "4", "move", { parentId: null });
+  assert.equal((await call(item(c))).parentId, b);
+  await send(b, "5", "move", { parentId: a });
+  const retry = command(b, "6", "setText", { body: "Renew today" });
+  const ack = await call(path + "/commands", retry);
+  for (let n = 0; n < 2; n++)
+    assert.deepEqual(await call(path + "/commands", retry), ack);
+  assert.equal(
+    (
+      await call(
+        path + "/commands",
+        { ...retry, data: { body: "reused" } },
+        409,
+      )
+    ).code,
+    "mutation_reused",
+  );
+  assert.equal(
+    (await send(b, "6", "setText", { body: "stale" }, 409)).current.body,
+    "Renew today",
+  );
+  await viewer.call(item(b) + "/history", undefined, 403);
+  await editor.call(path + "/receipts/" + retry.mutationId, undefined, 404);
+  assert.equal((await call(item(b) + "/history")).length, 7);
+  assert.equal(
+    (await call(item(b) + "/history/1")).state.body,
+    "Renew passport",
+  );
+  await send(d, "1", "setLink", { targetId: b, present: true });
+  await send(b, "7", "setLink", { targetId: d, present: true });
+  const outsiderItem = randomUUID();
+  await other.call(
+    other.path + "/commands",
+    command(outsiderItem, "0", "create", { parentId: null, body: "other" }),
+  );
+  await send(b, "8", "move", { parentId: outsiderItem }, 404);
+  await send(b, "8", "setLink", { targetId: outsiderItem, present: true }, 404);
+  await assert.rejects(
+    db.query("UPDATE items SET parent_id=$1 WHERE id=$2", [outsiderItem, b]),
+    { code: "23503" },
+  );
+  function form(
+    v: string,
+    filename = "receipt.txt",
+    size = 64,
+    mid = randomUUID(),
+  ) {
+    const f = new FormData();
+    f.set("file", new Blob(["x".repeat(size)]), filename);
+    f.set("baseVersion", v);
+    f.set("mutationId", mid);
+    if (v === "0") f.set("parentId", "root");
+    return f;
+  }
+  const upload = item(b) + "/attachments";
+  await call(upload, form("8", "bogus.png"), 415);
+  await call(upload, form("8", "big.txt", 40000), 413);
+  const mid = randomUUID(),
+    uploaded = await call(upload, form("8", "receipt.txt", 64, mid));
+  assert.deepEqual(
+    await call(upload, form("8", "receipt.txt", 64, mid)),
+    uploaded,
+  );
+  const fid = uploaded.attachment.id,
+    download = upload + "/" + fid;
+  const second = (await call(item(e) + "/attachments", form("0"))).attachment
+    .id;
+  assert.notEqual(second, fid);
+  await send(e, "1", "removeAttachment", { attachmentId: second }, 422);
+  await assert.rejects(
+    db.query("UPDATE attachments SET item_id=$1 WHERE id=$2", [e, fid]),
+    { code: "23514" },
+  );
+  assert.equal((await viewer.call(download)).length, 64);
+  await call(item(e) + "/attachments/" + fid, undefined, 404);
+  await send(b, "9", "restoreText", { fromVersion: "1" });
+  const restored = await call(item(b));
+  assert.equal(restored.body, "Renew passport");
+  assert.equal(restored.parentId, a);
+  assert.equal(restored.attachments.length, 1);
+  await send(c, "1", "setArchived", { archived: true });
+  await send(a, "1", "setArchived", { archived: true });
+  assert.equal((await read()).links.length, 0);
+  await call(download, undefined, 404);
+  await call(item(b) + "/history", undefined, 404);
+  await send(b, "10", "move", { parentId: null }, 404);
+  await send(c, "2", "setArchived", { archived: false }, 404);
+  await send(a, "2", "setArchived", { archived: false });
+  assert.equal((await read()).links.length, 2);
+  await call(item(c), undefined, 404);
+  await send(b, "10", "removeAttachment", { attachmentId: fid });
+  await call(download, undefined, 404);
+  await call(item(e) + "/attachments/" + second);
+  await writeFile(join(dir, "cms", randomUUID()), "orphan");
+  assert.deepEqual(await files.cleanup(db, Date.now() + 1000), {
+    removed: 2,
+    failures: 0,
+  });
+  await call(item(e) + "/attachments/" + second);
+  const edit = command(d, "2", "setText", { body: "budget" });
+  await editor.call(path + "/commands", edit);
+  await call(path + "/members/" + editor.actor, undefined, 200, "DELETE");
+  await editor.call(path + "/commands", edit, 404);
+  await editor.call(path + "/receipts/" + edit.mutationId, undefined, 404);
+  const race = await Promise.allSettled(
+    [
+      [a, d, "3"],
+      [d, a, "3"],
+    ].map(([itemId, parentId, baseVersion]) =>
+      mutate(db, actor, w, {
+        op: "move",
+        itemId,
+        mutationId: randomUUID(),
+        baseVersion,
+        data: { parentId },
+      }),
+    ),
+  );
+  assert.equal(race.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(
+    race.find((r) => r.status === "rejected")?.reason.code,
+    "parent_cycle",
+  );
+  assert.equal((await read()).items.length, 4);
+});
+test("T14 · 5000 items, depth 100, 10000 references", async (t) => {
+  const { db, client } = await fixture(t);
+  const { actor, w } = await client("paul");
+  await db.query(
+    `INSERT INTO items(id,workspace_id,parent_id,sort_key,body,created_by,updated_by)
+ SELECT md5(n::text)::uuid,$1,CASE WHEN n BETWEEN 2 AND 100 THEN md5((n-1)::text)::uuid END,n,'Note '||n,$2,$2 FROM generate_series(1,5000) n`,
+    [w, actor],
+  );
+  await db.query(
+    `INSERT INTO item_links(workspace_id,source_id,target_id,created_by)
+ SELECT $1,md5(n::text)::uuid,md5(((n+offset_n)%5000+1)::text)::uuid,$2 FROM generate_series(1,5000) n CROSS JOIN generate_series(0,1) offset_n`,
+    [w, actor],
+  );
+  const start = performance.now(),
+    s = await transaction(db, (db) => snapshot(db, actor, w), true),
+    fetched = performance.now();
+  const tree = indexTree(s),
+    indexed = performance.now();
+  assert.equal(tree.visible.size, 5000);
+  assert.equal(s.links.length, 10000);
+  const search = Array.from(tree.visible.values()).filter((i) =>
+      i.body.includes("4999"),
+    ),
+    searched = performance.now();
+  indexTree(
+    apply(s, {
+      itemId: search[0].id,
+      baseVersion: "1",
+      mutationId: randomUUID(),
+      op: "setText",
+      data: { body: "Changed" },
+    }),
+  );
+  const changed = performance.now();
+  console.log({
+    bytes: Buffer.byteLength(JSON.stringify(s)),
+    snapshot: fetched - start,
+    index: indexed - fetched,
+    search: searched - indexed,
+    edit: changed - searched,
+  });
+});
