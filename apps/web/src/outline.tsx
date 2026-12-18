@@ -5,6 +5,7 @@ import {
   type Fields,
   type HistoryEntry,
 } from "@cms/core/model";
+import { ItemActions } from "./transfer-actions";
 import { TextTree } from "./text-tree";
 import { itemPath, title, treeRows } from "./hierarchy";
 import { indexTree, apply } from "./tree";
@@ -178,6 +179,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
   const [search, filter] = useState(""),
     [picker, pick] = useState<"move" | "link">(),
     [term, query] = useState("");
+  const [resolveRef, resolve] = useState<string>();
   const [showHistory, history] = useState(false),
     [error, report] = useState("");
   const [number, setNumber] = useState<string>(),
@@ -489,6 +491,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                     {i.taskStatus === "done" ? "✓ " : ""}
                     {name(i)}
                   </button>
+                  {draft?.id !== i.id && <ItemActions id={i.id} compact />}
                   <button
                     aria-label={"Add child to " + name(i)}
                     disabled={!editing || draft?.id === i.id}
@@ -638,6 +641,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                   >
                     History
                   </button>
+                  {!fresh && <ItemActions id={item.id} />}
                 </div>
                 {picker && (
                   <div
@@ -880,6 +884,58 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                   </button>
                 </div>
                 <h3>Links</h3>
+                {item.unresolved?.map((ref) => (
+                  <div key={ref} className="line">
+                    <span>Outside this backup</span>
+                    {resolveRef === ref ? (
+                      <select
+                        aria-label="Resolve outside link"
+                        value=""
+                        disabled={!connected}
+                        onChange={(e) => {
+                          if (e.target.value)
+                            sync.enqueue({
+                              op: "resolveLink",
+                              itemId: item.id,
+                              data: {
+                                referenceId: ref,
+                                targetId: e.target.value,
+                              },
+                            });
+                        }}
+                      >
+                        <option value="">Link to an item…</option>
+                        {[...visible.values()]
+                          .filter((n) => n.id !== item.id)
+                          .map((n) => (
+                            <option key={n.id} value={n.id}>
+                              {path(n)}
+                            </option>
+                          ))}
+                      </select>
+                    ) : (
+                      <button
+                        disabled={!connected}
+                        onClick={() => resolve(ref)}
+                      >
+                        Resolve
+                      </button>
+                    )}
+                    <button
+                      disabled={!connected}
+                      onClick={() =>
+                        sync.enqueue({
+                          op: "resolveLink",
+                          itemId: item.id,
+                          data: { referenceId: ref, targetId: null },
+                        })
+                      }
+                    >
+                      Remove reference
+                    </button>
+                  </div>
+                ))}
+
                 {outgoing.get(item.id)?.map((k) => (
                   <div className="line" key={k}>
                     <button onClick={() => go(k)}>
@@ -889,7 +945,10 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                       Unlink
                     </button>
                   </div>
-                )) ?? <small>No outgoing links</small>}
+                )) ??
+                  (!item.unresolved?.length && (
+                    <small>No outgoing links</small>
+                  ))}
                 <h3>Linked from</h3>
                 {incoming.get(item.id)?.map((k) => (
                   <button key={k} onClick={() => go(k)}>

@@ -2,7 +2,7 @@
 
 **Design proposal · December 2026**
 
-This is an implementation plan. The current app still requires a login and has no user-facing ZIP reader or writer.
+**Implementation update.** The [shipped content backup scope](backups.md) supersedes the earlier product sketches below. One ZIP contains one workspace or branch. The header chooses a workspace. Item actions are fixed to that item. Account-wide packages, multiple workspace selections, history supplements, guest capture and editor handoff are outside this release. The app still requires a login. The sections below preserve the broader proposal and its original baseline for future work.
 
 ## Recommendation
 
@@ -33,7 +33,7 @@ A restore creates an independent copy. Live sync continues to edit an existing i
 
 For manual ZIP restores, default to the last private workspace the user owns or a new private workspace. Guest merges use the active workspace instead. Never silently deposit personal work into a shared team space. Show its audience before confirmation. An account archive defaults to a separate new private workspace per source workspace. Allow a separate destination per source, including the same existing parent for several sources. Group the sources by destination workspace, keep their displayed order within each group and report each group's result separately.
 
-## What is ready today
+## Baseline before implementation
 
 The current [schema](../lib/core/migrations/001_baseline.sql), [write path](../lib/core/src/write.ts) and [browser sync](../apps/web/src/sync.ts) support more features. Preserve the following boundaries.
 

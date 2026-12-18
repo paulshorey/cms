@@ -65,6 +65,21 @@ export function apply(
       if (c.data.present)
         links = [...links, { sourceId: id, targetId: c.data.targetId }];
       break;
+    case "resolveLink": {
+      item = {
+        ...item,
+        unresolved: item.unresolved?.filter(
+          (ref) => ref !== c.data.referenceId,
+        ),
+      };
+      const targetId = c.data.targetId;
+      if (
+        targetId &&
+        !links.some((l) => l.sourceId === id && l.targetId === targetId)
+      )
+        links = [...links, { sourceId: id, targetId }];
+      break;
+    }
     case "setArchived":
       item = { ...item, archived: c.data.archived };
       break;
@@ -138,6 +153,8 @@ export function affected(s: Snapshot, c: RequestCommand) {
       return Object.fromEntries(
         Object.keys(c.data).map((k) => [k, i?.[k as keyof Item]]),
       );
+    case "resolveLink":
+      return i?.unresolved?.includes(c.data.referenceId);
     case "removeAttachment":
       return s.attachments.some((f) => f.id === c.data.attachmentId);
     case "setArchived":
