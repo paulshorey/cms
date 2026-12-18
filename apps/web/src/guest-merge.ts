@@ -92,8 +92,12 @@ export async function merge(
       state = await request<GuestProgress>(root, owner, bytes, signal);
     }
     if (state.digest !== intent.digest) throw new Changed();
-    if (state.status !== "ready" || action === "check")
-      return await finish(state);
+    if (state.status !== "ready" || action === "check") {
+      const receipt = await finish(state);
+      if (state.status === "closed" && action === "resume")
+        throw new HttpError(409, "job_closed");
+      return receipt;
+    }
 
     const { missing, operation, planId } = state;
     for (const [i, ref] of missing.entries()) {
@@ -128,6 +132,8 @@ export async function merge(
     try {
       latest = await request<GuestProgress>(root, owner, undefined, signal);
     } catch (e) {
+      if (signal?.aborted) return;
+      if (e instanceof HttpError && e.code === "receipt_unavailable") throw e;
       if (!rejected || !(e instanceof HttpError) || e.status !== 404)
         throw error;
       // A GET can miss a registering transaction. Close by id and wait for
@@ -135,15 +141,16 @@ export async function merge(
       latest = await close();
     }
     if (latest.digest !== intent.digest) throw new Changed();
+    const alreadyClosed = latest.status === "closed";
     if (latest.status === "ready" && rejected) latest = await close();
     const receipt = await finish(latest);
     if (receipt) return receipt;
     if (
-      latest.status === "closed" &&
+      alreadyClosed &&
       error instanceof HttpError &&
-      error.code === "job_closed"
+      error.code === "review_again"
     )
-      return;
+      throw new HttpError(409, "job_closed");
     throw error;
   }
 }
@@ -163,8 +170,8 @@ export async function repair(
   delete hashes[id];
   const added = new Map<string, Blob>();
   if (file) {
-    const info = fileInfo(file, old.itemId);
     const captured = await captureFile(file);
+    const info = fileInfo(captured, old.itemId);
     data.attachments[index] = info;
     hashes[info.id] = await digest(captured);
     added.set(info.id, captured);

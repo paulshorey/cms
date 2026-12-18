@@ -387,6 +387,8 @@ function issue(e: unknown) {
     return "Temporary edits changed in another tab. Review the latest copy.";
   if (e instanceof HttpError && e.code === "receipt_unavailable")
     return "Access to the destination was removed. Download a backup and ask the workspace owner to restore access so you can check the receipt.";
+  if (e instanceof HttpError && e.code === "job_closed")
+    return "This merge attempt closed. Your temporary edits are still here. Choose a destination to start a new merge.";
   if (e instanceof HttpError && [403, 409].includes(e.status))
     return e.code === "already_claimed"
       ? "This temporary workspace has already been merged. Check recent activity."
@@ -467,7 +469,7 @@ export function Pending({ me, sync }: { me: Identity; sync: Sync }) {
     try {
       const source = target ? await freeze(set, target, path!) : set;
       id = source.intent?.id;
-      trackIntent(id);
+      if (action === "resume") trackIntent(id);
       await showReceipt(await merge(source, action, report, controller.signal));
     } catch (e) {
       if (

@@ -554,8 +554,8 @@ test("a rejected registration closes its job before a late registration can arri
   await count(p, "1 item, 0 files");
 });
 
-test("read-only destinations stay disabled and a delayed upload can be cancelled", async (t) => {
-  const { origin, client, c, p, attach, login, snapshot } = await setup(t);
+test("read-only destinations stay disabled and a delayed upload can be cancelled or expire", async (t) => {
+  const { origin, client, c, p, attach, login, snapshot, db } = await setup(t);
   const shared = await client("other");
   await shared.call(
     shared.path + "/members/" + c.actor,
@@ -608,6 +608,29 @@ test("read-only destinations stay disabled and a delayed upload can be cancelled
   await button(p, "Merge to Personal").waitFor();
   assert.equal((await snapshot()).items.length, 0);
   await count(p, "1 item, 1 file");
+
+  await p.evaluate(() => delete document.body.dataset.waiting);
+  await click(p, "Merge to Personal");
+  const registered = p.waitForResponse(
+    (r) =>
+      /\/guest\/[a-f0-9-]+$/.test(r.url()) &&
+      r.request().method() === "POST" &&
+      r.ok(),
+  );
+  await click(p, "Confirm merge");
+  const job = new URL((await registered).url()).pathname.split("/").at(-1);
+  await p.waitForFunction(() => document.body.dataset.waiting === "yes");
+  try {
+    await db.query(
+      "UPDATE transfer_jobs SET expires_at=clock_timestamp() WHERE id=$1",
+      [job],
+    );
+  } finally {
+    await p.evaluate(() => window.dispatchEvent(new Event("releaseUpload")));
+  }
+  await p.getByText(/This merge attempt closed/).waitFor();
+  await count(p, "1 item, 1 file");
+  assert.equal((await snapshot()).items.length, 0);
 });
 
 test("six items and two files, image preview, branch ZIP and root order", async (t) => {

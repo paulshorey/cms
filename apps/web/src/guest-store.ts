@@ -177,6 +177,7 @@ export async function readBlob(set: Capture, id: string) {
   return new Blob([bytes]);
 }
 export async function captureFile(file: File) {
+  if (file.size > guestLimits.file) throw Error("Choose a file up to 10 MiB.");
   // Digest and persist a single copy of the selected bytes.
   return new File([await file.arrayBuffer()], file.name, { type: file.type });
 }
