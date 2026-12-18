@@ -440,3 +440,17 @@ export function describe(
     })),
   };
 }
+
+export const guestLimits = {
+  file: 10 * 1024 ** 2,
+  total: 50 * 1024 ** 2,
+  items: 1000,
+  files: 100,
+  text: 4 * 1024 ** 2,
+  edges: 5000,
+};
+export type GuestProgress = { digest: string } & (
+  | { status: "closed" }
+  | { status: "ready"; missing: string[]; operation: string; planId: string }
+  | { status: "complete"; receipt: Receipt }
+);

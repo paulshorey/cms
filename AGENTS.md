@@ -19,7 +19,7 @@ Start with [README](README.md), [API](docs/api.md) and [operations](docs/operati
 
 ## Portable content
 
-Read [content backups](docs/backups.md) and [transfer recovery](docs/operations.md#portable-transfer-lifecycle). The app supports one workspace or one branch per ZIP. Keep ZIP-specific code in the server adapter. Future device capture should feed the validated forest and server-reserved files into `prepareSource`, planning and atomic commit. Never accept storage keys, actor IDs, grants or live item IDs from a portable document. For each new field update the contract, export, offline presentation, selection, validation, import, history, last-content checks and round-trip tests. Maintain readable v1 fixtures.
+Read [content backups](docs/backups.md) and [transfer recovery](docs/operations.md#portable-transfer-lifecycle). The app supports one workspace or one branch per ZIP. Keep path and reading-view generation in the shared layout module. Both ZIP and device capture feed the validated forest and server-reserved files into `prepareSource`, planning and atomic commit. Read [temporary editing](docs/temporary.md) before changing authentication, local persistence or merge. Preserve account isolation, browser-only capture before confirmation, the local revision check, one successful claim per secret and receipt recovery. Never log a guest secret or include it in a backup. Keep the signed-in offline queue separate. Never accept storage keys, actor IDs, grants or live item IDs from a portable document. For each new field update the contract, export, offline presentation, selection, validation, import, history, last-content checks and round-trip tests. Maintain readable v1 fixtures.
 
 ## Before handoff
 

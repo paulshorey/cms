@@ -33,21 +33,7 @@ export type Guard = {
   role: "owner" | "viewer";
   revision: string;
 };
-export function ref(prefix: string, index: number) {
-  return prefix + String(index).padStart(2, "0");
-}
-export function slug(s: string) {
-  return (
-    s
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .slice(0, 22)
-      .replace(/^-|-$/g, "") || "item"
-  );
-}
-export function json(v: unknown) {
-  return JSON.stringify(v, null, 2) + "\n";
-}
+import { ref, slug } from "./layout.ts";
 // Called in one repeatable-read snapshot. Nothing below reads or writes object storage.
 export async function capture(
   db: DB,

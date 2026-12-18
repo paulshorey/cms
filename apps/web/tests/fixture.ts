@@ -65,7 +65,7 @@ export async function fixture(t: TestContext) {
       method = body ? "POST" : "GET",
       expected = actor,
     ) {
-      const form = body instanceof FormData;
+      const form = body instanceof FormData || body instanceof Blob;
       const response = await fetch(origin + "/api/v1" + path, {
         method,
         headers: {

@@ -5,3 +5,5 @@ export * from "./portable.ts";
 export * from "./export.ts";
 export * from "./transfers.ts";
 export * from "./import.ts";
+export * from "./layout.ts";
+export * from "./guest.ts";

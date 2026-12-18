@@ -8,6 +8,7 @@ export type Intent = {
 export const TransferContext = createContext<{
   workspace: string;
   canRestore: boolean;
+  backupOnly?: boolean;
   open: (intent: Intent) => void;
 } | null>(null);
 export function ItemActions({
@@ -35,25 +36,27 @@ export function ItemActions({
       >
         {compact ? "↓" : "Backup"}
       </button>
-      <button
-        type="button"
-        title={
-          actions.canRestore
-            ? "Restore under this item"
-            : "Requires edit access"
-        }
-        aria-label={compact ? "Restore under item" : "Restore"}
-        disabled={!actions.canRestore}
-        onClick={() =>
-          actions.open({
-            mode: "restore",
-            item: id,
-            workspace: actions.workspace,
-          })
-        }
-      >
-        {compact ? "↑" : "Restore"}
-      </button>
+      {!actions.backupOnly && (
+        <button
+          type="button"
+          title={
+            actions.canRestore
+              ? "Restore under this item"
+              : "Requires edit access"
+          }
+          aria-label={compact ? "Restore under item" : "Restore"}
+          disabled={!actions.canRestore}
+          onClick={() =>
+            actions.open({
+              mode: "restore",
+              item: id,
+              workspace: actions.workspace,
+            })
+          }
+        >
+          {compact ? "↑" : "Restore"}
+        </button>
+      )}
     </span>
   );
 }

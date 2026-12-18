@@ -39,6 +39,7 @@ import {
   type Role,
   type Upload,
 } from "@cms/core/model";
+import { guestRoutes } from "./guest.ts";
 import { routes, transferWorker } from "./transfers.ts";
 import { login } from "./config.ts";
 import { inspect, type Storage } from "./files.ts";
@@ -46,6 +47,7 @@ import { inspect, type Storage } from "./files.ts";
 declare module "express-session" {
   interface SessionData {
     accountId: string;
+    captureAttempt?: string;
   }
 }
 type Options = {
@@ -73,6 +75,7 @@ export function application({
       contentSecurityPolicy: {
         directives: {
           "upgrade-insecure-requests": secure ? [] : null,
+          "img-src": ["'self'", "data:", "blob:"],
           "object-src": ["'none'"],
           "frame-ancestors": ["'none'"],
         },
@@ -144,9 +147,10 @@ export function application({
       message: { code: "rate_limited" },
     }),
     async (req, res) => {
-      const { username, password } = z
+      const { username, password, captureAttempt } = z
         .strictObject({
           username: z.string().max(64),
+          captureAttempt: uuid.optional(),
           password: z.string().max(512),
         })
         .parse(req.body);
@@ -156,6 +160,7 @@ export function application({
         req.session.regenerate((e) => (e ? fail(e) : ok())),
       );
       req.session.accountId = accountId;
+      req.session.captureAttempt = captureAttempt;
       res.json({ accountId });
     },
   );
@@ -179,12 +184,19 @@ export function application({
       .clearCookie(name, { secure, httpOnly: true, sameSite: "strict" })
       .json({ ok: true });
   });
-  api.get("/me", async (_req, res) => {
+  api.get("/me", async (req, res) => {
     const accountId = res.locals.actor;
     res.json({
       accountId,
+      captureAttempt: req.session.captureAttempt,
+      username: (
+        await pool.query("SELECT auth_subject FROM accounts WHERE id=$1", [
+          accountId,
+        ])
+      ).rows[0].auth_subject,
       workspaces: await transaction(pool, (db) => spaces(db, accountId), true),
       transfers: process.env.CMS_TRANSFERS !== "off",
+      guestMerge: process.env.CMS_GUEST !== "off",
     });
   });
   api.post("/workspaces", async (req, res) => {
@@ -399,6 +411,7 @@ export function application({
     const wake = transferWorker(pool, storage, limit);
     app.locals.transferWorker = wake;
     routes(api, pool, storage, wake);
+    guestRoutes(api, pool, storage, limit, wake);
   }
   app.use("/api", () => {
     throw new Fault(404, "unavailable");

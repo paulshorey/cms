@@ -17,6 +17,7 @@ import {
 } from "./portable.ts";
 import {
   getJob,
+  prepareSource,
   repeated,
   type JobKey,
   type SourceDocument,
@@ -31,6 +32,7 @@ export async function planTransfer(
   db: DB,
   key: JobKey,
   selections: Selection[],
+  device = false,
 ) {
   check(selections.length === 1, "single_workspace_required");
   const [selection] = selections;
@@ -42,6 +44,11 @@ export async function planTransfer(
     job.kind === "import" && job.live && job.status === "ready",
     409,
     "job_closed",
+  );
+  requireThat(
+    job.guest === device && (!device || !job.plan),
+    409,
+    "review_again",
   );
   const target = job.request.target;
   if (target)
@@ -349,6 +356,22 @@ export function commitBatch(pool: pg.Pool, key: JobKey, confirm: Confirmation) {
         "destination_changed",
       );
     }
+    const device = job.request.device;
+    if (job.guest) {
+      requireThat(
+        device && job.document.forest.length === 1,
+        409,
+        "invalid_capture",
+      );
+      const doc = job.document;
+      prepareSource(doc.forest, doc.files, {
+        scope: "workspace",
+        exportedAt: doc.description.exportedAt,
+        exclusions: [],
+      });
+      for (const [ref, sha] of Object.entries(device.hashes))
+        requireThat(doc.files[ref]?.digest === sha, 409, "staging_incomplete");
+    }
     const result = await copyForest(
       db,
       key,
@@ -356,6 +379,13 @@ export function commitBatch(pool: pg.Pool, key: JobKey, confirm: Confirmation) {
       job.plan,
       job.digest,
     );
+    if (device) {
+      const claim = await db.query(
+        "INSERT INTO guest_claims(secret_digest,actor,operation,source_revision) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+        [device.claim, actor, operation, job.document.forest[0].revision],
+      );
+      requireThat(claim.rowCount, 409, "already_claimed");
+    }
     await db.query(
       "UPDATE transfer_jobs SET status='complete',document=NULL,plan=NULL,request='{}' WHERE actor=$1 AND id=$2",
       [actor, id],

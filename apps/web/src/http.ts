@@ -14,7 +14,7 @@ export async function request<T>(
   account?: string,
   body?: unknown,
 ): Promise<T> {
-  const multipart = body instanceof FormData;
+  const multipart = body instanceof FormData || body instanceof Blob;
   const response = await fetch("/api/v1" + path, {
     method: body ? "POST" : "GET",
     cache: "no-store",
@@ -37,7 +37,7 @@ export async function request<T>(
   return data;
 }
 export const uuid = () => crypto.randomUUID() as string;
-export async function digest(file: File) {
+export async function digest(file: Blob) {
   const bytes = new Uint8Array(
     await crypto.subtle.digest("SHA-256", await file.arrayBuffer()),
   );

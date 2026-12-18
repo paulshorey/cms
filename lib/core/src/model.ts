@@ -76,6 +76,9 @@ export type Role = "owner" | "editor" | "viewer";
 export type Space = { id: string; name: string; role: Role; revision: string };
 export type Identity = {
   transfers?: boolean;
+  guestMerge?: boolean;
+  username?: string;
+  captureAttempt?: string;
   accountId: string;
   workspaces: Space[];
 };
