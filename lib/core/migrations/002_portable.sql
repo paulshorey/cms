@@ -34,7 +34,7 @@ CREATE TABLE transfer_jobs (
  created_at timestamptz NOT NULL DEFAULT now(),
  expires_at timestamptz NOT NULL DEFAULT now()+interval '2 hours',
  worker uuid, lease_until timestamptz, attempts int NOT NULL DEFAULT 0,
- request jsonb NOT NULL, digest text, document jsonb, plan jsonb, problem jsonb
+ request jsonb NOT NULL, request_hash text NOT NULL, digest text, document jsonb, plan jsonb, problem jsonb
 );
 CREATE INDEX ON transfer_jobs(status,expires_at);
 CREATE TABLE transfer_objects (

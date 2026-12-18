@@ -1,5 +1,5 @@
 import type pg from "pg";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { type DB, requireThat, access } from "./db.ts";
 import { allowDownload, type Guard } from "./export.ts";
 import {
@@ -95,16 +95,30 @@ export async function register(
     | { kind: "export"; scope: ExportScope; digest: string },
 ) {
   const { actor, id } = key;
+  // Byte equality detects repeated restores across jobs. A retry of the same
+  // job must also match the destination supplied with those bytes.
+  const requestHash =
+    input.kind === "export"
+      ? input.digest
+      : createHash("sha256")
+          .update(
+            JSON.stringify([
+              input.digest,
+              input.target?.workspace ?? null,
+              input.target?.parent ?? null,
+            ]),
+          )
+          .digest("hex");
   await db.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [actor]);
   const prior = (
     await db.query(
-      "SELECT kind,digest FROM transfer_jobs WHERE actor=$1 AND id=$2",
+      "SELECT kind,request_hash FROM transfer_jobs WHERE actor=$1 AND id=$2",
       [actor, id],
     )
   ).rows[0];
   if (prior) {
     requireThat(
-      prior.kind === input.kind && prior.digest === input.digest,
+      prior.kind === input.kind && prior.request_hash === requestHash,
       409,
       "job_reused",
     );
@@ -118,7 +132,7 @@ export async function register(
   );
   requireThat(active.rows.length < 6, 429, "transfer_quota");
   await db.query(
-    "INSERT INTO transfer_jobs(actor,id,kind,status,request,digest) VALUES($1,$2,$3,'queued',$4,$5)",
+    "INSERT INTO transfer_jobs(actor,id,kind,status,request,digest,request_hash) VALUES($1,$2,$3,'queued',$4,$5,$6)",
     [
       actor,
       id,
@@ -127,6 +141,7 @@ export async function register(
         ? input.scope
         : { key: input.key, target: input.target },
       input.digest,
+      requestHash,
     ],
   );
   if (input.kind === "import")

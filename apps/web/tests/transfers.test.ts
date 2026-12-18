@@ -360,7 +360,7 @@ test("permissions, audience recheck, cancellation and import retry boundary", as
   await c.call(c.path + "/members/" + viewer.actor, undefined, 200, "DELETE");
   await viewer.call(branch.path, undefined, 404);
 });
-test("multiple roots append under one parent in order in a single transaction", async (t) => {
+test("a pinned import rejects changed retries and appends all roots in order", async (t) => {
   const { client, db } = await fixture(t);
   const c = await client("paul"),
     other = await client("other"),
@@ -373,12 +373,30 @@ test("multiple roots append under one parent in order in a single transaction", 
   await send(other, p, "0", "create", { parentId: null, body: "Parent" });
   await send(other, randomUUID(), "0", "create", { parentId: p, body: "Same" });
   const archive = await download(c, { scope: "workspace", workspace: c.w });
-  const result = await upload(other, archive.bytes);
-  const plan = await other.call(result.path + "/plan", {
+  const path = job();
+  function bound(parent: string) {
+    const form = zip(archive.bytes);
+    form.set("workspace", other.w);
+    form.set("parent", parent);
+    return form;
+  }
+  const imported = await other.call(path + "/import", bound(p));
+  assert.deepEqual(await other.call(path + "/import", bound(p)), imported);
+  assert.equal(
+    (await other.call(path + "/import", bound("root"), 409)).code,
+    "job_reused",
+  );
+  await poll(other, path);
+  const plan = await other.call(path + "/plan", {
     selections: [pick(other.w, "w01", p)],
   });
   assert.equal(plan.duplicates, 2);
-  const receipt = await other.call(result.path + "/commit", confirmation(plan));
+  const receipt = await other.call(path + "/commit", confirmation(plan));
+  assert.deepEqual(await other.call(path + "/import", bound(p)), imported);
+  assert.equal(
+    (await other.call(path + "/import", bound("root"), 409)).code,
+    "job_reused",
+  );
   assert.equal(receipt.revision, "3");
   const children = await db.query(
     "SELECT * FROM items WHERE parent_id=$1 ORDER BY sort_key",

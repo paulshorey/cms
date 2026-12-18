@@ -75,7 +75,7 @@ export function Restore({
   const [choice, set] = useState<Selection>(
     () => plan?.selection ?? sourceSelection(sources[0], intent),
   );
-  const [consent, accept] = useState(false);
+  const [acceptedPlan, accept] = useState<string>();
   const source = sources.find((s) => s.ref === choice.source) ?? sources[0];
   if (!plan) {
     const inherited = source.rows.some(
@@ -136,6 +136,7 @@ export function Restore({
     );
   }
   const shared = plan.destination.shared;
+  const consent = acceptedPlan === plan.id;
   const repeat = !!job.repeat || plan.repeat;
   return (
     <>
@@ -169,7 +170,7 @@ export function Restore({
           <input
             type="checkbox"
             checked={consent}
-            onChange={(e) => accept(e.target.checked)}
+            onChange={(e) => accept(e.target.checked ? plan.id : undefined)}
           />
           I understand that everyone in this shared workspace can see the
           imported content.
@@ -178,7 +179,7 @@ export function Restore({
       <div className="actions">
         <button
           onClick={() => {
-            accept(false);
+            accept(undefined);
             edit();
           }}
         >

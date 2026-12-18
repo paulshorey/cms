@@ -104,6 +104,14 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
     1,
   );
   assert.match(await view.locator("body").innerText(), /Tickets <script>/);
+  const viewer = await client("viewer"),
+    other = await client("other");
+  await c.call(
+    c.path + "/members/" + viewer.actor,
+    { role: "viewer" },
+    200,
+    "PUT",
+  );
   await page
     .locator("nav .row")
     .nth(1)
@@ -111,7 +119,26 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
     .click();
   await dialog.getByLabel("Select backup ZIP").setInputFiles(archive);
   await action("Preview restore").click();
-  await action("Restore a copy").waitFor();
+  const consent = dialog.getByRole("checkbox", {
+    name: /I understand that everyone in this shared workspace/,
+  });
+  const restoreCopy = action("Restore a copy");
+  await consent.check();
+  await c.call(
+    c.path + "/members/" + other.actor,
+    { role: "viewer" },
+    200,
+    "PUT",
+  );
+  await restoreCopy.click();
+  await dialog
+    .getByRole("alert")
+    .getByText(/destination changed/i)
+    .waitFor();
+  await action("Preview restore").click();
+  await consent.waitFor();
+  assert.equal(await consent.isChecked(), false);
+  assert.equal(await restoreCopy.isDisabled(), true);
   assert.equal(await dialog.locator("select").count(), 0);
   assert.match(await dialog.innerText(), /Personal \/ Trip \/ Tickets/);
   await shot("restore");
@@ -124,7 +151,8 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
     interrupted = true;
     await route.abort();
   });
-  await action("Restore a copy").click();
+  await consent.check();
+  await restoreCopy.click();
   await dialog.getByText("Restore complete").waitFor();
   assert(interrupted);
   await page.reload();

@@ -55,7 +55,7 @@ Use an authenticated session and the same write headers as for commands. `GET /m
 | Request        | Purpose                                                                                                                                                                                  |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | POST T/export  | Queue an owner workspace backup with `{scope:"workspace",workspace}` or a branch with `{scope:"branch",workspace,item,includeArchived}`. Only owners may request archived items.         |
-| POST T/import  | Multipart `file` containing a single-workspace v1 ZIP. The UI also sends `workspace` and `parent` (UUID or `root`) to preserve and pin its destination.                                  |
+| POST T/import  | Multipart `file` containing a single-workspace v1 ZIP. The UI pins its destination with `workspace` and `parent` (UUID or `root`). A retry must include the same file and destination.   |
 | GET /transfers | Recent activity including unexpired preparations and committed imports.                                                                                                                  |
 | GET T          | Status, expiry, authorized description, problem, preview and receipts where applicable. Poll queued and working jobs.                                                                    |
 | GET T/download | Complete private ZIP after the export is ready. A changed active-branch revision requires preparing again.                                                                               |

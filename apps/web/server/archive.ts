@@ -55,7 +55,7 @@ function readingView(forest: Forest, manifest: Manifest) {
  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
  <title>Outline backup</title><style>body{color:#193c32;background:#fcfcfa;font:16px/1.55 system-ui;margin:3% auto;padding:0 4%;max-width:62rem;overflow-wrap:anywhere}
  h1,h2{font-family:Georgia,serif}article{padding:1rem;border-left:1px solid #b3cec0;border-bottom:1px solid #ddd}
- a{color:#166548}nav a{display:block}pre{white-space:pre-wrap;font:inherit}img{display:block;max-width:100%;max-height:70vh}small{color:#506b61}</style>
+ a{color:#166548}pre{white-space:pre-wrap;font:inherit}img{display:block;max-width:100%;max-height:70vh}small{color:#506b61}</style>
  <h1 id="top">Outline backup</h1><p>${manifest.exportedAt} · ${manifest.counts.items} items · ${manifest.counts.files} files</p>`,
   ];
   lines.push(
@@ -70,6 +70,10 @@ function readingView(forest: Forest, manifest: Manifest) {
     );
     const link = (r: string) =>
       '<a href="#' + r + '">' + labels.get(r) + "</a>";
+    const indent = (depth: number) =>
+      ' style="margin-left:min(' + depth * 1.3 + 'rem,18%)"';
+    const level = (depth: number) =>
+      depth >= 4 ? " · Level " + (depth + 1) : "";
     lines.push("<h2>" + escape(section.name) + "</h2><nav>");
     for (const { node: n, depth, hidden } of ordered) {
       for (const target of n.outgoing) {
@@ -78,12 +82,14 @@ function readingView(forest: Forest, manifest: Manifest) {
         incoming.set(target, list);
       }
       lines.push(
-        '<div style="margin-left:' +
-          depth * 1.3 +
-          'rem">' +
+        "<div" +
+          indent(depth) +
+          ">" +
           link(n.ref) +
+          "<small>" +
+          level(depth) +
           (hidden ? " · Archived" : "") +
-          "</div>",
+          "</small></div>",
       );
     }
     lines.push("</nav>");
@@ -92,11 +98,12 @@ function readingView(forest: Forest, manifest: Manifest) {
       lines.push(
         '<article id="' +
           n.ref +
-          '" style="margin-left:' +
-          depth * 1.3 +
-          'rem"><small>' +
+          '"' +
+          indent(depth) +
+          "><small>" +
           (n.parent ? link(n.parent) + " / " : "") +
           labels.get(n.ref) +
+          level(depth) +
           (n.archived ? " · Archived" : hidden ? " · Hidden by parent" : "") +
           "</small>",
         "<pre>" + escape(n.body) + "</pre>",
