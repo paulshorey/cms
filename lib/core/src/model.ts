@@ -4,12 +4,12 @@ export const version = z
   .string()
   .regex(/^[1-9]\d{0,18}$/)
   .refine((s) => BigInt(s) <= 9223372036854775807n);
-const body = z
+export const body = z
   .string()
   .max(250000)
   .refine((s) => !s.includes("\0") && s === s.toWellFormed());
 const day = z.iso.date().refine((s) => !s.startsWith("0000"));
-const fields = {
+export const fields = {
   numberValue: z
     .string()
     .regex(/^-?\d{1,200}(\.\d{1,200})?$/)
@@ -49,6 +49,10 @@ export const commandSchema = z.discriminatedUnion("op", [
     fieldSchema().refine((d) => Object.keys(d).length > 0),
   ),
   action("setLink", z.strictObject({ targetId: uuid, present: z.boolean() })),
+  action(
+    "resolveLink",
+    z.strictObject({ referenceId: uuid, targetId: uuid.nullable() }),
+  ),
   action("setArchived", z.strictObject({ archived: z.boolean() })),
   action("restoreText", z.strictObject({ fromVersion: version })),
   action("removeAttachment", z.strictObject({ attachmentId: uuid })),
@@ -70,7 +74,11 @@ export type Upload = {
 export type RequestCommand = Command | Upload;
 export type Role = "owner" | "editor" | "viewer";
 export type Space = { id: string; name: string; role: Role; revision: string };
-export type Identity = { accountId: string; workspaces: Space[] };
+export type Identity = {
+  transfers?: boolean;
+  accountId: string;
+  workspaces: Space[];
+};
 export type FileInfo = {
   id: string;
   itemId: string;
@@ -81,6 +89,7 @@ export type FileInfo = {
   createdBy: string;
 };
 export type Item = {
+  unresolved?: string[];
   id: string;
   parentId: string | null;
   version: string;
@@ -155,3 +164,16 @@ export function wouldCycle(
   }
   return false;
 }
+export type {
+  Selection,
+  Destination,
+  Preview,
+  Plan,
+  Summary,
+  TreeRow,
+  Source,
+  Receipt,
+  Description,
+  TransferStatus,
+  ExportScope,
+} from "./portable.ts";

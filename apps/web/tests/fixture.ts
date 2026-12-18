@@ -23,7 +23,9 @@ export async function fixture(t: TestContext) {
   const db = poolFor(url.href);
   const dir = await mkdtemp(join(tmpdir(), "cms-"));
   const files = storage(dir, {});
+  let drain: (() => Promise<void> | undefined) | undefined;
   t.after(async () => {
+    await drain?.();
     await db.end();
     await admin.query("DROP DATABASE " + name);
     await admin.end();
@@ -43,6 +45,7 @@ export async function fixture(t: TestContext) {
     limit: 1024 * 32,
     secure: false,
   });
+  drain = app.locals.transferWorker?.idle;
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -90,7 +93,15 @@ export async function fixture(t: TestContext) {
     }
     actor = (await call("/login", { username, password })).accountId;
     const w = (await call("/me")).workspaces[0].id;
-    return { actor, call, w, path: "/workspaces/" + w };
+    async function binary(path: string) {
+      const response = await fetch(origin + "/api/v1" + path, {
+        headers: { cookie, "X-Expected-Account-Id": actor },
+      });
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("cache-control")!, /no-store/);
+      return Buffer.from(await response.arrayBuffer());
+    }
+    return { actor, call, w, path: "/workspaces/" + w, binary };
   }
   return { db, files, dir, client, origin, password, url };
 }

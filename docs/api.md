@@ -47,3 +47,39 @@ Generate fresh UUIDs locally. Retry a lost response with the identical command, 
 An open or done task counts as content. Setting a deadline creates an open task if necessary. Removing task status clears both task dates. A decimal has up to 200 digits on each side of the point. Outgoing links count even while an archived target is hidden. A child, inbound link or empty body alone never qualifies. The database verifies this rule on commit. A new file-only item uses baseVersion 0 and multipart parentId equal to a UUID or `root`. Later uploads omit parentId. Default limit 25 MiB. Supported formats are JPEG, PNG, GIF, WebP, AVIF, PDF and UTF-8 TXT, Markdown or CSV. Downloads are attachments. There is no public object route.
 
 Errors include a stable code. Authentication failure is 401, insufficient role or wrong account 403, unavailable resources 404, stale version or mutation reuse 409, oversized upload 413, unsupported file 415 and invalid input, cycles or missing content 422. Honor 429 Retry-After. A stale edit includes current authorized state when visible. Compare it against the latest draft. Issue a fresh command against the displayed version only after an explicit choice.
+
+## Portable transfers
+
+Use an authenticated session and the same write headers as for commands. `GET /me` includes the `transfers` capability. T below means `/transfers/{jobId}`. Generate a fresh UUID for a new job and persist it before sending. Every route looks up the job under the session account.
+
+| Request        | Purpose                                                                                                                                                                                  |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| POST T/export  | Queue an owner workspace backup with `{scope:"workspace",workspace}` or a branch with `{scope:"branch",workspace,item,includeArchived}`. Only owners may request archived items.         |
+| POST T/import  | Multipart `file` containing a single-workspace v1 ZIP. The UI also sends `workspace` and `parent` (UUID or `root`) to preserve and pin its destination.                                  |
+| GET /transfers | Recent activity including unexpired preparations and committed imports.                                                                                                                  |
+| GET T          | Status, expiry, authorized description, problem, preview and receipts where applicable. Poll queued and working jobs.                                                                    |
+| GET T/download | Complete private ZIP after the export is ready. A changed active-branch revision requires preparing again.                                                                               |
+| POST T/plan    | A one-element `selections` array. Use the source workspace ref, optional source root ref, chosen destination and inherited visibility. This supersedes the previous uncommitted preview. |
+| POST T/commit  | Confirm the returned `planId` (the plan's `id`) and `operation`, with explicit boolean `acceptShared` and `anotherCopy`. An identical retry returns the authorized receipt.              |
+| POST T/cancel  | Close an unfinished job. A committed operation remains committed. Consult status on an ambiguous outcome.                                                                                |
+| POST T/archive | Provide the receipt's `operation` to archive the imported roots if the workspace has not changed.                                                                                        |
+
+Example preview request for all the roots in a backup.
+
+```json
+{
+  "selections": [
+    {
+      "source": "w01",
+      "root": null,
+      "workspace": "bcc892f2-5100-49fb-9eea-071b6c087087",
+      "parent": null,
+      "keepHidden": true
+    }
+  ]
+}
+```
+
+An unbound API import may also request a new private workspace with null workspace and parent, optionally providing a name. The app uses the workspace or item chosen before upload. Restore preserves stored archive flags. `keepHidden` controls a selected root hidden by an omitted ancestor. An outside reference appears on its source item as an opaque UUID in `unresolved`. Submit `resolveLink` with `{referenceId,targetId}` through the command endpoint. A null target removes it. All normal checks including the last-content constraint apply.
+
+The next command after a restore must use a fresh snapshot. Never derive updated base versions for queued offline work from a restore receipt.

@@ -1,4 +1,5 @@
 import { memo, useLayoutEffect, useRef, useState } from "react";
+import { ItemActions } from "./transfer-actions";
 import type { Sync } from "./sync";
 import { title, treeRows, type Tree } from "./hierarchy";
 import type { Item } from "@cms/core/model";
@@ -86,6 +87,7 @@ const Entry = memo(
           >
             + Child
           </button>
+          {!fresh && <ItemActions id={item.id} />}
         </div>
       </div>
     );

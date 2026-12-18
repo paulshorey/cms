@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { ItemActions } from "./transfer-actions";
 import { indexTree } from "./tree";
 import { itemPath, title, treeRows, type Tree } from "./hierarchy";
 import type { Sync } from "./sync";
@@ -118,7 +119,11 @@ export function Preview({ sync }: { sync: Sync }) {
                   Edit ↗
                 </a>
               </div>
+              <ItemActions id={item.id} />
               <Facts item={item} />
+              {item.unresolved?.map((ref) => (
+                <p key={ref}>Outside this backup</p>
+              ))}
               {attachments.map((file) => {
                 const url =
                   "/api/v1" +

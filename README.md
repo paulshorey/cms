@@ -38,9 +38,13 @@ Choose **New item**, type, or supply another piece of content. A blank placehold
 
 Wait for **Available offline** on a trusted browser before disconnecting. Text, moves, links and new text items work offline. **Saved on this device** means pending. Keep the app open to sync, use **Sync** after reconnecting and review conflicts before leaving. Files, scalar fields, task state, history and archive require connectivity. See [operations](docs/operations.md) for recovery and device limits.
 
+## Backup & restore
+
+Use **Backup & restore** in the header to select one workspace. Use **Backup** or **Restore** on an item for a branch backup or to add children there directly. Downloads include a readable offline index. Preview the incoming tree before adding independent copies. Check [content backups](docs/backups.md) for limits, archive handling and recovery.
+
 ## Design plans
 
-[Portable backups, restore and guest capture](docs/portable-content.md) describes the proposed archive, copying an item tree into any destination, merging guest work at sign-in and switching the editing tab.
+[Portable backups, restore and guest capture](docs/portable-content.md) records the design history and future plans for guest capture and editor handoff.
 
 ## Development
 

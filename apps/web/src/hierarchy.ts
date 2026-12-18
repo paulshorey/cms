@@ -12,9 +12,11 @@ export function title(tree: Tree, item: Item) {
     item.dueOn ??
     (item.taskStatus
       ? "Task"
-      : tree.outgoing.has(item.id)
-        ? "Linked item"
-        : fallback)
+      : item.unresolved?.length
+        ? "Outside this backup"
+        : tree.outgoing.has(item.id)
+          ? "Linked item"
+          : fallback)
   );
 }
 

@@ -15,6 +15,7 @@ import multer from "multer";
 import type pg from "pg";
 import { z } from "zod";
 import {
+  InvalidTransfer,
   access,
   active,
   createSpace,
@@ -38,6 +39,7 @@ import {
   type Role,
   type Upload,
 } from "@cms/core/model";
+import { routes, transferWorker } from "./transfers.ts";
 import { login } from "./config.ts";
 import { inspect, type Storage } from "./files.ts";
 
@@ -182,6 +184,7 @@ export function application({
     res.json({
       accountId,
       workspaces: await transaction(pool, (db) => spaces(db, accountId), true),
+      transfers: process.env.CMS_TRANSFERS !== "off",
     });
   });
   api.post("/workspaces", async (req, res) => {
@@ -385,15 +388,18 @@ export function application({
       fileForDownload(db, w, id, String(req.params.file)),
     )) as Awaited<ReturnType<typeof fileForDownload>>;
     const stream = await storage.get(f.object_key);
-    res
-      .attachment(f.original_name)
-      .set({
-        "Content-Type": f.media_type,
-        "Content-Length": f.byte_size,
-        "X-Content-Type-Options": "nosniff",
-      });
+    res.attachment(f.original_name).set({
+      "Content-Type": f.media_type,
+      "Content-Length": f.byte_size,
+      "X-Content-Type-Options": "nosniff",
+    });
     await pipeline(stream, res);
   });
+  if (process.env.CMS_TRANSFERS !== "off") {
+    const wake = transferWorker(pool, storage, limit);
+    app.locals.transferWorker = wake;
+    routes(api, pool, storage, wake);
+  }
   app.use("/api", () => {
     throw new Fault(404, "unavailable");
   });
@@ -405,6 +411,7 @@ export function application({
     if (res.headersSent) return next(err);
     let e: Fault;
     if (err instanceof Fault) e = err;
+    else if (err instanceof InvalidTransfer) e = new Fault(422, err.reason);
     else if (err instanceof z.ZodError || err.type === "entity.parse.failed")
       e = new Fault(422, "invalid_request");
     else if (err instanceof multer.MulterError || err.status === 413)

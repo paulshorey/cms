@@ -4,10 +4,13 @@ import type { Item, FileInfo, Detail, Link, Snapshot } from "./model.ts";
 
 export const itemColumns = `i.id,i.body,i.parent_id "parentId",i.version,i.archived,i.sort_key "sortKey",i.number_value "numberValue",i.date_value "dateValue",i.task_status "taskStatus",i.completed_at "completedAt",i.due_on "dueOn",i.created_by "createdBy",i.updated_by "updatedBy",i.created_at "createdAt",i.updated_at "updatedAt"`;
 export const fileColumns = `a.id,a.item_id "itemId",a.byte_size "byteSize",a.created_at "createdAt",a.created_by "createdBy",a.media_type "mediaType",a.original_name "originalName"`;
+const visibleColumns =
+  itemColumns +
+  `,ARRAY(SELECT id FROM unresolved_links u WHERE u.source_id=i.id ORDER BY id) unresolved`;
 export async function active(db: DB, w: string, id: string) {
   const item = (
     await db.query<Item>(
-      `SELECT ${itemColumns} FROM items i JOIN active_ids($1) v ON v.id=i.id WHERE i.workspace_id=$1 AND i.id=$2`,
+      `SELECT ${visibleColumns} FROM items i JOIN active_ids($1) v ON v.id=i.id WHERE i.workspace_id=$1 AND i.id=$2`,
       [w, id],
     )
   ).rows[0];
@@ -27,7 +30,7 @@ async function relations(db: DB, w: string, id: string | null) {
   const attachments = (
     await db.query<FileInfo>(
       `SELECT ${fileColumns} FROM attachments a JOIN active_ids($1) v ON v.id=a.item_id
- WHERE workspace_id=$1 AND removed_at IS NULL AND ($2::uuid IS NULL OR item_id=$2) ORDER BY a.created_at,a.id`,
+ WHERE workspace_id=$1 AND removed_at IS NULL AND ($2::uuid IS NULL OR item_id=$2) ORDER BY a.import_order NULLS LAST,a.created_at,a.id`,
       [w, id],
     )
   ).rows;
@@ -41,7 +44,7 @@ export async function snapshot(
   const space = await access(db, actor, w, "viewer");
   const items = (
     await db.query<Item>(
-      `SELECT ${itemColumns} FROM items i JOIN active_ids($1) v ON v.id=i.id WHERE i.workspace_id=$1 ORDER BY i.sort_key,i.id`,
+      `SELECT ${visibleColumns} FROM items i JOIN active_ids($1) v ON v.id=i.id WHERE i.workspace_id=$1 ORDER BY i.sort_key,i.id`,
       [w],
     )
   ).rows;

@@ -53,7 +53,7 @@ async function link(
       );
   return !!result.rowCount;
 }
-function state(i: Item) {
+export function state(i: Item) {
   const {
     body,
     parentId,
@@ -220,6 +220,18 @@ export function mutate(
         );
         change = c.data;
         break;
+      case "resolveLink": {
+        const removed = await db.query(
+          "DELETE FROM unresolved_links WHERE workspace_id=$1 AND source_id=$2 AND id=$3",
+          [w, id, c.data.referenceId],
+        );
+        requireThat(removed.rowCount);
+        if (c.data.targetId)
+          await link(db, w, actor, id, c.data.targetId, true);
+        relationChanged = true;
+        change = c.data;
+        break;
+      }
       case "setArchived":
         next.archived = c.data.archived;
         change = c.data;
@@ -264,7 +276,7 @@ export function mutate(
         const { originalName, mediaType, byteSize } = c.data;
         attachment = (
           await db.query<FileInfo>(
-            `INSERT INTO attachments AS a(id,workspace_id,item_id,object_key,original_name,media_type,byte_size,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING ${fileColumns}`,
+            `INSERT INTO attachments AS a(id,workspace_id,item_id,object_key,original_name,media_type,byte_size,created_by,sha256) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ${fileColumns}`,
             [
               randomUUID(),
               w,
@@ -274,6 +286,7 @@ export function mutate(
               mediaType,
               byteSize,
               actor,
+              c.data.digest,
             ],
           )
         ).rows[0];

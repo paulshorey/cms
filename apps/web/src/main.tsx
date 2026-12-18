@@ -14,6 +14,8 @@ import {
 import { Outline } from "./outline";
 import { Preview } from "./preview";
 import { itemPath } from "./hierarchy";
+import { Transfers, resume } from "./transfers";
+import { TransferContext, type Intent } from "./transfer-actions";
 import "./style.css";
 
 function Login({ enter }: { enter: (i: Identity) => void }) {
@@ -89,6 +91,9 @@ function Workspace({
     () => new Sync(me.accountId, space, draw, update, mode === "preview"),
   );
   const [notice, setNotice] = useState("");
+  const [transfer, setTransfer] = useState<Intent | undefined>(() =>
+    resume(me.accountId),
+  );
   const [leaving, setLeaving] = useState(false);
   const navigation = React.useRef(0);
   useEffect(() => {
@@ -241,9 +246,29 @@ function Workspace({
                   : sync.online
                     ? "Synced"
                     : "Offline";
+  const transferActions = React.useMemo(
+    () =>
+      me.transfers !== false && sync.online && !sync.denied && !sync.failed
+        ? {
+            workspace: space.id,
+            canRestore: space.role !== "viewer",
+            open: setTransfer,
+          }
+        : null,
+    [me.transfers, sync.online, sync.denied, sync.failed, space.id, space.role],
+  );
   if (leaving) return <main>Signing out…</main>;
   return (
-    <>
+    <TransferContext.Provider value={transferActions}>
+      {me.transfers !== false && transfer && (
+        <Transfers
+          key={JSON.stringify(transfer)}
+          me={me}
+          sync={sync}
+          intent={transfer}
+          set={setTransfer}
+        />
+      )}
       <header>
         <strong className="brand">✳ Outline</strong>
         <select
@@ -307,6 +332,14 @@ function Workspace({
             ? " · Available offline"
             : ""}
         </small>
+        {me.transfers !== false && (
+          <button
+            disabled={!sync.online || sync.failed}
+            onClick={() => setTransfer({ mode: "backup", workspace: space.id })}
+          >
+            Backup &amp; restore
+          </button>
+        )}
         <button onClick={() => void sync.sync(true)}>Sync</button>
         <button
           disabled={!sync.online || sync.failed}
@@ -339,7 +372,7 @@ function Workspace({
             : "Connect to prepare this workspace."}
         </main>
       )}
-    </>
+    </TransferContext.Provider>
   );
 }
 function App() {

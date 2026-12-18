@@ -25,7 +25,9 @@ const types: Record<string, string[]> = {
   "text/plain": [".txt", ".md"],
   "text/csv": [".csv"],
 };
-export async function inspect(file: Express.Multer.File) {
+export async function inspect(
+  file: Pick<Express.Multer.File, "originalname" | "size" | "path">,
+) {
   const originalName = file.originalname.normalize("NFC");
   requireThat(
     file.size > 0 &&
@@ -95,8 +97,7 @@ export function storage(
         },
       })
     : null;
-  async function put(path: string, size: number) {
-    const Key = "cms/" + randomUUID();
+  async function put(path: string, size: number, Key = "cms/" + randomUUID()) {
     if (client)
       await client.send(
         new PutObjectCommand({
@@ -147,7 +148,7 @@ export function storage(
       if (time > cutoff || !/^cms\/[0-9a-f-]{36}$/.test(key)) continue;
       const row = (
         await pool.query(
-          "SELECT removed_at FROM attachments WHERE object_key=$1",
+          "SELECT removed_at FROM attachments WHERE object_key=$1 UNION ALL SELECT NULL FROM transfer_objects WHERE object_key=$1",
           [key],
         )
       ).rows[0];
