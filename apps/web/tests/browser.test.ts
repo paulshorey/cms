@@ -213,6 +213,54 @@ test("T07,08,13,15 · delayed writes, stale text, move followed by text, hidden 
   );
 });
 
+test("cancelling a rejected blank edit preserves later text", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const user = await client("paul");
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const p = await browser.newPage();
+  await enter(p, origin, password);
+  await create(p, "Original text");
+  await status(p, "Synced");
+  const id = p.url().split("/").pop()!;
+  let release!: () => void, hit!: () => void;
+  const gate = new Promise<void>((ok) => {
+      release = ok;
+    }),
+    started = new Promise<void>((ok) => {
+      hit = ok;
+    });
+  await p.route(
+    "**/commands",
+    async (r) => {
+      const response = await r.fetch();
+      hit();
+      await gate;
+      await r.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  await input(p).fill("");
+  await started;
+  await input(p).fill("Later valid edit");
+  await status(p, "Saved on this device");
+  release();
+  await p.getByRole("heading", { name: /content required/ }).waitFor();
+  await p.reload();
+  await click(p, "Cancel operation");
+  await p.getByRole("heading", { name: /stale version/ }).waitFor();
+  assert.equal(
+    await p.getByLabel("Mine", { exact: true }).inputValue(),
+    "Later valid edit",
+  );
+  await click(p, "Keep mine");
+  await status(p, "Synced");
+  assert.equal(
+    (await user.call(user.path + "/items/" + id)).body,
+    "Later valid edit",
+  );
+});
+
 test("T10,11 · denied replay, expired session, quota failure and sign-out", async (t) => {
   const { origin, password, client, db } = await fixture(t);
   const owner = await client("paul"),

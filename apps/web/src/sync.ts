@@ -569,7 +569,7 @@ export class Sync {
         ],
       };
     }
-    const replaceText = c.op === "setText";
+    const replaceText = c.op === "setText" && !!d;
 
     this.meta.queue = rest.filter((e) => {
       if (

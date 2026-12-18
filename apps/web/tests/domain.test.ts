@@ -209,14 +209,16 @@ test("T01–05,09,10,12 · real API, PostgreSQL and private objects", async (t) 
 test("T14 · 5000 items, depth 100, 10000 references", async (t) => {
   const { db, client } = await fixture(t);
   const { actor, w } = await client("paul");
+  const itemId = (n: string) =>
+    `('00000000-0000-4000-8000-'||lpad((${n})::text,12,'0'))::uuid`;
   await db.query(
     `INSERT INTO items(id,workspace_id,parent_id,sort_key,body,created_by,updated_by)
- SELECT md5(n::text)::uuid,$1,CASE WHEN n BETWEEN 2 AND 100 THEN md5((n-1)::text)::uuid END,n,'Note '||n,$2,$2 FROM generate_series(1,5000) n`,
+ SELECT ${itemId("n")},$1,CASE WHEN n BETWEEN 2 AND 100 THEN ${itemId("n-1")} END,n,'Note '||n,$2,$2 FROM generate_series(1,5000) n`,
     [w, actor],
   );
   await db.query(
     `INSERT INTO item_links(workspace_id,source_id,target_id,created_by)
- SELECT $1,md5(n::text)::uuid,md5(((n+offset_n)%5000+1)::text)::uuid,$2 FROM generate_series(1,5000) n CROSS JOIN generate_series(0,1) offset_n`,
+ SELECT $1,${itemId("n")},${itemId("(n+offset_n)%5000+1")},$2 FROM generate_series(1,5000) n CROSS JOIN generate_series(0,1) offset_n`,
     [w, actor],
   );
   const start = performance.now(),
