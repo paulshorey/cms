@@ -1,0 +1,37 @@
+# Outline
+
+A personal CMS for notes, tasks, dates, amounts, references and files. Every item can also have children. Moving an item keeps its subtree, ID and links. The same editor works for a receipt, a checklist and a project.
+
+## Local setup
+
+Use Node 24, pnpm 10.28.1, PostgreSQL 16+ with matching client utilities and a current browser. Run these commands in a fresh clone. Skip the database and environment creation steps when already configured.
+
+```sh
+pnpm install --frozen-lockfile
+createdb -h localhost cms_local
+umask 077
+cp apps/web/.env.example apps/web/.env
+```
+
+In `apps/web/.env`, set the local database URL and generate separate random values for `SESSION_SECRET` (at least 32 characters) and `OWNER_PASSWORD` (at least 16). Use a password manager. The default development server listens on port 4380. Local files go in the ignored `apps/web/.storage` directory. Only run the HTTP development server on a trusted machine.
+
+```sh
+pnpm db:migrate
+pnpm dev
+```
+
+Open [localhost](http://localhost:4380) and sign in as `paul` with the configured initial password. The migration provisions this account once. Changing its bootstrap value later leaves the existing account unchanged. Optional `pnpm db:seed` adds a three-level example to its local Personal workspace. Each invocation adds a new branch. Development builds and serves the same offline shell as production. Rebuild after source edits and close all old tabs to activate a waiting service worker.
+
+## Editing
+
+Choose **New item**, type, or supply another piece of content. A blank placeholder stays local. Enter inserts a newline. Use Cmd/Ctrl+Enter for a sibling, add Shift for a child. **Move under** changes containment. **Link to** adds an independent reference. Archive hides the entire branch and retains the most recent Undo across reloads. Restore copies only an earlier text value.
+
+Wait for **Available offline** on a trusted browser before disconnecting. Text, moves, links and new text items work offline. **Saved on this device** means pending. Keep the app open to sync, use **Sync** after reconnecting and review conflicts before leaving. Files, scalar fields, task state, history and archive require connectivity. See [operations](docs/operations.md) for recovery and device limits.
+
+## Development
+
+- `apps/web` serves the React outline and API from one Node process.
+- `lib/core` owns command validation, domain transactions, tree queries, revision storage and migrations.
+- [API](docs/api.md) describes requests and access rules. [Operations](docs/operations.md) covers deployment and restore. [Acceptance](docs/acceptance.md) records tests and limits. [AGENTS.md](AGENTS.md) covers engineering conventions.
+
+Install Chromium once with `pnpm --filter @cms/web exec playwright install chromium`. Run `pnpm verify` for type checks, a production build and the regression suite. Integration tests create and drop unique local databases using `CMS_TEST_ADMIN_URL` (default `postgresql://localhost/postgres`). They use temporary storage and never need app credentials. PostgreSQL must allow local connections and database creation.

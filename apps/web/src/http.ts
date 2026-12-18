@@ -1,0 +1,45 @@
+import type { Detail } from "@cms/core/model";
+export class HttpError extends Error {
+  constructor(
+    public status: number,
+    public code: string,
+    public current?: Detail,
+    public delay = 0,
+  ) {
+    super(code);
+  }
+}
+export async function request<T>(
+  path: string,
+  account?: string,
+  body?: unknown,
+): Promise<T> {
+  const multipart = body instanceof FormData;
+  const response = await fetch("/api/v1" + path, {
+    method: body ? "POST" : "GET",
+    cache: "no-store",
+    headers: {
+      "X-CMS": "1",
+      ...(account ? { "X-Expected-Account-Id": account } : {}),
+      ...(body && !multipart ? { "Content-Type": "application/json" } : {}),
+    },
+    body: multipart ? body : JSON.stringify(body),
+    signal: AbortSignal.timeout(multipart ? 180000 : 20000),
+  });
+  const data = await response.json();
+  if (!response.ok)
+    throw new HttpError(
+      response.status,
+      data.code,
+      data.current,
+      Number(response.headers.get("Retry-After")) * 1000,
+    );
+  return data;
+}
+export const uuid = () => crypto.randomUUID() as string;
+export async function digest(file: File) {
+  const bytes = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", await file.arrayBuffer()),
+  );
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
