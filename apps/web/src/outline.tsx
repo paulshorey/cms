@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  label,
   wouldCycle,
   type Item,
   type Fields,
   type HistoryEntry,
 } from "@cms/core/model";
+import { TextTree } from "./text-tree";
+import { itemPath, title, treeRows } from "./hierarchy";
 import { indexTree, apply } from "./tree";
 import { uuid, request, digest } from "./http";
 import type { Sync } from "./sync";
@@ -162,7 +163,7 @@ function Versions({
     </section>
   );
 }
-export function Outline({ sync }: { sync: Sync }) {
+export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
   const [id, select] = useState<string | undefined>(
     location.pathname.split("/")[4],
   );
@@ -171,7 +172,8 @@ export function Outline({ sync }: { sync: Sync }) {
     parentId: string | null;
     body: string;
   }>();
-  const [expanded, expand] = useState(new Set<string>());
+  const [collapsed, collapse] = useState(new Set<string>());
+  const nav = useRef<HTMLElement>(null);
   const [scroll, setScroll] = useState(0);
   const [search, filter] = useState(""),
     [picker, pick] = useState<"move" | "link">(),
@@ -191,7 +193,7 @@ export function Outline({ sync }: { sync: Sync }) {
   );
   const { visible, children, files, outgoing, incoming } = tree;
   const item = id ? visible.get(id) : undefined;
-  const name = (i: Item) => label(i, files.get(i.id));
+  const name = (i: Item) => title(tree, i);
   function path(i: Item) {
     const parts = [name(i)];
     let p = i.parentId;
@@ -206,13 +208,19 @@ export function Outline({ sync }: { sync: Sync }) {
   const editing = sync.editable && !uploading;
   const connected = sync.connected && !uploading;
   const fresh = !!draft && id === draft.id;
-  function reveal(i?: Item) {
+  function reveal(i?: Pick<Item, "parentId">) {
     const ancestors: string[] = [];
     while (i?.parentId) {
       ancestors.push(i.parentId);
       i = visible.get(i.parentId);
     }
-    if (ancestors.length) expand((prev) => new Set([...prev, ...ancestors]));
+    if (ancestors.length)
+      collapse((prev) => {
+        if (!ancestors.some((k) => prev.has(k))) return prev;
+        const next = new Set(prev);
+        for (const k of ancestors) next.delete(k);
+        return next;
+      });
   }
   useEffect(() => {
     reveal(item);
@@ -236,16 +244,39 @@ export function Outline({ sync }: { sync: Sync }) {
     window.history.replaceState(
       null,
       "",
-      "/w/" + sync.space.id + (target ? "/i/" + target : ""),
+      itemPath(sync.space.id, target) + (textMode ? "/text" : ""),
     );
   }
   function add(parentId: string | null) {
     if (!editing) return;
-    if (parentId) expand((prev) => new Set(prev).add(parentId));
-    const id = uuid();
-    focus.current = true;
+    const blank = { id: uuid(), parentId, body: "" };
     filter("");
-    go(id, { id, parentId, body: "" });
+    reveal(blank);
+    if (textMode) {
+      // Keep existing editors mounted so the parent, siblings and draft share a stable tree.
+      if (id && (!parentId || !wouldCycle(visible, id, parentId)))
+        go(parentId ?? undefined, blank);
+      else setDraft(blank);
+    } else {
+      focus.current = true;
+      go(blank.id, blank);
+    }
+  }
+  function editText(row: Item, body: string) {
+    if (draft?.id === row.id) {
+      if (!body.trim()) {
+        setDraft({ ...draft, body });
+        return;
+      }
+      if (
+        sync.enqueue({
+          op: "create",
+          itemId: row.id,
+          data: { body, parentId: row.parentId },
+        })
+      )
+        setDraft(undefined);
+    } else sync.enqueue({ op: "setText", itemId: row.id, data: { body } });
   }
   function fields(data: Fields) {
     if (!item) return;
@@ -283,32 +314,24 @@ export function Outline({ sync }: { sync: Sync }) {
   function move(parentId: string | null) {
     if (!item) return;
     if (sync.enqueue({ op: "move", itemId: item.id, data: { parentId } })) {
-      reveal({ ...item, parentId });
+      reveal({ parentId });
       pick(undefined);
     }
   }
-  const rows: { i: Item; depth: number }[] = [];
-  if (search.trim()) {
-    for (const i of visible.values())
-      if (
-        [i.body, name(i)]
-          .join(" ")
-          .toLowerCase()
-          .includes(search.trim().toLowerCase())
-      )
-        rows.push({ i, depth: 0 });
-  } else {
-    const stack = (children.get(null) ?? [])
-      .map((i) => ({ i, depth: 0 }))
-      .reverse();
-    while (stack.length) {
-      const row = stack.pop()!;
-      rows.push(row);
-      if (expanded.has(row.i.id))
-        for (const i of [...(children.get(row.i.id) ?? [])].reverse())
-          stack.push({ i, depth: row.depth + 1 });
-    }
-  }
+  const rows = treeRows(tree, undefined, collapsed, search);
+  const selectedIndex = rows.findIndex(
+    (row) => row.item.id === (draft?.id ?? id),
+  );
+  useEffect(() => {
+    const list = nav.current;
+    if (!list || selectedIndex < 0 || search.trim()) return;
+    const y = selectedIndex * 40;
+    if (y < list.scrollTop || y + 40 > list.scrollTop + list.clientHeight)
+      list.scrollTop = y;
+    const x = rows[selectedIndex].depth * 20;
+    if (x < list.scrollLeft || x + 120 > list.scrollLeft + list.clientWidth)
+      list.scrollLeft = Math.max(0, x - 36);
+  }, [id, draft?.id, selectedIndex, search]);
   const first = Math.min(
     Math.max(0, rows.length - 50),
     Math.max(0, Math.floor(scroll / 40) - 10),
@@ -387,7 +410,29 @@ export function Outline({ sync }: { sync: Sync }) {
             value={search}
             onChange={(e) => filter(e.target.value)}
           />
+          <div className="tree-tools">
+            <button
+              disabled={!collapsed.size}
+              onClick={() => {
+                filter("");
+                collapse(new Set());
+              }}
+            >
+              Expand all
+            </button>
+            <button
+              onClick={() => {
+                filter("");
+                collapse(
+                  new Set([...children.keys()].filter((k): k is string => !!k)),
+                );
+              }}
+            >
+              Collapse all
+            </button>
+          </div>
           <nav
+            ref={nav}
             aria-label="Outline"
             onScroll={(e) => setScroll(e.currentTarget.scrollTop)}
           >
@@ -397,18 +442,28 @@ export function Outline({ sync }: { sync: Sync }) {
                 first,
                 first + Math.max(50, Math.ceil(window.innerHeight / 40) + 20),
               )
-              .map(({ i, depth }) => (
+              .map(({ item: i, depth }) => (
                 <div
                   className={"row " + (i.id === id ? "active" : "")}
                   key={i.id}
-                  style={{ paddingLeft: Math.min(depth * 15, 150) }}
+                  data-depth={depth}
+                  data-item-id={i.id}
+                  style={{
+                    paddingLeft: depth * 20,
+                    minWidth: depth * 20 + 180,
+                  }}
                 >
                   <button
                     className="toggle"
                     aria-label={"Toggle " + name(i)}
-                    disabled={!children.get(i.id)?.length}
+                    aria-expanded={
+                      children.get(i.id)?.length
+                        ? !!search.trim() || !collapsed.has(i.id)
+                        : undefined
+                    }
+                    disabled={!children.get(i.id)?.length || !!search.trim()}
                     onClick={() =>
-                      expand((prev) => {
+                      collapse((prev) => {
                         const next = new Set(prev);
                         if (!next.delete(i.id)) next.add(i.id);
                         return next;
@@ -416,18 +471,23 @@ export function Outline({ sync }: { sync: Sync }) {
                     }
                   >
                     {children.get(i.id)?.length
-                      ? expanded.has(i.id)
+                      ? search.trim() || !collapsed.has(i.id)
                         ? "▾"
                         : "▸"
                       : "·"}
                   </button>
                   <button
                     className="title"
-                    disabled={sync.failed}
-                    onClick={() => go(i.id)}
+                    disabled={sync.failed || i.id === draft?.id}
+                    title={name(i)}
+                    aria-current={i.id === id ? "page" : undefined}
+                    onClick={() => {
+                      go(i.id);
+                      filter("");
+                    }}
                   >
                     {i.taskStatus === "done" ? "✓ " : ""}
-                    {search ? path(i) : name(i)}
+                    {name(i)}
                   </button>
                   <button
                     aria-label={"Add child to " + name(i)}
@@ -457,385 +517,389 @@ export function Outline({ sync }: { sync: Sync }) {
             <p>{search ? "No matching items" : "Your outline is empty."}</p>
           )}
         </aside>
-        <main>
-          {!item ? (
-            <div className="empty">
-              <h1>{id ? "Item unavailable" : "What’s on your mind?"}</h1>
-              <p>
-                {id
-                  ? "Choose a visible item or sync again."
-                  : "Start with a note, a date, a task, or a file."}
-              </p>
-              <button
-                className="primary"
-                disabled={!editing}
-                onClick={() => add(null)}
-              >
-                Create an item
-              </button>
-            </div>
-          ) : (
-            <section key={item.id}>
-              <div className="line">
-                <small>
-                  {item.parentId && visible.has(item.parentId)
-                    ? path(visible.get(item.parentId)!)
-                    : sync.space.name}{" "}
-                  / {fresh ? "New item" : name(item)}
-                </small>
-                {!fresh && (
+        {textMode ? (
+          <TextTree
+            sync={sync}
+            tree={tree}
+            root={id}
+            select={go}
+            draftId={draft?.id}
+            add={add}
+            change={editText}
+          />
+        ) : (
+          <main>
+            {!item ? (
+              <div className="empty">
+                <h1>{id ? "Item unavailable" : "What’s on your mind?"}</h1>
+                <p>
+                  {id
+                    ? "Choose a visible item or sync again."
+                    : "Start with a note, a date, a task, or a file."}
+                </p>
+                <button
+                  className="primary"
+                  disabled={!editing}
+                  onClick={() => add(null)}
+                >
+                  Create an item
+                </button>
+              </div>
+            ) : (
+              <section key={item.id}>
+                <div className="line">
+                  <small>
+                    {item.parentId && visible.has(item.parentId)
+                      ? path(visible.get(item.parentId)!)
+                      : sync.space.name}{" "}
+                    / {fresh ? "New item" : name(item)}
+                  </small>
+                  {!fresh && (
+                    <button
+                      disabled={!connected || restoring}
+                      onClick={() => {
+                        sync.enqueue({
+                          op: "setArchived",
+                          itemId: item.id,
+                          data: { archived: true },
+                        });
+                        go();
+                      }}
+                    >
+                      Archive
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  ref={editor}
+                  className="body"
+                  placeholder="Write something…"
+                  aria-label="Text"
+                  value={item.body}
+                  disabled={!sync.editable || restoring || (fresh && uploading)}
+                  onChange={(e) => editText(item, e.target.value)}
+                  onBlur={() => {
+                    if (sync.meta.queue.length && sync.online) void sync.sync();
+                  }}
+                  onKeyDown={(e) => {
+                    if (
+                      !fresh &&
+                      e.key === "Enter" &&
+                      (e.metaKey || e.ctrlKey)
+                    ) {
+                      e.preventDefault();
+                      add(e.shiftKey ? item.id : item.parentId);
+                    }
+                  }}
+                />
+                {sync.failed && (
                   <button
-                    disabled={!connected || restoring}
-                    onClick={() => {
-                      sync.enqueue({
-                        op: "setArchived",
-                        itemId: item.id,
-                        data: { archived: true },
-                      });
-                      go();
-                    }}
+                    onClick={() =>
+                      void navigator.clipboard.writeText(item.body)
+                    }
                   >
-                    Archive
+                    Copy text
                   </button>
                 )}
-              </div>
-              <textarea
-                ref={editor}
-                className="body"
-                placeholder="Write something…"
-                aria-label="Text"
-                value={item.body}
-                disabled={!sync.editable || restoring || (fresh && uploading)}
-                onChange={(e) => {
-                  const body = e.target.value;
-                  if (fresh) {
-                    if (!body.trim()) {
-                      setDraft({ ...draft!, body });
-                      return;
-                    }
-                    if (
-                      sync.enqueue({
-                        op: "create",
-                        itemId: item.id,
-                        data: { body, parentId: item.parentId },
-                      })
-                    )
-                      setDraft(undefined);
-                  } else
-                    sync.enqueue({
-                      op: "setText",
-                      itemId: item.id,
-                      data: { body },
-                    });
-                }}
-                onBlur={() => {
-                  if (sync.meta.queue.length && sync.online) void sync.sync();
-                }}
-                onKeyDown={(e) => {
-                  if (!fresh && e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                    e.preventDefault();
-                    add(e.shiftKey ? item.id : item.parentId);
-                  }
-                }}
-              />
-              {sync.failed && (
-                <button
-                  onClick={() => void navigator.clipboard.writeText(item.body)}
-                >
-                  Copy text
-                </button>
-              )}
-              <div className="actions">
-                <button
-                  disabled={!editing || fresh}
-                  onClick={() => add(item.id)}
-                >
-                  + Child
-                </button>
-                <button disabled={!editing} onClick={() => add(item.parentId)}>
-                  + Sibling
-                </button>
-                <button
-                  disabled={!editing || fresh}
-                  onClick={() => {
-                    pick("move");
-                    query("");
-                  }}
-                >
-                  Move under
-                </button>
-                <button
-                  disabled={!editing}
-                  onClick={() => {
-                    pick("link");
-                    query("");
-                  }}
-                >
-                  Link to
-                </button>
-                <button
-                  disabled={!connected || fresh || item.version === "0"}
-                  onClick={() => history(!showHistory)}
-                >
-                  History
-                </button>
-              </div>
-              {picker && (
-                <div
-                  className="picker"
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") pick(undefined);
-                  }}
-                >
-                  <div className="line">
-                    <input
-                      autoFocus
-                      placeholder="Find an item"
-                      value={term}
-                      onChange={(e) => query(e.target.value)}
-                    />
-                    <button onClick={() => pick(undefined)}>Close</button>
-                  </div>
-                  {picker === "move" ? (
-                    <button onClick={() => move(null)}>Workspace root</button>
-                  ) : (
-                    term.trim() && (
-                      <button
-                        onClick={() => {
-                          const target = uuid();
-                          sync.enqueue({
-                            op: "create",
-                            itemId: target,
-                            data: {
-                              body: term.trim(),
-                              parentId: item.parentId,
-                            },
-                          });
-                          link(target);
-                        }}
-                      >
-                        Create and link “{term}”
-                      </button>
-                    )
-                  )}
-                  {Array.from(visible.values())
-                    .filter(
-                      (i) =>
-                        i.id !== id &&
-                        (picker === "link"
-                          ? !outgoing.get(item.id)?.includes(i.id)
-                          : !wouldCycle(visible, item.id, i.id)) &&
-                        path(i).toLowerCase().includes(term.toLowerCase()),
-                    )
-                    .map((i) => (
-                      <button
-                        key={i.id}
-                        onClick={() =>
-                          picker === "move" ? move(i.id) : link(i.id)
-                        }
-                      >
-                        {path(i)}
-                      </button>
-                    ))}
+                <div className="actions">
+                  <button
+                    disabled={!editing || fresh}
+                    onClick={() => add(item.id)}
+                  >
+                    + Child
+                  </button>
+                  <button
+                    disabled={!editing}
+                    onClick={() => add(item.parentId)}
+                  >
+                    + Sibling
+                  </button>
+                  <button
+                    disabled={!editing || fresh}
+                    onClick={() => {
+                      pick("move");
+                      query("");
+                    }}
+                  >
+                    Move under
+                  </button>
+                  <button
+                    disabled={!editing}
+                    onClick={() => {
+                      pick("link");
+                      query("");
+                    }}
+                  >
+                    Link to
+                  </button>
+                  <button
+                    disabled={!connected || fresh || item.version === "0"}
+                    onClick={() => history(!showHistory)}
+                  >
+                    History
+                  </button>
                 </div>
-              )}
-              {showHistory && connected && (
-                <Versions
-                  sync={sync}
-                  item={item}
-                  close={() => history(false)}
-                />
-              )}
-              <h3>Details</h3>
-              {!connected && (
-                <small>
-                  Connect with edit access to change details or files.
-                </small>
-              )}
-              <fieldset disabled={!connected}>
-                <label>
-                  Number
+                {picker && (
+                  <div
+                    className="picker"
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") pick(undefined);
+                    }}
+                  >
+                    <div className="line">
+                      <input
+                        autoFocus
+                        placeholder="Find an item"
+                        value={term}
+                        onChange={(e) => query(e.target.value)}
+                      />
+                      <button onClick={() => pick(undefined)}>Close</button>
+                    </div>
+                    {picker === "move" ? (
+                      <button onClick={() => move(null)}>Workspace root</button>
+                    ) : (
+                      term.trim() && (
+                        <button
+                          onClick={() => {
+                            const target = uuid();
+                            sync.enqueue({
+                              op: "create",
+                              itemId: target,
+                              data: {
+                                body: term.trim(),
+                                parentId: item.parentId,
+                              },
+                            });
+                            link(target);
+                          }}
+                        >
+                          Create and link “{term}”
+                        </button>
+                      )
+                    )}
+                    {Array.from(visible.values())
+                      .filter(
+                        (i) =>
+                          i.id !== id &&
+                          (picker === "link"
+                            ? !outgoing.get(item.id)?.includes(i.id)
+                            : !wouldCycle(visible, item.id, i.id)) &&
+                          path(i).toLowerCase().includes(term.toLowerCase()),
+                      )
+                      .map((i) => (
+                        <button
+                          key={i.id}
+                          onClick={() =>
+                            picker === "move" ? move(i.id) : link(i.id)
+                          }
+                        >
+                          {path(i)}
+                        </button>
+                      ))}
+                  </div>
+                )}
+                {showHistory && connected && (
+                  <Versions
+                    sync={sync}
+                    item={item}
+                    close={() => history(false)}
+                  />
+                )}
+                <h3>Details</h3>
+                {!connected && (
+                  <small>
+                    Connect with edit access to change details or files.
+                  </small>
+                )}
+                <fieldset disabled={!connected}>
+                  <label>
+                    Number
+                    <input
+                      inputMode="decimal"
+                      placeholder="0.00"
+                      value={number ?? item.numberValue ?? ""}
+                      onChange={(e) => setNumber(e.target.value)}
+                      onBlur={() => {
+                        if (number === undefined) return;
+                        if (
+                          number &&
+                          !/^-?\d{1,200}(\.\d{1,200})?$/.test(number)
+                        ) {
+                          report("Enter a decimal such as 0.50");
+                          return;
+                        }
+                        fields({ numberValue: number || null });
+                        setNumber(undefined);
+                        report("");
+                      }}
+                    />
+                  </label>
+                  <label>
+                    Date
+                    <input
+                      type="date"
+                      value={item.dateValue ?? ""}
+                      onChange={(e) =>
+                        fields({ dateValue: e.target.value || null })
+                      }
+                    />
+                  </label>
+                  <label>
+                    Task
+                    <select
+                      value={item.taskStatus ?? ""}
+                      onChange={(e) =>
+                        fields({
+                          taskStatus: (e.target.value ||
+                            null) as Fields["taskStatus"],
+                        })
+                      }
+                    >
+                      <option value="">No task</option>
+                      <option value="open">Open</option>
+                      <option value="done">Done</option>
+                    </select>
+                  </label>
+                  <label>
+                    Due
+                    <input
+                      type="date"
+                      value={item.dueOn ?? ""}
+                      onChange={(e) =>
+                        fields({ dueOn: e.target.value || null })
+                      }
+                    />
+                  </label>
+                </fieldset>
+                <label className="check">
                   <input
-                    inputMode="decimal"
-                    placeholder="0.00"
-                    value={number ?? item.numberValue ?? ""}
-                    onChange={(e) => setNumber(e.target.value)}
-                    onBlur={() => {
-                      if (number === undefined) return;
-                      if (
-                        number &&
-                        !/^-?\d{1,200}(\.\d{1,200})?$/.test(number)
-                      ) {
-                        report("Enter a decimal such as 0.50");
+                    type="checkbox"
+                    disabled={!connected}
+                    checked={item.taskStatus === "done"}
+                    onChange={(e) =>
+                      fields({ taskStatus: e.target.checked ? "done" : "open" })
+                    }
+                  />{" "}
+                  Completed{" "}
+                  {item.completedAt &&
+                    new Date(item.completedAt).toLocaleString()}
+                </label>
+                <h3>Files</h3>
+                <div className="line">
+                  <input
+                    aria-label="Choose file"
+                    disabled={!connected}
+                    type="file"
+                    onChange={(e) => file(e.target.files?.[0])}
+                  />
+                  <button
+                    disabled={!connected || !selected}
+                    onClick={async () => {
+                      if (!selected) return;
+                      if (selected.size > 25 * 1024 * 1024) {
+                        report("Choose a file up to 25 MiB.");
                         return;
                       }
-                      fields({ numberValue: number || null });
-                      setNumber(undefined);
-                      report("");
-                    }}
-                  />
-                </label>
-                <label>
-                  Date
-                  <input
-                    type="date"
-                    value={item.dateValue ?? ""}
-                    onChange={(e) =>
-                      fields({ dateValue: e.target.value || null })
-                    }
-                  />
-                </label>
-                <label>
-                  Task
-                  <select
-                    value={item.taskStatus ?? ""}
-                    onChange={(e) =>
-                      fields({
-                        taskStatus: (e.target.value ||
-                          null) as Fields["taskStatus"],
-                      })
-                    }
-                  >
-                    <option value="">No task</option>
-                    <option value="open">Open</option>
-                    <option value="done">Done</option>
-                  </select>
-                </label>
-                <label>
-                  Due
-                  <input
-                    type="date"
-                    value={item.dueOn ?? ""}
-                    onChange={(e) => fields({ dueOn: e.target.value || null })}
-                  />
-                </label>
-              </fieldset>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  disabled={!connected}
-                  checked={item.taskStatus === "done"}
-                  onChange={(e) =>
-                    fields({ taskStatus: e.target.checked ? "done" : "open" })
-                  }
-                />{" "}
-                Completed{" "}
-                {item.completedAt &&
-                  new Date(item.completedAt).toLocaleString()}
-              </label>
-              <h3>Files</h3>
-              <div className="line">
-                <input
-                  aria-label="Choose file"
-                  disabled={!connected}
-                  type="file"
-                  onChange={(e) => file(e.target.files?.[0])}
-                />
-                <button
-                  disabled={!connected || !selected}
-                  onClick={async () => {
-                    if (!selected) return;
-                    if (selected.size > 25 * 1024 * 1024) {
-                      report("Choose a file up to 25 MiB.");
-                      return;
-                    }
-                    upload(true);
-                    try {
-                      const checksum = await digest(selected);
-                      const ok = sync.enqueue(
-                        {
-                          op: "upload",
-                          itemId: item.id,
-                          data: {
-                            ...(fresh ? { parentId: item.parentId } : {}),
-                            originalName: selected.name,
-                            byteSize: String(selected.size),
-                            mediaType: selected.type,
-                            digest: checksum,
+                      upload(true);
+                      try {
+                        const checksum = await digest(selected);
+                        const ok = sync.enqueue(
+                          {
+                            op: "upload",
+                            itemId: item.id,
+                            data: {
+                              ...(fresh ? { parentId: item.parentId } : {}),
+                              originalName: selected.name,
+                              byteSize: String(selected.size),
+                              mediaType: selected.type,
+                              digest: checksum,
+                            },
                           },
-                        },
-                        selected,
-                      );
-                      if (ok) {
-                        setDraft((prev) =>
-                          prev?.id === item.id ? undefined : prev,
+                          selected,
                         );
-                        file(undefined);
-                        report("");
-                      } else report("Reconnect and choose Upload again.");
-                    } catch {
-                      report("File could not be read.");
-                    } finally {
-                      upload(false);
-                    }
-                  }}
-                >
-                  Upload
-                </button>
-              </div>
-              {error && <p role="alert">{error}</p>}
-              {files.get(item.id)?.map((f) => (
-                <div className="line" key={f.id}>
-                  <a
-                    href={
-                      sync.online
-                        ? "/api/v1" +
-                          sync.path +
-                          "/items/" +
-                          item.id +
-                          "/attachments/" +
-                          f.id
-                        : undefined
-                    }
+                        if (ok) {
+                          setDraft((prev) =>
+                            prev?.id === item.id ? undefined : prev,
+                          );
+                          file(undefined);
+                          report("");
+                        } else report("Reconnect and choose Upload again.");
+                      } catch {
+                        report("File could not be read.");
+                      } finally {
+                        upload(false);
+                      }
+                    }}
                   >
-                    {f.originalName}
-                  </a>
-                  <button
-                    disabled={!connected}
-                    onClick={() =>
-                      sync.enqueue({
-                        op: "removeAttachment",
-                        itemId: item.id,
-                        data: { attachmentId: f.id },
-                      })
-                    }
-                  >
-                    Remove
+                    Upload
                   </button>
                 </div>
-              ))}
-              <h3>Children</h3>
-              <div className="actions">
-                {children.get(item.id)?.map((i) => (
-                  <button key={i.id} onClick={() => go(i.id)}>
-                    {name(i)}
-                  </button>
+                {error && <p role="alert">{error}</p>}
+                {files.get(item.id)?.map((f) => (
+                  <div className="line" key={f.id}>
+                    <a
+                      href={
+                        sync.online
+                          ? "/api/v1" +
+                            sync.path +
+                            "/items/" +
+                            item.id +
+                            "/attachments/" +
+                            f.id
+                          : undefined
+                      }
+                    >
+                      {f.originalName}
+                    </a>
+                    <button
+                      disabled={!connected}
+                      onClick={() =>
+                        sync.enqueue({
+                          op: "removeAttachment",
+                          itemId: item.id,
+                          data: { attachmentId: f.id },
+                        })
+                      }
+                    >
+                      Remove
+                    </button>
+                  </div>
                 ))}
-                <button
-                  disabled={!editing || fresh}
-                  onClick={() => add(item.id)}
-                >
-                  + Add child
-                </button>
-              </div>
-              <h3>Links</h3>
-              {outgoing.get(item.id)?.map((k) => (
-                <div className="line" key={k}>
-                  <button onClick={() => go(k)}>{name(visible.get(k)!)}</button>
-                  <button disabled={!editing} onClick={() => link(k, false)}>
-                    Unlink
+                <h3>Children</h3>
+                <div className="actions">
+                  {children.get(item.id)?.map((i) => (
+                    <button key={i.id} onClick={() => go(i.id)}>
+                      {name(i)}
+                    </button>
+                  ))}
+                  <button
+                    disabled={!editing || fresh}
+                    onClick={() => add(item.id)}
+                  >
+                    + Add child
                   </button>
                 </div>
-              )) ?? <small>No outgoing links</small>}
-              <h3>Linked from</h3>
-              {incoming.get(item.id)?.map((k) => (
-                <button key={k} onClick={() => go(k)}>
-                  {name(visible.get(k)!)}
-                </button>
-              )) ?? <small>No backlinks</small>}
-            </section>
-          )}
-        </main>
+                <h3>Links</h3>
+                {outgoing.get(item.id)?.map((k) => (
+                  <div className="line" key={k}>
+                    <button onClick={() => go(k)}>
+                      {name(visible.get(k)!)}
+                    </button>
+                    <button disabled={!editing} onClick={() => link(k, false)}>
+                      Unlink
+                    </button>
+                  </div>
+                )) ?? <small>No outgoing links</small>}
+                <h3>Linked from</h3>
+                {incoming.get(item.id)?.map((k) => (
+                  <button key={k} onClick={() => go(k)}>
+                    {name(visible.get(k)!)}
+                  </button>
+                )) ?? <small>No backlinks</small>}
+              </section>
+            )}
+          </main>
+        )}
       </div>
     </>
   );

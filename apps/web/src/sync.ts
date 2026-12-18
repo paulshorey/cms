@@ -29,36 +29,41 @@ type Meta = {
   undo?: { id: string; version: string };
   problem?: { reason: string; current?: Detail };
   held?: boolean;
+  accessChecked?: string;
   lastSync?: number;
 };
 const empty = (): Meta => ({ generation: 0, next: 1, high: "0", queue: [] });
+const accessKey = (key: string) => "access/" + key;
 export const channel = new BroadcastChannel("cms-events");
 // Drop offline access to missing workspaces even when the user opens a different one.
 export async function quarantine(me: Identity) {
   const db = await database;
-  const tx = db.transaction(["data", "meta"], "readwrite");
+  const tx = db.transaction(["data", "meta", "user"], "readwrite");
   const meta = tx.objectStore("meta");
+  const data = tx.objectStore("data");
+  const notices: string[] = [];
   for (const key of await meta.getAllKeys()) {
-    if (!String(key).startsWith(me.accountId + "/")) continue;
-    const role = me.workspaces.find(
-      (w) => w.id === String(key).split("/")[1],
-    )?.role;
+    if (typeof key !== "string" || !key.startsWith(me.accountId + "/"))
+      continue;
+    const workspaceId = key.split("/")[1];
+    const role = me.workspaces.find((w) => w.id === workspaceId)?.role;
     if (role && role !== "viewer") continue;
     const record: Meta = await meta.get(key);
-    const data = await tx.objectStore("data").get(key);
+    const snapshot: Snapshot | undefined = await data.get(key);
     if (
-      !data ||
-      (role === "viewer" && data.role === "viewer" && !record.problem)
+      !snapshot ||
+      (role === "viewer" && snapshot.role === "viewer" && !record.problem)
     )
       continue;
-    await tx.objectStore("data").delete(key);
-    record.problem = undefined;
-    record.undo = undefined;
-    record.held = !!record.queue.length;
-    record.generation++;
-    await meta.put(record, key);
+    // The active writer owns the queue and its generation. The access marker
+    // survives a missed notification without invalidating its pending saves.
+    await data.delete(key);
+    await tx.objectStore("user").put(uuid(), accessKey(key));
+    notices.push(workspaceId);
   }
   await tx.done;
+  for (const workspaceId of notices)
+    channel.postMessage({ checkAccess: me.accountId, workspaceId });
 }
 export const database = openDB("outline", 1, {
   upgrade(db) {
@@ -81,15 +86,18 @@ export async function remember(i?: Identity, previousAccount?: string) {
 }
 export async function pending(account: string) {
   const db = await database;
-  const keys = (await db.getAllKeys("meta")).filter((k) =>
-    String(k).startsWith(account + "/"),
-  );
-  return Promise.all(
-    keys.map(async (key) => ({
-      key: String(key),
-      meta: (await db.get("meta", key)) as Meta,
-    })),
-  );
+  const tx = db.transaction(["meta", "user"]);
+  const records: { key: string; meta: Meta }[] = [];
+  for (const key of await tx.objectStore("meta").getAllKeys()) {
+    if (typeof key !== "string" || !key.startsWith(account + "/")) continue;
+    const meta: Meta = await tx.objectStore("meta").get(key);
+    const access = await tx.objectStore("user").get(accessKey(key));
+    if (access && access !== meta.accessChecked)
+      meta.held = !!meta.queue.length;
+    records.push({ key, meta });
+  }
+  await tx.done;
+  return records;
 }
 export async function clearAccount(account: string) {
   const db = await database;
@@ -100,6 +108,8 @@ export async function clearAccount(account: string) {
       await tx.objectStore("data").delete(k);
     }
   const users = tx.objectStore("user");
+  for (const k of await users.getAllKeys())
+    if (String(k).startsWith(accessKey(account + "/"))) await users.delete(k);
   if ((await users.get("last"))?.accountId === account)
     await users.delete("last");
   await tx.done;
@@ -114,8 +124,12 @@ export class Sync {
   data?: Snapshot;
   meta = empty();
   leader = false;
+  prepared = false;
   online = false;
-  busy = false;
+  private cycle?: Promise<void>;
+  get busy() {
+    return !!this.cycle;
+  }
   failed = false;
   stopped = false;
   denied = false;
@@ -135,6 +149,7 @@ export class Sync {
     public space: Space,
     public draw: () => void,
     public identity: (i?: Identity) => void,
+    public preview = false,
   ) {
     this.key = account + "/" + space.id;
     this.path = "/workspaces/" + space.id;
@@ -169,6 +184,10 @@ export class Sync {
   }
   async start() {
     try {
+      if (this.preview) {
+        await this.sync();
+        return;
+      }
       await this.load();
       if (this.stopped) return;
       if (!navigator.locks) throw Error();
@@ -196,9 +215,10 @@ export class Sync {
   }
   async load() {
     const db = await database;
-    const tx = db.transaction(["meta", "data"]);
+    const tx = db.transaction(["meta", "data", "user"]);
     const data = await tx.objectStore("data").get(this.key);
     const meta = await tx.objectStore("meta").get(this.key);
+    const access = await tx.objectStore("user").get(accessKey(this.key));
     await tx.done;
     if (!this.stopped) {
       this.data =
@@ -206,6 +226,8 @@ export class Sync {
           ? undefined
           : data;
       this.meta = meta ?? empty();
+      this.observeAccess(access);
+      this.prepared = !!this.data;
       if (this.space.role === "viewer" && this.meta.queue.length)
         this.meta.held = true;
       this.draw();
@@ -219,6 +241,19 @@ export class Sync {
   async flush() {
     await this.writing;
   }
+  waitForSync() {
+    return this.cycle;
+  }
+  private observeAccess(access?: string) {
+    if (!access || access === this.meta.accessChecked) return false;
+    this.meta.accessChecked = access;
+    this.meta.problem = undefined;
+    this.meta.undo = undefined;
+    this.meta.held = !!this.meta.queue.length;
+    this.data = undefined;
+    this.prepared = false;
+    return true;
+  }
   private save(full = false) {
     if (this.stopped || !this.leader || this.failed) return this.writing;
     const previous = this.meta.generation++;
@@ -230,7 +265,7 @@ export class Sync {
       .then(async () => {
         if (this.failed) return;
         const db = await database;
-        const tx = db.transaction(["meta", "data"], "readwrite");
+        const tx = db.transaction(["meta", "data", "user"], "readwrite");
         const prior = await tx.objectStore("meta").get(this.key);
         if ((prior?.generation ?? 0) !== previous) {
           tx.abort();
@@ -238,7 +273,11 @@ export class Sync {
           return;
         }
         await tx.objectStore("meta").put(meta, this.key);
-        if (full) {
+        if (
+          full &&
+          meta.accessChecked ===
+            (await tx.objectStore("user").get(accessKey(this.key)))
+        ) {
           if (data) await tx.objectStore("data").put(data, this.key);
           else await tx.objectStore("data").delete(this.key);
         }
@@ -321,17 +360,32 @@ export class Sync {
     const me = await request<Identity>("/me", this.account);
     if (this.stopped) return false;
     const space = me.workspaces.find((w) => w.id === this.space.id);
+    if (
+      !this.leader &&
+      !this.unsupported &&
+      (!space || space.role === "viewer")
+    )
+      await quarantine(me);
+    const access = this.unsupported
+      ? undefined
+      : await (await database).get("user", accessKey(this.key));
+    if (this.stopped) return false;
+    const accessChanged = this.observeAccess(access);
     if (space) this.denied = false;
     if (!space || space.role === "viewer") {
       this.denied = !space;
       this.meta.problem = undefined;
       this.meta.undo = undefined;
       this.meta.held = !!this.meta.queue.length;
-      if (!space || this.data?.role !== "viewer") this.data = undefined;
+      if (!space || this.data?.role !== "viewer") {
+        this.data = undefined;
+        this.prepared = false;
+      }
+    }
+    if (accessChanged || !space || space.role === "viewer") {
       if (this.leader) await this.save(true);
       this.draw();
     }
-    if (!this.leader && !this.unsupported && !space) await quarantine(me);
     if (this.stopped) return false;
     this.identity(me);
     if (space) this.space = space;
@@ -427,6 +481,44 @@ export class Sync {
         entry.check = entry.check || check;
       }
   }
+  // Preview never joins the queue of writer tabs. Only cache a clean snapshot
+  // if no editor has the lock and the previous generation still matches.
+  private async cachePreview(generation: number, data: Snapshot) {
+    if (!navigator.locks || this.meta.queue.length) return;
+    await navigator.locks.request(
+      "cms/" + this.key,
+      { ifAvailable: true },
+      async (lock) => {
+        if (!lock || this.stopped) return;
+        const db = await database;
+        const tx = db.transaction(["meta", "data", "user"], "readwrite");
+        const previous: Meta | undefined = await tx
+          .objectStore("meta")
+          .get(this.key);
+        const user: Identity | undefined = await tx
+          .objectStore("user")
+          .get("last");
+        const access = await tx.objectStore("user").get(accessKey(this.key));
+        if (
+          this.stopped ||
+          access !== this.meta.accessChecked ||
+          user?.accountId !== this.account ||
+          !user.workspaces.some(
+            (space) => space.id === data.id && space.role === data.role,
+          ) ||
+          (previous?.generation ?? 0) !== generation ||
+          previous?.queue.length
+        )
+          return;
+        await tx.objectStore("data").put(data, this.key);
+        await tx
+          .objectStore("meta")
+          .put({ ...this.meta, generation: generation + 1 }, this.key);
+        await tx.done;
+        this.prepared = true;
+      },
+    );
+  }
   private async refresh() {
     const generation = this.meta.generation;
     const data = await request<Snapshot>(this.path + "/snapshot", this.account);
@@ -451,6 +543,10 @@ export class Sync {
     this.meta.high = data.revision;
     this.meta.lastSync = Date.now();
     if (this.leader) await this.save(true);
+    else if (this.preview && !this.unsupported)
+      await this.cachePreview(generation, data).catch(() => {
+        this.unsupported = true;
+      });
   }
   async sync(manual = false) {
     if (this.stopped || this.failed) return;
@@ -458,17 +554,25 @@ export class Sync {
       this.attempt = 0;
       this.retryAt = 0;
     }
-    if (this.busy) {
+    if (this.cycle) {
       this.again = true;
-      return;
+      return this.cycle;
     }
-    this.busy = true;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.cycle = promise;
     this.draw();
     let current: Entry | undefined;
     try {
-      if (!this.leader && !this.unsupported) await this.load();
+      if (!this.leader && !this.unsupported) {
+        if (this.preview)
+          await this.load().catch(() => {
+            this.unsupported = true;
+          });
+        else await this.load();
+      }
       if (!(await this.verify()) || this.stopped) return;
-      if (!this.leader && !this.unsupported && this.data) return;
+      if (!this.preview && !this.leader && !this.unsupported && this.data)
+        return;
       if (
         !this.data &&
         this.leader &&
@@ -546,7 +650,8 @@ export class Sync {
         } else this.message = e.code;
       } else this.retry(e instanceof HttpError ? e.delay : 0);
     } finally {
-      this.busy = false;
+      this.cycle = undefined;
+      resolve();
       this.draw();
       if (this.again) {
         this.again = false;
