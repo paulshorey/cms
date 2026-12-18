@@ -12,6 +12,8 @@ import {
   quarantine,
 } from "./sync";
 import { Outline } from "./outline";
+import { Preview } from "./preview";
+import { itemPath } from "./hierarchy";
 import "./style.css";
 
 function Login({ enter }: { enter: (i: Identity) => void }) {
@@ -78,9 +80,17 @@ function Workspace({
   offlineReady: boolean;
 }) {
   const [, draw] = React.useReducer((n) => n + 1, 0);
-  const [sync] = useState(() => new Sync(me.accountId, space, draw, update));
+  const mode = location.pathname.endsWith("/preview")
+    ? "preview"
+    : location.pathname.endsWith("/text")
+      ? "text"
+      : "item";
+  const [sync] = useState(
+    () => new Sync(me.accountId, space, draw, update, mode === "preview"),
+  );
   const [notice, setNotice] = useState("");
   const [leaving, setLeaving] = useState(false);
+  const navigation = React.useRef(0);
   useEffect(() => {
     void sync.start();
     const check = () => void sync.sync(true);
@@ -96,6 +106,12 @@ function Workspace({
     };
     document.addEventListener("visibilitychange", visible);
     const broadcast = async (e: MessageEvent) => {
+      if (
+        sync.leader &&
+        e.data.checkAccess === me.accountId &&
+        e.data.workspaceId === space.id
+      )
+        check();
       if (e.data.freeze === me.accountId) {
         sync.stop();
         setLeaving(true);
@@ -119,10 +135,32 @@ function Workspace({
       channel.removeEventListener("message", broadcast);
     };
   }, [sync]);
-  const go = async (w: string) => {
+  const go = async (w: string, target = mode, selected?: string) => {
+    const intent = ++navigation.current;
+    const hadProblem = !!sync.meta.problem;
+    // Preview deliberately leaves pending writes to an editor. Give the
+    // current editor a chance to send the last keystrokes before leaving.
+    if (target === "preview" && sync.connected && sync.meta.queue.length) {
+      await sync.waitForSync();
+      if (sync.connected && sync.meta.queue.length) await sync.sync();
+    }
     await sync.flush();
-    if (sync.failed) return;
-    location.assign("/w/" + w);
+    if (
+      intent !== navigation.current ||
+      sync.failed ||
+      sync.stopped ||
+      (target === "preview" && !hadProblem && sync.meta.problem)
+    )
+      return;
+    const id =
+      selected && sync.view?.items.some((i) => i.id === selected)
+        ? selected
+        : undefined;
+    location.assign(
+      target === "preview"
+        ? itemPath(w) + "/preview" + (id ? "#item-" + id : "")
+        : itemPath(w, id) + (target === "text" ? "/text" : ""),
+    );
   };
   async function logout() {
     if (!sync.online || sync.failed) return;
@@ -184,21 +222,25 @@ function Workspace({
   const busy = sync.meta.queue.length;
   const status = sync.failed
     ? "Not saved — copy your text"
-    : sync.unsupported
-      ? "Read only · local storage or locks unavailable"
-      : !sync.leader
-        ? "Read only · another tab"
-        : sync.meta.problem
-          ? "Review needed"
-          : sync.saving
-            ? "Saving…"
-            : busy
-              ? "Saved on this device"
-              : sync.busy
-                ? "Syncing…"
-                : sync.online
-                  ? "Synced"
-                  : "Offline";
+    : sync.preview
+      ? "Read only" +
+        (sync.online ? "" : " · Offline") +
+        (sync.meta.problem ? " · Review needed" : "")
+      : sync.unsupported
+        ? "Read only · local storage or locks unavailable"
+        : !sync.leader
+          ? "Read only · another tab"
+          : sync.meta.problem
+            ? "Review needed"
+            : sync.saving
+              ? "Saving…"
+              : busy
+                ? "Saved on this device"
+                : sync.busy
+                  ? "Syncing…"
+                  : sync.online
+                    ? "Synced"
+                    : "Offline";
   if (leaving) return <main>Signing out…</main>;
   return (
     <>
@@ -216,27 +258,49 @@ function Workspace({
             </option>
           ))}
         </select>
-        <button
-          disabled={!sync.online || sync.failed}
-          onClick={async () => {
-            const name = prompt("Workspace name")?.trim();
-            if (!name) return;
-            const id = uuid();
-            try {
-              await request("/workspaces", me.accountId, { name, id });
-              await go(id);
-            } catch {
-              setNotice("Couldn’t create workspace. Try syncing.");
-            }
-          }}
-        >
-          + Workspace
-        </button>
+        {!sync.preview && (
+          <button
+            disabled={!sync.online || sync.failed}
+            onClick={async () => {
+              const name = prompt("Workspace name")?.trim();
+              if (!name) return;
+              const id = uuid();
+              try {
+                await request("/workspaces", me.accountId, { name, id });
+                await go(id);
+              } catch {
+                setNotice("Couldn’t create workspace. Try syncing.");
+              }
+            }}
+          >
+            + Workspace
+          </button>
+        )}
+        <div className="view-switch" role="group" aria-label="View">
+          {(["item", "text", "preview"] as const).map((target) => (
+            <button
+              key={target}
+              aria-pressed={mode === target}
+              disabled={sync.failed}
+              onClick={() => {
+                if (target === mode) return;
+                const selected =
+                  mode === "preview"
+                    ? location.hash.split("#item-")[1]
+                    : location.pathname.split("/")[4];
+                void go(space.id, target, selected);
+              }}
+            >
+              {{ item: "Item", text: "Text tree", preview: "Preview" }[target]}
+            </button>
+          ))}
+        </div>
         <span className="spacer" />
         <small role="status">
           {status}
           {offlineReady &&
           sync.data &&
+          (!sync.preview || sync.prepared) &&
           !sync.failed &&
           !sync.saving &&
           !sync.unsupported
@@ -254,10 +318,20 @@ function Workspace({
       {(notice || sync.message) && (
         <p className="notice">{notice || sync.message}</p>
       )}
+      {!sync.preview && !sync.leader && !sync.unsupported && sync.data && (
+        <p className="notice">
+          Close the other editing tab for this workspace to edit here. Preview
+          can stay open.
+        </p>
+      )}
       {sync.denied ? (
         <p className="notice">Access removed. Drafts are locked.</p>
       ) : sync.data ? (
-        <Outline sync={sync} />
+        sync.preview ? (
+          <Preview sync={sync} />
+        ) : (
+          <Outline sync={sync} textMode={mode === "text"} />
+        )
       ) : (
         <main>
           {sync.online

@@ -22,6 +22,16 @@ pnpm dev
 
 Open [localhost](http://localhost:4380) and sign in as `paul` with the configured initial password. The migration provisions this account once. Changing its bootstrap value later leaves the existing account unchanged. Optional `pnpm db:seed` adds a three-level example to its local Personal workspace. Each invocation adds a new branch. Development builds and serves the same offline shell as production. Rebuild after source edits and close all old tabs to activate a waiting service worker.
 
+## Views
+
+The outline opens expanded. Children indent one step per level, including in search results, which keep the ancestors of each match. Expand or collapse a single branch with its arrow, or use the controls above the tree. Scroll sideways for very deep branches.
+
+- **Item** opens all fields for one item at `/w/:workspace/i/:item`.
+- **Preview** shows the entire active workspace at `/w/:workspace/preview`. Each item appears once under its parent. Links and backlinks jump to other items in the preview. **Edit ↗** opens the item in another tab. Preview can stay open alongside an editor. Only one tab per workspace in this browser can edit at a time. Close that editor to let another take over.
+- **Text tree** shows a textarea and **+ Child** at each level. Open `/w/:workspace/text` for everything, or select a branch in the outline to focus on it at `/w/:workspace/i/:item/text`. **Parent branch** moves up one level and **All items** returns to the full tree. Alt+↑ and Alt+↓ move between rows. Cmd/Ctrl+Enter adds a sibling, or a child for the root of a focused branch. Cmd/Ctrl+Shift+Enter always adds a child. Start typing before adding children to a new row. A dot marks a pending save.
+
+Preview includes pending edits stored on this device. Revisit an editor to send them. Returning to Preview or choosing **Sync** refreshes the view. Files need a connection.
+
 ## Editing
 
 Choose **New item**, type, or supply another piece of content. A blank placeholder stays local. Enter inserts a newline. Use Cmd/Ctrl+Enter for a sibling, add Shift for a child. **Move under** changes containment. **Link to** adds an independent reference. Archive hides the entire branch and retains the most recent Undo across reloads. Restore copies only an earlier text value.
