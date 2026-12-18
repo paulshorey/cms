@@ -391,12 +391,82 @@ test("another tab switching accounts preserves the new offline identity", async 
   await click(other, "Sign in");
   await status(other, "Synced · Available offline");
   await p.getByLabel("Password").waitFor();
-  await create(other, "Second account note");
-  await status(other, "Synced");
   await ctx.setOffline(true);
+  await other.reload();
+  await other.getByText("Your outline is empty.", { exact: true }).waitFor();
+  await create(other, "Second account note");
+  await status(other, "Saved on this device");
   await other.reload();
   await input(other).waitFor();
   assert.equal(await input(other).inputValue(), "Second account note");
+});
+
+test("an old receipt preserves a newer snapshot when the next edit conflicts", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const owner = await client("paul");
+  const editor = await client("editor");
+  const member = owner.path + "/members/" + editor.actor;
+  await owner.call(member, { role: "editor" }, 200, "PUT");
+  const itemId = randomUUID();
+  await owner.call(owner.path + "/commands", {
+    itemId,
+    mutationId: randomUUID(),
+    baseVersion: "0",
+    op: "create",
+    data: { body: "Original", parentId: null },
+  });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const p = await browser.newPage();
+  p.setDefaultTimeout(6000);
+  await p.goto(origin + "/w/" + owner.w + "/i/" + itemId);
+  await p.getByLabel("Username").fill("editor");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await status(p, "Synced");
+  let release!: () => void, hit!: () => void;
+  const gate = new Promise<void>((ok) => {
+      release = ok;
+    }),
+    started = new Promise<void>((ok) => {
+      hit = ok;
+    });
+  await p.route(
+    "**/commands",
+    async (route) => {
+      await route.fetch();
+      hit();
+      await gate;
+      await route.abort();
+    },
+    { times: 1 },
+  );
+  await input(p).fill("Committed before receipt was lost");
+  await started;
+  try {
+    const number = p.getByPlaceholder("0.00");
+    await number.fill("5");
+    await number.press("Tab");
+    await status(p, "Saved on this device");
+    await owner.call(owner.path + "/commands", {
+      itemId,
+      mutationId: randomUUID(),
+      baseVersion: "2",
+      op: "setText",
+      data: { body: "Newer server text" },
+    });
+    await owner.call(member, { role: "viewer" }, 200, "PUT");
+  } finally {
+    release();
+  }
+  await p.getByText(/Edits paused/).waitFor();
+  await owner.call(member, { role: "editor" }, 200, "PUT");
+  await p.reload();
+  await click(p, "Resume pending edits");
+  await p
+    .getByRole("heading", { name: /Review setFields.*stale version/ })
+    .waitFor();
+  assert.equal(await input(p).inputValue(), "Newer server text");
 });
 
 test("T10,11 · denied replay, expired session, quota failure and sign-out", async (t) => {
@@ -461,16 +531,23 @@ test("T10,11 · denied replay, expired session, quota failure and sign-out", asy
   await owner.call(member, undefined, 200, "DELETE");
   await p.context().setOffline(false);
   await p.getByText("Your outline is empty").waitFor();
-  p.once("dialog", async (dialog) => {
-    assert.match(dialog.message(), /Discard the locked edits/);
-    await dialog.accept();
-  });
-  await click(p, "Sign out");
+  const discard = p.waitForEvent("dialog", { timeout: 7000 });
+  const signOut = click(p, "Sign out");
+  const dialog = await discard;
+  const message = dialog.message();
+  await dialog.accept();
+  await signOut;
+  assert.match(message, /Discard the locked edits/);
   await p.getByLabel("Password").waitFor();
   await p.getByLabel("Username").fill("editor");
   await p.getByLabel("Password").fill(password);
   await click(p, "Sign in");
   await status(p, "Synced");
+  await owner.call(member, { role: "editor" }, 200, "PUT");
+  await p.goto(url);
+  await status(p, "Synced");
+  assert.equal(await input(p).inputValue(), "Unsent edit");
+  assert.equal(await p.getByText(/Edits paused/).count(), 0);
   await p.context().clearCookies();
   await click(p, "Sync");
   await p.getByLabel("Password").waitFor();

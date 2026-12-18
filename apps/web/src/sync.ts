@@ -372,9 +372,13 @@ export class Sync {
       ack.actorId !== this.account
     )
       throw new HttpError(409, "invalid_receipt");
+    const snapshot = this.data!;
+    // A snapshot fetched during access recovery may already include this receipt and later edits.
+    const needsProjection =
+      BigInt(snapshot.revision) < BigInt(ack.workspaceRevision);
     let restoredBody: string | undefined;
     let hidden = false;
-    if (c.op === "restoreText") {
+    if (needsProjection && c.op === "restoreText") {
       try {
         const revision = await request<{ state: { body: string } }>(
           this.path + "/items/" + c.itemId + "/history/" + ack.version,
@@ -389,24 +393,28 @@ export class Sync {
       if (this.stopped || this.failed) return;
     }
     this.uploads.delete(c.mutationId);
-    this.data = apply(this.data!, c, ack);
-    if (restoredBody !== undefined)
-      this.data = apply(this.data, {
-        ...c,
-        op: "setText",
-        data: { body: restoredBody },
-      });
-    if (hidden)
-      this.data = {
-        ...this.data,
-        items: this.data.items.filter((i) => i.id !== c.itemId),
-      };
+    if (needsProjection) {
+      this.data = apply(snapshot, c, ack);
+      if (restoredBody !== undefined)
+        this.data = apply(this.data, {
+          ...c,
+          op: "setText",
+          data: { body: restoredBody },
+        });
+      if (hidden)
+        this.data = {
+          ...this.data,
+          items: this.data.items.filter((i) => i.id !== c.itemId),
+        };
+    }
     if (BigInt(ack.workspaceRevision) > BigInt(this.meta.high))
       this.meta.high = ack.workspaceRevision;
     if (c.op === "setArchived")
-      this.meta.undo = c.data.archived
-        ? { id: c.itemId, version: ack.version }
-        : undefined;
+      this.meta.undo =
+        c.data.archived &&
+        (needsProjection || !snapshot.items.some((i) => i.id === c.itemId))
+          ? { id: c.itemId, version: ack.version }
+          : undefined;
     this.meta.queue.shift();
     this.advance(c.mutationId, ack.version, c.op === "restoreText");
     await this.save(true);
