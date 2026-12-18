@@ -55,14 +55,24 @@ const persistedString = (s: string) =>
   s === s.toWellFormed() && !s.includes("\0");
 export const spaceRef = z.string().regex(/^w\d{1,8}$/),
   nodeRef = z.string().regex(/^n\d{1,8}$/);
-export const attachmentSchema = z.strictObject({
-  ref: z.string().regex(/^f\d{1,8}$/),
-  path: z.string().regex(/^files\/[a-z0-9_-]+\.[a-z0-9]+$/),
-  originalName: fileName,
-  mediaType: z.enum(Object.keys(attachmentTypes)),
-  byteSize: version,
-  createdAt: iso,
-});
+export const attachmentSchema = z
+  .strictObject({
+    ref: z.string().regex(/^f\d{1,8}$/),
+    path: z.string().regex(/^files\/[a-z0-9_-]+\.[a-z0-9]+$/),
+    originalName: fileName,
+    mediaType: z.enum(
+      Object.keys(attachmentTypes) as (keyof typeof attachmentTypes)[],
+    ),
+    byteSize: version,
+    createdAt: iso,
+  })
+  .refine((file) => {
+    const extensions = attachmentTypes[file.mediaType];
+    return [file.originalName, file.path].every((name) => {
+      const dot = name.lastIndexOf(".");
+      return dot > 0 && extensions.includes(name.slice(dot).toLowerCase());
+    });
+  });
 export const metadataSchema = z
   .strictObject({
     ref: nodeRef,

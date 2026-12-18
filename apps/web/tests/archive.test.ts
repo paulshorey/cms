@@ -161,6 +161,16 @@ test("selection cuts links without dropping the only content, rejects disconnect
   assert.deepEqual(validateForest([branch]), [branch]);
   assert(!selectBranch(tree, "n02", false).nodes[0].archived);
   assert(selectBranch(tree, "n01", false).nodes[0].archived);
+  assert.doesNotThrow(() =>
+    validateForest([
+      {
+        ...workspace,
+        nodes: [
+          { ...node, attachments: [{ ...file, originalName: "Example.PDF" }] },
+        ],
+      },
+    ]),
+  );
   for (const nodes of [
     [
       node,
@@ -176,6 +186,8 @@ test("selection cuts links without dropping the only content, rejects disconnect
     [{ ...node, taskStatus: "done" }],
     [{ ...node, attachments: [{ ...file, mediaType: "text/html" }] }],
     [{ ...node, attachments: [{ ...file, mediaType: "application/pdf\r\n" }] }],
+    [{ ...node, attachments: [{ ...file, originalName: "Meeting notes" }] }],
+    [{ ...node, attachments: [{ ...file, path: "files/f01-example.txt" }] }],
   ])
     assert.throws(
       () => validateForest([{ ...workspace, nodes }]),
