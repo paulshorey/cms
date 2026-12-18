@@ -25,7 +25,7 @@ The service worker stores the versioned app shell only. Local edits and snapshot
 
 Foreground retries reuse frozen request IDs. Sync runs on open, focus, reconnect and manual refresh. If an upload was interrupted, the browser checks the receipt, then asks for the original file when needed. During a conflict compare Mine with Current, adopt the current value, keep your edit or edit a combined copy. Rejected operations stay pending until cancelled or resolved. Copy useful text first. A quota error leaves the draft in memory for copying. Do not clear site data to troubleshoot unsynced work.
 
-Sign out online from a trusted device. If authorized unsent commands remain, export them or cancel sign-out. The export is sensitive and has no automatic import. Session expiry pauses replay until the same account signs back in. After revocation, drafts are quarantined and require restored editor access before review. A disconnected browser can still read its last copy until it learns of the revocation. Anyone with access to the browser profile can inspect local storage.
+Sign out online from a trusted device. If authorized unsent commands remain, export them or cancel sign-out. The export is sensitive and has no automatic import. Session expiry pauses replay until the same account signs back in. After revocation, drafts are quarantined and require restored editor access before review or export. Sign-out offers explicit local removal of quarantined drafts. A disconnected browser can still read its last copy until it learns of the revocation. Anyone with access to the browser profile can inspect local storage.
 
 ## Storage, backup and restore
 

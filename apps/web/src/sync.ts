@@ -9,7 +9,7 @@ import {
   type Snapshot,
   type Space,
 } from "@cms/core/model";
-import { apply, affected, indexTree } from "./tree";
+import { apply, affected, createsItem, indexTree } from "./tree";
 import { request, HttpError, uuid, digest } from "./http";
 
 type Entry = {
@@ -68,10 +68,16 @@ export const database = openDB("outline", 1, {
 export async function savedUser() {
   return (await database).get("user", "last") as Promise<Identity | undefined>;
 }
-export async function remember(i?: Identity) {
+export async function remember(i?: Identity, previousAccount?: string) {
   const db = await database;
-  if (i) await db.put("user", i, "last");
-  else await db.delete("user", "last");
+  const tx = db.transaction("user", "readwrite");
+  const last: Identity | undefined = await tx.store.get("last");
+  // Stale tabs may only update or forget their own offline identity.
+  if (!previousAccount || last?.accountId === previousAccount) {
+    if (i) await tx.store.put(i, "last");
+    else await tx.store.delete("last");
+  }
+  await tx.done;
 }
 export async function pending(account: string) {
   const db = await database;
@@ -93,7 +99,9 @@ export async function clearAccount(account: string) {
       await tx.objectStore("meta").delete(k);
       await tx.objectStore("data").delete(k);
     }
-  await tx.objectStore("user").delete("last");
+  const users = tx.objectStore("user");
+  if ((await users.get("last"))?.accountId === account)
+    await users.delete("last");
   await tx.done;
 }
 type Intent<T> = T extends RequestCommand
@@ -324,6 +332,7 @@ export class Sync {
       this.draw();
     }
     if (!this.leader && !this.unsupported && !space) await quarantine(me);
+    if (this.stopped) return false;
     this.identity(me);
     if (space) this.space = space;
     this.online = true;
@@ -363,20 +372,35 @@ export class Sync {
       ack.actorId !== this.account
     )
       throw new HttpError(409, "invalid_receipt");
+    let restoredBody: string | undefined;
+    let hidden = false;
+    if (c.op === "restoreText") {
+      try {
+        const revision = await request<{ state: { body: string } }>(
+          this.path + "/items/" + c.itemId + "/history/" + ack.version,
+          this.account,
+        );
+        restoredBody = revision.state.body;
+      } catch (e) {
+        if (!(e instanceof HttpError && e.status === 404)) throw e;
+        // The receipt is final even when a later archive hides the revision.
+        hidden = true;
+      }
+      if (this.stopped || this.failed) return;
+    }
     this.uploads.delete(c.mutationId);
     this.data = apply(this.data!, c, ack);
-    if (c.op === "restoreText") {
-      const detail = await request<Detail>(
-        this.path + "/items/" + c.itemId,
-        this.account,
-      );
-      if (detail.version === ack.version)
-        this.data = apply(this.data, {
-          ...c,
-          op: "setText",
-          data: { body: detail.body },
-        });
-    }
+    if (restoredBody !== undefined)
+      this.data = apply(this.data, {
+        ...c,
+        op: "setText",
+        data: { body: restoredBody },
+      });
+    if (hidden)
+      this.data = {
+        ...this.data,
+        items: this.data.items.filter((i) => i.id !== c.itemId),
+      };
     if (BigInt(ack.workspaceRevision) > BigInt(this.meta.high))
       this.meta.high = ack.workspaceRevision;
     if (c.op === "setArchived")
@@ -414,7 +438,7 @@ export class Sync {
     )
       throw Error("Incomplete snapshot");
     if (data.role === "viewer" && this.meta.queue.length) this.meta.held = true;
-    if (this.meta.queue.length && !this.meta.held) return;
+    if (this.data && this.meta.queue.length && !this.meta.held) return;
     this.data = data;
     this.meta.high = data.revision;
     this.meta.lastSync = Date.now();
@@ -437,12 +461,23 @@ export class Sync {
       if (!this.leader && !this.unsupported) await this.load();
       if (!(await this.verify()) || this.stopped) return;
       if (!this.leader && !this.unsupported && this.data) return;
+      if (
+        !this.data &&
+        this.leader &&
+        !this.meta.held &&
+        this.meta.queue.length
+      ) {
+        await this.refresh();
+        if (!this.data || this.failed || this.stopped) return;
+      }
       if (this.leader && !this.meta.held && !this.meta.problem) {
         while (this.meta.queue.length) {
           current = this.meta.queue[0];
           const c = current.command;
           if (current.predecessor)
             throw new HttpError(409, "unresolved_dependency");
+          if (c.baseVersion === "0" && !createsItem(c))
+            throw new HttpError(422, "creation_cancelled");
           if (
             current.check &&
             JSON.stringify(current.original) !==
@@ -487,7 +522,9 @@ export class Sync {
       if (e instanceof HttpError && e.status < 500 && e.status !== 429) {
         if (e.status === 403 || e.status === 404) {
           try {
-            if (!(await this.verify()) || this.meta.held) return;
+            if (!(await this.verify())) return;
+            if (!this.data) this.again = true;
+            if (this.meta.held || !this.data) return;
           } catch {
             this.retry();
             return;
@@ -537,7 +574,13 @@ export class Sync {
     this.schedule();
   }
   async resume() {
-    if (!this.leader || !this.online || this.space.role === "viewer") return;
+    if (
+      !this.leader ||
+      !this.online ||
+      !this.data ||
+      this.space.role === "viewer"
+    )
+      return;
     this.meta.held = false;
     await this.save();
     this.schedule();

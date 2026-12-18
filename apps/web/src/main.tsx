@@ -139,29 +139,34 @@ function Workspace({
         );
         if (unsaved.length) {
           const verified = await request<Identity>("/me", me.accountId);
-          const safe = unsaved.every(
+          const exportable = unsaved.filter(
             (e) =>
               !e.meta.held &&
               verified.workspaces.some(
                 (w) => w.id === e.key.split("/")[1] && w.role !== "viewer",
               ),
           );
-          if (!safe) {
-            alert(
-              "Pending edits require restored editor access. Sign-out cancelled.",
-            );
-            throw Error();
-          }
           if (
+            exportable.length < unsaved.length &&
             !confirm(
-              "Export pending commands as JSON and clear this browser? Cancel to stay signed in.",
+              "Some pending edits are locked after an access change. Discard the locked edits from this browser and continue signing out?",
             )
           )
             throw Error();
-          const a = document.createElement("a");
-          a.download = "pending.json";
-          a.href = URL.createObjectURL(new Blob([JSON.stringify(unsaved)]));
-          a.click();
+          if (exportable.length) {
+            if (
+              !confirm(
+                "Export pending commands as JSON and clear this browser? Cancel to stay signed in.",
+              )
+            )
+              throw Error();
+            const a = document.createElement("a");
+            a.download = "pending.json";
+            a.href = URL.createObjectURL(
+              new Blob([JSON.stringify(exportable)]),
+            );
+            a.click();
+          }
         }
         await request("/logout", me.accountId, {});
         await clearAccount(me.accountId);
@@ -269,7 +274,7 @@ function App() {
 
   function update(i?: Identity) {
     setMe(i ?? null);
-    void remember(i).catch(() => {});
+    void remember(i, me?.accountId).catch(() => {});
   }
   useEffect(() => {
     if ("serviceWorker" in navigator) {
@@ -283,7 +288,7 @@ function App() {
     void (async () => {
       const last = await savedUser().catch(() => undefined);
       if (last && !navigator.onLine) {
-        update(last);
+        setMe(last);
         return;
       }
       try {
@@ -291,12 +296,15 @@ function App() {
         await quarantine(verified).catch(() => {});
         update(verified);
       } catch (e) {
-        update(e instanceof HttpError && e.status === 401 ? undefined : last);
+        if (e instanceof HttpError && e.status === 401) {
+          setMe(null);
+          if (last) void remember(undefined, last.accountId).catch(() => {});
+        } else setMe(last ?? null);
       }
     })();
   }, []);
   if (me === undefined) return <main>Opening Outline…</main>;
-  if (!me) return <Login enter={update} />;
+  if (!me) return <Login enter={setMe} />;
   const space =
     me.workspaces.find((s) => s.id === location.pathname.split("/")[2]) ??
     me.workspaces[0];

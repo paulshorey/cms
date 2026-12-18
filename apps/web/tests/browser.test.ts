@@ -76,13 +76,11 @@ test("T06,11,16 · offline standalone restart, tabs and lost upload response", a
   p = second;
   await status(p, "Synced");
   await p.setViewportSize({ width: 375, height: 760 });
-  await p
-    .getByLabel("Choose file")
-    .setInputFiles({
-      name: "receipt.txt",
-      mimeType: "text/plain",
-      buffer: Buffer.from("Receipt"),
-    });
+  await p.getByLabel("Choose file").setInputFiles({
+    name: "receipt.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("Receipt"),
+  });
   let lost = false;
   await p.route("**/attachments", async (r) => {
     if (r.request().method() === "POST" && !lost) {
@@ -213,7 +211,7 @@ test("T07,08,13,15 · delayed writes, stale text, move followed by text, hidden 
   );
 });
 
-test("cancelling a rejected blank edit preserves later text", async (t) => {
+test("cancelling rejected operations preserves later text and orphaned drafts", async (t) => {
   const { origin, password, client } = await fixture(t);
   const user = await client("paul");
   const browser = await chromium.launch();
@@ -259,6 +257,146 @@ test("cancelling a rejected blank edit preserves later text", async (t) => {
     (await user.call(user.path + "/items/" + id)).body,
     "Later valid edit",
   );
+
+  await p.context().setOffline(true);
+  await create(p, "Initial child", "+ Child");
+  await input(p).fill("Recoverable child draft");
+  await status(p, "Saved on this device");
+  const parent = await user.call(user.path + "/items/" + id);
+  await user.call(user.path + "/commands", {
+    itemId: id,
+    op: "setArchived",
+    data: { archived: true },
+    baseVersion: parent.version,
+    mutationId: randomUUID(),
+  });
+  await p.context().setOffline(false);
+  await p
+    .getByRole("heading", { name: /Review create.*unavailable/ })
+    .waitFor();
+  await click(p, "Cancel operation");
+  await p.getByRole("heading", { name: /creation cancelled/ }).waitFor();
+  await p.reload();
+  assert.equal(
+    await p.getByLabel("Mine", { exact: true }).inputValue(),
+    "Recoverable child draft",
+  );
+});
+
+test("upload queued before creation is acknowledged preserves nested text", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const user = await client("paul");
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const p = await browser.newPage();
+  await enter(p, origin, password);
+  await create(p, "Root branch");
+  await status(p, "Synced");
+  await create(p, "Nested parent", "+ Child");
+  await status(p, "Synced");
+  const parentId = p.url().split("/").pop()!;
+  await click(p, "Toggle Root branch");
+  await p.getByLabel("Search items").fill("Nested parent");
+  let release!: () => void, hit!: () => void;
+  const gate = new Promise<void>((ok) => {
+      release = ok;
+    }),
+    started = new Promise<void>((ok) => {
+      hit = ok;
+    });
+  await p.route(
+    "**/commands",
+    async (route) => {
+      const response = await route.fetch();
+      hit();
+      await gate;
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  await click(p, "Add child to Nested parent");
+  await input(p).fill("Original nested note");
+  await started;
+  const id = p.url().split("/").pop()!;
+  await p.getByLabel("Choose file").setInputFiles({
+    name: "details.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("Details"),
+  });
+  await click(p, "Upload");
+  await status(p, "Saved on this device");
+  assert.equal(await input(p).inputValue(), "Original nested note");
+  await p
+    .getByRole("button", { name: "Original nested note", exact: true })
+    .waitFor();
+  await input(p).press("End");
+  await input(p).press("!");
+  release();
+  await status(p, "Synced");
+  const saved = await user.call(user.path + "/items/" + id);
+  assert.equal(saved.parentId, parentId);
+  assert.equal(saved.body, "Original nested note!");
+  assert.equal(saved.attachments[0].originalName, "details.txt");
+});
+
+test("restore settles when another device archives it before read-back", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const user = await client("paul");
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const p = await browser.newPage();
+  await enter(p, origin, password);
+  await create(p, "Historical text");
+  await status(p, "Synced");
+  const id = p.url().split("/").pop()!;
+  await input(p).fill("Current text");
+  await status(p, "Synced");
+  await click(p, "History");
+  await p.route(
+    "**/commands",
+    async (route) => {
+      const response = await route.fetch();
+      const ack = await response.json();
+      await user.call(user.path + "/commands", {
+        itemId: id,
+        op: "setArchived",
+        data: { archived: true },
+        baseVersion: ack.version,
+        mutationId: randomUUID(),
+      });
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  await click(p, "Restore text v1");
+  await p.getByRole("heading", { name: "Item unavailable" }).waitFor();
+  await status(p, "Synced");
+  assert.equal((await user.call(user.path + "/snapshot")).items.length, 0);
+});
+
+test("another tab switching accounts preserves the new offline identity", async (t) => {
+  const { origin, password } = await fixture(t);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const ctx = await browser.newContext();
+  const p = await ctx.newPage();
+  await enter(p, origin, password);
+  await create(p, "First account note");
+  await status(p, "Synced");
+  await ctx.clearCookies();
+  const other = await ctx.newPage();
+  await other.goto(origin);
+  await other.getByLabel("Username").fill("editor");
+  await other.getByLabel("Password").fill(password);
+  await click(other, "Sign in");
+  await status(other, "Synced · Available offline");
+  await p.getByLabel("Password").waitFor();
+  await create(other, "Second account note");
+  await status(other, "Synced");
+  await ctx.setOffline(true);
+  await other.reload();
+  await input(other).waitFor();
+  assert.equal(await input(other).inputValue(), "Second account note");
 });
 
 test("T10,11 · denied replay, expired session, quota failure and sign-out", async (t) => {
@@ -288,8 +426,19 @@ test("T10,11 · denied replay, expired session, quota failure and sign-out", asy
   await p.context().setOffline(true);
   await input(p).fill("Unsent edit");
   await status(p, "Saved on this device");
-  await owner.call(member, undefined, 200, "DELETE");
+  await p.route(
+    "**/commands",
+    async (route) => {
+      await owner.call(member, { role: "viewer" }, 200, "PUT");
+      await route.continue();
+    },
+    { times: 1 },
+  );
   await p.context().setOffline(false);
+  await p.getByText(/Edits paused/).waitFor();
+  assert.equal(await input(p).inputValue(), "Shared");
+  assert(await input(p).isDisabled());
+  await owner.call(member, undefined, 200, "DELETE");
   await click(p, "Sync");
   await p.waitForFunction(
     () =>
@@ -306,6 +455,22 @@ test("T10,11 · denied replay, expired session, quota failure and sign-out", asy
     (await owner.call(owner.path + "/items/" + id)).body,
     "Unsent edit",
   );
+  await p.context().setOffline(true);
+  await input(p).fill("Private revoked draft");
+  await status(p, "Saved on this device");
+  await owner.call(member, undefined, 200, "DELETE");
+  await p.context().setOffline(false);
+  await p.getByText("Your outline is empty").waitFor();
+  p.once("dialog", async (dialog) => {
+    assert.match(dialog.message(), /Discard the locked edits/);
+    await dialog.accept();
+  });
+  await click(p, "Sign out");
+  await p.getByLabel("Password").waitFor();
+  await p.getByLabel("Username").fill("editor");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await status(p, "Synced");
   await p.context().clearCookies();
   await click(p, "Sync");
   await p.getByLabel("Password").waitFor();

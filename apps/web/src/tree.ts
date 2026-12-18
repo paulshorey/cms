@@ -2,7 +2,6 @@ import {
   applyFields,
   emptyFields,
   type Item,
-  type Link,
   type Snapshot,
   type FileInfo,
   type RequestCommand,
@@ -15,21 +14,27 @@ export type LocalCommand =
       itemId: string;
       data: { parentId: string | null; body: string };
     };
+export function createsItem(c: LocalCommand) {
+  return (
+    c.op === "draft" ||
+    c.op === "create" ||
+    (c.op === "upload" &&
+      c.baseVersion === "0" &&
+      c.data.parentId !== undefined)
+  );
+}
 export function apply(
   snapshot: Snapshot,
   c: LocalCommand,
   ack?: Ack,
 ): Snapshot {
   const id = c.itemId;
-  const creating =
-    c.op === "draft" ||
-    c.op === "create" ||
-    (c.op === "upload" && c.baseVersion === "0");
+  const creating = createsItem(c);
   let item: Item | undefined = creating
     ? {
         id,
         body: "",
-        parentId: c.data.parentId ?? null,
+        parentId: "parentId" in c.data ? (c.data.parentId ?? null) : null,
         archived: false,
         version: "0",
         sortKey: "0",

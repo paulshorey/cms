@@ -5,7 +5,6 @@ import {
   type Item,
   type Fields,
   type HistoryEntry,
-  type Detail,
 } from "@cms/core/model";
 import { indexTree, apply } from "./tree";
 import { uuid, request, digest } from "./http";
@@ -14,12 +13,14 @@ import type { Sync } from "./sync";
 function Recovery({ sync }: { sync: Sync }) {
   const p = sync.meta.problem!,
     c = sync.meta.queue[0].command;
-  const mine =
-    sync.view?.items.find((i) => i.id === c.itemId)?.body ??
-    ("body" in c.data ? c.data.body : "") ??
-    "";
-  const [combined, edit] = useState(mine);
   const text = c.op === "setText";
+  const mine = text
+    ? p.current
+      ? (sync.view?.items.find((i) => i.id === c.itemId)?.body ?? c.data.body)
+      : c.data.body
+    : JSON.stringify(c.data);
+  const [combined, edit] = useState(mine);
+  const [copyError, setCopyError] = useState(false);
   return (
     <section className="notice">
       <h2>
@@ -28,14 +29,13 @@ function Recovery({ sync }: { sync: Sync }) {
       {p.reason === "content_required" && (
         <p>Add another piece of content before clearing the last one.</p>
       )}
+      {p.reason === "creation_cancelled" && (
+        <p>The item was never saved. Copy this edit before discarding it.</p>
+      )}
       <div className="compare">
         <label>
           Mine
-          <textarea
-            aria-label="Mine"
-            readOnly
-            value={text ? mine : JSON.stringify(c.data)}
-          />
+          <textarea aria-label="Mine" readOnly value={mine} />
         </label>
         {p.current && (
           <label>
@@ -60,9 +60,14 @@ function Recovery({ sync }: { sync: Sync }) {
       )}
       <div className="line">
         <button
-          onClick={() =>
-            void navigator.clipboard.writeText(mine || JSON.stringify(c.data))
-          }
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(mine);
+              setCopyError(false);
+            } catch {
+              setCopyError(true);
+            }
+          }}
         >
           Copy mine
         </button>
@@ -92,6 +97,7 @@ function Recovery({ sync }: { sync: Sync }) {
           </label>
         )}
       </div>
+      {copyError && <p role="alert">Select and copy Mine manually.</p>}
     </section>
   );
 }
@@ -201,16 +207,16 @@ export function Outline({ sync }: { sync: Sync }) {
   const connected = sync.connected && !uploading;
   const fresh = !!draft && id === draft.id;
   function reveal(i?: Item) {
-    const next = new Set(expanded);
+    const ancestors: string[] = [];
     while (i?.parentId) {
-      next.add(i.parentId);
+      ancestors.push(i.parentId);
       i = visible.get(i.parentId);
     }
-    expand(next);
+    if (ancestors.length) expand((prev) => new Set([...prev, ...ancestors]));
   }
   useEffect(() => {
     reveal(item);
-  }, []);
+  }, [item?.id]);
   useEffect(() => {
     if (focus.current && item) {
       editor.current?.focus();
@@ -235,7 +241,7 @@ export function Outline({ sync }: { sync: Sync }) {
   }
   function add(parentId: string | null) {
     if (!editing) return;
-    if (parentId) expand(new Set(expanded).add(parentId));
+    if (parentId) expand((prev) => new Set(prev).add(parentId));
     const id = uuid();
     focus.current = true;
     filter("");
@@ -322,7 +328,10 @@ export function Outline({ sync }: { sync: Sync }) {
         <div className="notice">
           Edits paused after an access change.{" "}
           {sync.space.role !== "viewer" && (
-            <button disabled={!sync.online} onClick={() => void sync.resume()}>
+            <button
+              disabled={!sync.online || !sync.leader}
+              onClick={() => void sync.resume()}
+            >
               Resume pending edits
             </button>
           )}
@@ -398,11 +407,13 @@ export function Outline({ sync }: { sync: Sync }) {
                     className="toggle"
                     aria-label={"Toggle " + name(i)}
                     disabled={!children.get(i.id)?.length}
-                    onClick={() => {
-                      const next = new Set(expanded);
-                      if (!next.delete(i.id)) next.add(i.id);
-                      expand(next);
-                    }}
+                    onClick={() =>
+                      expand((prev) => {
+                        const next = new Set(prev);
+                        if (!next.delete(i.id)) next.add(i.id);
+                        return next;
+                      })
+                    }
                   >
                     {children.get(i.id)?.length
                       ? expanded.has(i.id)
