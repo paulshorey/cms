@@ -317,6 +317,7 @@ test("T20 · Preview learning of a role change preserves the writer's durable ed
   assert.equal((await opening.json()).role, "editor");
   const body = preview.locator(".preview-body");
   await body.waitFor();
+  await status(preview, "Available offline");
   const gate = Promise.withResolvers<void>();
   await writer.route(
     "**/api/v1/me",
@@ -335,11 +336,16 @@ test("T20 · Preview learning of a role change preserves the writer's durable ed
       button(preview, "Sync").click(),
     ]);
     assert.equal((await refreshed.json()).role, "viewer");
+    // The label also disappears during loading, before the body is restored.
     await preview
-      .getByRole("status")
-      .filter({ hasText: "Available offline" })
-      .waitFor({ state: "detached" });
-    await preview.getByText("Shared original", { exact: true }).waitFor();
+      .locator("body")
+      .filter({
+        has: preview.getByText("Shared original", { exact: true }),
+        hasNot: preview
+          .getByRole("status")
+          .filter({ hasText: "Available offline" }),
+      })
+      .waitFor();
     assert.equal(
       await preview.getByText("Local draft", { exact: true }).count(),
       0,
