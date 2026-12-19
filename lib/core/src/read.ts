@@ -1,8 +1,9 @@
+import { sortedTree } from "./order.ts";
 import type { DB } from "./db.ts";
 import { access, requireThat } from "./db.ts";
 import type { Item, FileInfo, Detail, Link, Snapshot } from "./model.ts";
 
-export const itemColumns = `i.id,i.body,i.parent_id "parentId",i.version,i.archived,i.sort_key "sortKey",i.number_value "numberValue",i.date_value "dateValue",i.task_status "taskStatus",i.completed_at "completedAt",i.due_on "dueOn",i.created_by "createdBy",i.updated_by "updatedBy",i.created_at "createdAt",i.updated_at "updatedAt"`;
+export const itemColumns = `i.id,i.body,i.parent_id "parentId",i.version,i.archived,i.sort_key "sortKey",i.sort_date "sortDate",i.child_sort "childSort",i.number_value "numberValue",i.date_value "dateValue",i.task_status "taskStatus",i.completed_at "completedAt",i.due_on "dueOn",i.created_by "createdBy",i.updated_by "updatedBy",i.created_at "createdAt",i.updated_at "updatedAt",i.source_created_at "sourceCreatedAt",i.source_updated_at "sourceUpdatedAt"`;
 export const fileColumns = `a.id,a.item_id "itemId",a.byte_size "byteSize",a.created_at "createdAt",a.created_by "createdBy",a.media_type "mediaType",a.original_name "originalName"`;
 const visibleColumns =
   itemColumns +
@@ -44,11 +45,16 @@ export async function snapshot(
   const space = await access(db, actor, w, "viewer");
   const items = (
     await db.query<Item>(
-      `SELECT ${visibleColumns} FROM items i JOIN active_ids($1) v ON v.id=i.id WHERE i.workspace_id=$1 ORDER BY i.sort_key,i.id`,
+      `SELECT ${visibleColumns} FROM items i JOIN active_ids($1) v ON v.id=i.id WHERE i.workspace_id=$1 ORDER BY i.sort_date,i.sort_key,i.id`,
       [w],
     )
   ).rows;
-  return { ...space, items, ...(await relations(db, w, null)) };
+  const edges = await relations(db, w, null);
+  const names = new Map<string, string>();
+  for (const file of edges.attachments)
+    if (!names.has(file.itemId)) names.set(file.itemId, file.originalName);
+  const tree = sortedTree({ ...space, items }, (id) => names.get(id));
+  return { ...space, items: [...tree.visible.values()], ...edges };
 }
 export async function detail(db: DB, w: string, id: string): Promise<Detail> {
   const item = await active(db, w, id);

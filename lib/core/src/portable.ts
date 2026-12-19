@@ -1,5 +1,6 @@
 // Browser-safe content contract. No archive, persistence or authentication dependencies.
 import { z } from "zod";
+import { sortDateSchema, sortMode, sortedTree } from "./order.ts";
 import { body, fields, uuid, version } from "./model.ts";
 
 export const limits = {
@@ -86,7 +87,10 @@ export const metadataSchema = z
     outgoing: z.array(nodeRef),
     unresolved: z.array(z.string().regex(/^x\d{1,8}$/)),
     attachments: z.array(attachmentSchema),
-    extensions: z.strictObject({}),
+    extensions: z.strictObject({
+      sortDate: sortDateSchema.optional(),
+      childSort: sortMode.optional(),
+    }),
   })
   .required();
 export const rootSchema = z.strictObject({
@@ -97,6 +101,7 @@ export const sectionSchema = z.strictObject({
   ref: spaceRef,
   name,
   revision: z.union([z.literal("0"), version]),
+  rootSort: sortMode.optional(),
   roots: z.array(rootSchema),
   nodes: z.array(metadataSchema.extend({ body })).max(limits.nodes),
 });
@@ -387,6 +392,34 @@ export function validateForest(input: unknown): Forest {
   }
   return forest;
 }
+// Encode the same visible order in the plain offline index, directories and
+// restore preview. Archive flags are retained but do not hide rows here.
+export function orderSection(section: Section) {
+  const files = new Map(
+    section.nodes.map((n) => [n.ref, n.attachments[0]?.originalName]),
+  );
+  const items = section.nodes.map((n) => ({
+    ...n,
+    id: n.ref,
+    parentId: n.parent,
+    archived: false,
+    sortKey: n.order,
+    sortDate: n.extensions.sortDate,
+    childSort: n.extensions.childSort,
+    version: "1",
+  }));
+  const { children } = sortedTree({ items, rootSort: section.rootSort }, (id) =>
+    files.get(id),
+  );
+  const byRef = new Map(section.nodes.map((n) => [n.ref, n]));
+  for (const list of children.values())
+    list.forEach(
+      (item, index) => (byRef.get(item.id)!.order = String(index + 1)),
+    );
+  const roots = new Map(section.roots.map((r) => [r.ref, r]));
+  section.roots = (children.get(null) ?? []).map((i) => roots.get(i.id)!);
+}
+
 // Narrow a parsed backup or a device tree without crossing a reference boundary.
 export function selectBranch(
   section: Section,
@@ -423,7 +456,20 @@ export function selectBranch(
       ].map(token),
     };
   });
-  return { ...section, roots, nodes };
+  let rootSort = section.rootSort;
+  if (ref) {
+    const byId = new Map(section.nodes.map((n) => [n.ref, n]));
+    let parent = ordered[start].node.parent;
+    while (parent) {
+      const ancestor = byId.get(parent)!;
+      if (ancestor.extensions.childSort) {
+        rootSort = ancestor.extensions.childSort;
+        break;
+      }
+      parent = ancestor.parent;
+    }
+  }
+  return { ...section, rootSort, roots, nodes };
 }
 export function describe(
   forest: Forest,

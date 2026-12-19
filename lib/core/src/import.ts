@@ -2,6 +2,14 @@ import type pg from "pg";
 import { randomUUID } from "node:crypto";
 import { access, requireThat, transaction, type DB } from "./db.ts";
 import { active, itemColumns } from "./read.ts";
+import {
+  between,
+  compareDates,
+  defaultSort,
+  manual,
+  sortDateSchema,
+} from "./order.ts";
+import { modeFor } from "./ordering.ts";
 import { state } from "./write.ts";
 import type { Item } from "./model.ts";
 import {
@@ -168,17 +176,59 @@ async function copyForest(
   const parent = selection.parent;
 
   if (parent) await active(db, w, parent);
+  const destinationMode = await modeFor(
+    db,
+    await access(db, actor, w, "editor"),
+    parent,
+  );
   const positionResult = await db.query(
-    "SELECT coalesce(max(sort_key),0) last FROM items WHERE workspace_id=$1 AND parent_id IS NOT DISTINCT FROM $2",
+    "SELECT coalesce(max(sort_key),0) last,min(sort_date) low,max(sort_date) high FROM items WHERE workspace_id=$1 AND parent_id IS NOT DISTINCT FROM $2",
     [w, parent],
   );
   order.set(parent, BigInt(positionResult.rows[0].last));
+  const { low, high } = positionResult.rows[0];
+  const dates = new Map<string | null, string>();
+  const modes = new Map<string | null, typeof destinationMode>([
+    [parent, destinationMode],
+  ]);
+  const used = new Map<string | null, Set<string>>();
+  const available = new Map<string | null, number>();
   for (const { node: n } of walk(section)) {
     const id = ids.get(n.ref)!,
       parentId = n.parent ? ids.get(n.parent)! : parent;
     const position = (order.get(parentId) ?? 0n) + 1n;
     order.set(parentId, position);
     if (!n.parent) roots.push(id);
+    // Roots append to the destination in source display order. Internal
+    // manual dates survive automatic sorting and a later switch back.
+    const inherited = modes.get(parentId)!;
+    const childSort =
+      n.extensions.childSort ??
+      (!n.parent && section.rootSort && section.rootSort !== inherited
+        ? section.rootSort
+        : null);
+    modes.set(id, childSort ?? inherited);
+    const reverse = inherited === "manual-desc";
+    const previous =
+      dates.get(parentId) ?? (n.parent ? undefined : reverse ? low : high);
+    let date = n.extensions.sortDate ?? String(Date.parse(n.createdAt));
+    const seen = used.get(parentId) ?? new Set<string>();
+    if (previous != null && (manual(inherited) || !n.parent)) {
+      if (compareDates(date, previous) * (reverse ? -1 : 1) <= 0)
+        date = between(
+          reverse ? undefined : previous,
+          reverse ? previous : undefined,
+        );
+    } else if (seen.has(date)) {
+      let next = available.get(parentId) ?? Date.parse(n.createdAt);
+      while (seen.has(String(next))) next++;
+      date = String(next);
+      available.set(parentId, next + 1);
+    }
+    check(sortDateSchema.safeParse(date).success, "invalid_fields");
+    seen.add(date);
+    used.set(parentId, seen);
+    dates.set(parentId, date);
     items.push({
       ref: n.ref,
       createdAt: n.createdAt,
@@ -187,6 +237,8 @@ async function copyForest(
         id,
         parentId,
         sortKey: String(position),
+        sortDate: date,
+        childSort,
         version: "1",
         body: n.body,
         archived: n.archived,
@@ -234,10 +286,10 @@ async function copyForest(
   }));
   const payload = JSON.stringify(records);
   await db.query(
-    `INSERT INTO items(workspace_id,id,parent_id,sort_key,body,number_value,date_value,task_status,due_on,completed_at,archived,created_by,updated_by,source_created_at,source_updated_at)
- SELECT $1,id,"parentId","sortKey",body,"numberValue","dateValue","taskStatus","dueOn","completedAt",archived,$2,$2,"createdAt","updatedAt"
+    `INSERT INTO items(workspace_id,id,parent_id,sort_key,body,number_value,date_value,task_status,due_on,completed_at,archived,created_by,updated_by,source_created_at,source_updated_at,sort_date,child_sort)
+ SELECT $1,id,"parentId","sortKey",body,"numberValue","dateValue","taskStatus","dueOn","completedAt",archived,$2,$2,"createdAt","updatedAt","sortDate","childSort"
  FROM jsonb_to_recordset($3::jsonb) AS x(id uuid,"parentId" uuid,"sortKey" bigint,body text,"numberValue" numeric,"dateValue" date,
- "taskStatus" text,"dueOn" date,"completedAt" timestamptz,archived boolean,"createdAt" timestamptz,"updatedAt" timestamptz)`,
+ "taskStatus" text,"dueOn" date,"completedAt" timestamptz,archived boolean,"createdAt" timestamptz,"updatedAt" timestamptz,"sortDate" numeric,"childSort" text)`,
     [w, actor, payload],
   );
   await db.query(
@@ -345,8 +397,13 @@ export function commitBatch(pool: pg.Pool, key: JobKey, confirm: Confirmation) {
     );
     if (dest.create) {
       await db.query(
-        "INSERT INTO workspaces(id,owner_id,name) VALUES($1,$2,$3)",
-        [w, actor, dest.name],
+        "INSERT INTO workspaces(id,owner_id,name,root_sort) VALUES($1,$2,$3,$4)",
+        [
+          w,
+          actor,
+          dest.name,
+          select(job.document, job.plan.selection).rootSort ?? defaultSort,
+        ],
       );
     } else {
       const space = await access(db, actor, w, "editor");

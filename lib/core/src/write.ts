@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { place, clearOverrides } from "./ordering.ts";
+import { manual } from "./order.ts";
 import type pg from "pg";
 import { access, Fault, requireThat, transaction, type DB } from "./db.ts";
 import { active, detail, fileColumns, itemColumns } from "./read.ts";
@@ -22,15 +24,6 @@ function canonical(value: unknown): string {
       "}"
     );
   return JSON.stringify(value);
-}
-async function append(db: DB, w: string, parent: string | null) {
-  if (parent) await active(db, w, parent);
-  return (
-    await db.query(
-      "SELECT coalesce(max(sort_key),0)+1 AS key FROM items WHERE workspace_id=$1 AND parent_id IS NOT DISTINCT FROM $2",
-      [w, parent],
-    )
-  ).rows[0].key as string;
 }
 async function link(
   db: DB,
@@ -58,6 +51,8 @@ export function state(i: Item) {
     body,
     parentId,
     sortKey,
+    sortDate,
+    childSort,
     archived,
     numberValue,
     dateValue,
@@ -69,6 +64,8 @@ export function state(i: Item) {
     body,
     parentId,
     sortKey,
+    sortDate,
+    childSort,
     archived,
     numberValue,
     dateValue,
@@ -97,12 +94,14 @@ async function save(
     next.completedAt,
     next.archived,
     actor,
+    next.sortDate,
+    next.childSort,
   ];
   const sql = prev
-    ? `UPDATE items i SET parent_id=$3,sort_key=$4,body=$5,number_value=$6,date_value=$7,task_status=$8,due_on=$9,completed_at=$10,archived=$11,updated_by=$12,updated_at=clock_timestamp(),version=version+1
- WHERE workspace_id=$1 AND id=$2 AND version=$13`
-    : `INSERT INTO items AS i(workspace_id,id,parent_id,sort_key,body,number_value,date_value,task_status,due_on,completed_at,archived,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12) ON CONFLICT DO NOTHING`;
-  if (prev) values.push(prev.version);
+    ? `UPDATE items i SET parent_id=$3,sort_key=$4,sort_date=$13,child_sort=$14,body=$5,number_value=$6,date_value=$7,task_status=$8,due_on=$9,completed_at=$10,archived=$11,updated_by=$12,updated_at=clock_timestamp(),version=version+1
+ WHERE workspace_id=$1 AND id=$2 AND version=$15`
+    : `INSERT INTO items AS i(workspace_id,id,parent_id,sort_key,body,number_value,date_value,task_status,due_on,completed_at,archived,created_by,updated_by,sort_date,child_sort,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13,$14,$15,$15) ON CONFLICT DO NOTHING`;
+  values.push(prev ? prev.version : next.createdAt);
   const item = (await db.query<Item>(sql + " RETURNING " + itemColumns, values))
     .rows[0];
   requireThat(item, 409, prev ? "stale_version" : "item_conflict");
@@ -132,6 +131,39 @@ export function mutate(
       requireThat(receipt.request_hash === hash, 409, "mutation_reused");
       return receipt.result;
     }
+    const remember = async (result: Ack) => {
+      await db.query(
+        "INSERT INTO mutation_receipts(workspace_id,actor_id,mutation_id,request_hash,result) VALUES($1,$2,$3,$4,$5)",
+        [w, actor, mutationId, hash, result],
+      );
+      return result;
+    };
+    if (c.op === "setRootSort") {
+      requireThat(id === w, 422, "wrong_workspace");
+      requireThat(baseVersion === space.sortVersion, 409, "sorting_changed");
+      const reset = await clearOverrides(db, w, actor, c);
+      const changed = reset || space.rootSort !== c.data.mode;
+      if (changed) {
+        const r = await db.query(
+          `UPDATE workspaces SET root_sort=$2,sort_version=sort_version+1,revision=revision+1
+          WHERE id=$1 RETURNING revision,sort_version`,
+          [w, c.data.mode],
+        );
+        space.sortVersion = r.rows[0].sort_version;
+        space.revision = r.rows[0].revision;
+      }
+      return remember({
+        mutationId,
+        itemId: w,
+        version: space.sortVersion!,
+        workspaceRevision: space.revision,
+        changed,
+        actorId: actor,
+        recordedAt: new Date().toISOString(),
+        sortKey: "0",
+        completedAt: null,
+      });
+    }
     const creating =
       c.op === "create" || (c.op === "upload" && baseVersion === "0");
     requireThat(creating === (baseVersion === "0"), 422, "invalid_version");
@@ -142,12 +174,15 @@ export function mutate(
     let attachment: FileInfo | undefined;
     if (creating) {
       const parentId = c.data.parentId ?? null;
+      const now = Date.now();
       next = {
         ...emptyFields,
         id,
         parentId,
         body: "",
-        sortKey: await append(db, w, parentId),
+        ...(await place(db, space, id, parentId, { created: now })),
+        childSort: null,
+        createdAt: new Date(now).toISOString(),
         archived: false,
         version: "0",
       };
@@ -192,9 +227,17 @@ export function mutate(
       case "setText":
         next.body = c.data.body;
         break;
+      case "setSort":
+        relationChanged = await clearOverrides(db, w, actor, c);
+        next.childSort = c.data.mode;
+        change = { resetCount: c.data.reset?.length ?? 0 };
+        break;
       case "move": {
         const target = c.data.parentId;
-        if (next.parentId === target) break;
+        if (next.parentId === target) {
+          if (!c.data.slot) break;
+          requireThat(manual(c.data.slot.mode), 422, "automatic_order");
+        }
         if (target) {
           const cycle = await db.query(
             `WITH RECURSIVE chain(id) AS (
@@ -204,7 +247,12 @@ export function mutate(
           );
           requireThat(!cycle.rowCount, 422, "parent_cycle");
         }
-        next.sortKey = await append(db, w, target);
+        const placement = await place(db, space, id, target, {
+          slot: c.data.slot,
+          previous: next.sortDate!,
+        });
+        next.sortKey = placement.sortKey;
+        next.sortDate = placement.sortDate;
         change = { previousParent: next.parentId };
         next.parentId = target;
         break;
@@ -312,13 +360,13 @@ export function mutate(
       actorId: actor,
       recordedAt: new Date().toISOString(),
       sortKey: next.sortKey,
+      sortDate: next.sortDate,
+      childSort: next.childSort,
+      createdAt: next.createdAt,
+      updatedAt: next.updatedAt,
       completedAt: next.completedAt,
       attachment,
     };
-    await db.query(
-      "INSERT INTO mutation_receipts(workspace_id,actor_id,mutation_id,request_hash,result) VALUES($1,$2,$3,$4,$5)",
-      [w, actor, mutationId, hash, result],
-    );
-    return result;
+    return remember(result);
   });
 }

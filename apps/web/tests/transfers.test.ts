@@ -711,3 +711,51 @@ test("a device tree can use planning, validation, reservations and the same comm
     "Guest note",
   );
 });
+
+test("manual ranks and automatic and inherited lists survive a ZIP into another account", async (t) => {
+  const { client } = await fixture(t);
+  const c = await client("paul"),
+    to = await client("other");
+  const a = randomUUID(),
+    b = randomUUID(),
+    x = randomUUID(),
+    y = randomUUID(),
+    z = randomUUID();
+  for (const [id, body, parentId] of [
+    [a, "Zoo", null],
+    [b, "Art", null],
+    [x, "A", a],
+    [y, "B", a],
+    [z, "C", a],
+  ] as const)
+    await send(c, id, "0", "create", { body, parentId });
+  await send(c, z, "1", "move", {
+    parentId: a,
+    slot: { mode: "manual", afterId: x, beforeId: y },
+  });
+  await send(c, a, "1", "setSort", { mode: "manual" });
+  await send(c, c.w, "1", "setRootSort", { mode: "name" });
+  const backup = await download(c, { scope: "workspace", workspace: c.w });
+  const { path } = await upload(to, backup.bytes);
+  const plan: Plan = await to.call(path + "/plan", {
+    selections: [pick(null)],
+  });
+  const result = await to.call(path + "/commit", confirmation(plan));
+  const restored: Snapshot = await to.call(
+    "/workspaces/" + result.workspace + "/snapshot",
+  );
+  assert.equal(restored.rootSort, "name");
+  assert.deepEqual(
+    restored.items.map((i) => i.body),
+    ["Art", "Zoo", "A", "C", "B"],
+  );
+  const copy = restored.items.find((i) => i.body === "Zoo")!;
+  assert.equal(copy.childSort, "manual");
+  const source: Snapshot = await c.call(c.path + "/snapshot");
+  for (const i of restored.items.filter((i) => i.parentId === copy.id)) {
+    assert.equal(
+      i.sortDate,
+      source.items.find((o) => o.body === i.body)?.sortDate,
+    );
+  }
+});

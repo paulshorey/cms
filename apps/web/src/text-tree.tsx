@@ -1,4 +1,12 @@
 import { memo, useLayoutEffect, useRef, useState } from "react";
+import {
+  DotsSixVertical,
+  DotsThree,
+  SortAscending,
+} from "@phosphor-icons/react";
+import { SortMenu, sortLabel, type MenuTarget } from "./sort-menu";
+import { useTreeMove } from "./tree-move";
+import type { SortMode } from "@cms/core/order";
 import { ItemActions } from "./transfer-actions";
 import type { Sync } from "./sync";
 import { title, treeRows, type Tree } from "./hierarchy";
@@ -8,6 +16,7 @@ type Actions = {
   add: (parentId: string | null) => void;
   change: (item: Item, body: string) => void;
 };
+type RowActions = Actions & { open: (target: MenuTarget) => void };
 const Entry = memo(
   function Entry({
     item,
@@ -18,6 +27,8 @@ const Entry = memo(
     pending,
     root,
     actions,
+    drop,
+    mode,
   }: {
     item: Item;
     depth: number;
@@ -26,7 +37,9 @@ const Entry = memo(
     disabled: boolean;
     pending: boolean;
     root: boolean;
-    actions: Actions;
+    actions: RowActions;
+    drop?: string;
+    mode: SortMode;
   }) {
     const ref = useRef<HTMLTextAreaElement>(null);
     useLayoutEffect(() => {
@@ -42,12 +55,19 @@ const Entry = memo(
       <div
         className="text-entry"
         data-depth={depth}
+        data-drop={drop}
         data-item-id={item.id}
         style={{ marginInlineStart: depth * 24 }}
       >
-        <span className="stem" aria-hidden="true">
-          {depth ? "└" : "●"}
-        </span>
+        <button
+          className="move-grip"
+          type="button"
+          aria-label={"Move branch " + name}
+          title="Drag to move · Space for keyboard controls"
+          disabled={disabled || fresh}
+        >
+          <DotsSixVertical size={19} weight="bold" aria-hidden />
+        </button>
         <textarea
           ref={ref}
           rows={1}
@@ -87,7 +107,24 @@ const Entry = memo(
           >
             + Child
           </button>
-          {!fresh && <ItemActions id={item.id} />}
+          {!fresh && (
+            <>
+              <button
+                className="item-options"
+                type="button"
+                aria-label={"Options for " + name}
+                aria-haspopup="dialog"
+                disabled={disabled}
+                title={"Sort children · " + sortLabel(mode)}
+                onClick={(e) =>
+                  actions.open({ id: item.id, anchor: e.currentTarget })
+                }
+              >
+                <DotsThree size={20} weight="bold" aria-hidden />
+              </button>
+              <ItemActions id={item.id} />
+            </>
+          )}
         </div>
       </div>
     );
@@ -95,6 +132,8 @@ const Entry = memo(
   (a, b) =>
     a.item.id === b.item.id &&
     a.item.body === b.item.body &&
+    a.drop === b.drop &&
+    a.mode === b.mode &&
     a.item.parentId === b.item.parentId &&
     a.name === b.name &&
     a.depth === b.depth &&
@@ -128,7 +167,14 @@ export function TextTree({
       .filter((e) => e.command.op === "restoreText")
       .map((e) => e.command.itemId),
   );
-  const actions = useRef<Actions>({ add, change });
+  const [menu, open] = useState<MenuTarget>();
+  const actions = useRef<RowActions>({ add, change, open });
+  const { canvas, handlers, indicator, feedback } = useTreeMove(
+    sync,
+    tree,
+    rows,
+    draftId,
+  );
   useLayoutEffect(() => {
     actions.current.add = add;
     actions.current.change = change;
@@ -157,25 +203,54 @@ export function TextTree({
               All items
             </button>
           )}
+          <button
+            className="sort-trigger"
+            disabled={!sync.editable || !!(root && !first)}
+            aria-haspopup="dialog"
+            aria-label={first ? "Sort this branch" : "Sort workspace"}
+            onClick={(e) =>
+              open({ id: first?.id ?? null, anchor: e.currentTarget })
+            }
+          >
+            <SortAscending size={17} aria-hidden />
+            {sortLabel(tree.modes.get(first?.id ?? null)!)}
+          </button>
           <button aria-expanded={help} onClick={() => setHelp(!help)}>
             Shortcuts
           </button>
         </div>
       </div>
+      {menu && (
+        <SortMenu
+          key={menu.id ?? "root"}
+          target={menu}
+          tree={tree}
+          sync={sync}
+          close={() => open(undefined)}
+        />
+      )}
+      <p className="drag-hint">
+        Drag the six dots to move a branch. Drop on the middle of a row to nest
+        it, or near an edge to place it above or below.
+      </p>
       {help && (
         <p>
           Use Alt + ↑ or ↓ to move between text boxes. Cmd/Ctrl + Enter adds a
           sibling, or a child at the top of a focused branch. Add Shift for a
-          child anywhere. Enter inserts a newline.
+          child anywhere. Enter inserts a newline. On a drag handle, press Space
+          to start, ↑ or ↓ to choose a row, ← or → to change placement, Home for
+          workspace root, Enter to drop, or Escape to cancel.
         </p>
       )}
       {root && !first ? (
         <p>Item unavailable. Select another branch.</p>
       ) : (
-        <div className="tree-canvas">
+        <div className="tree-canvas" ref={canvas} {...handlers}>
           {rows.map(({ item, depth }) => (
             <Entry
               key={item.id}
+              drop={indicator(item.id)}
+              mode={tree.modes.get(item.id)!}
               item={item}
               depth={depth}
               name={item.id === draftId ? "new item" : title(tree, item)}
@@ -188,6 +263,7 @@ export function TextTree({
           ))}
         </div>
       )}
+      {sync.editable && feedback}
       {!root && (
         <button
           className="primary"

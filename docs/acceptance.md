@@ -44,3 +44,12 @@ The [guest browser suite](../apps/web/tests/guest-ui.test.ts) exercises first-vi
 The [guest API suite](../apps/web/tests/guest-api.test.ts) checks unauthenticated rejection, actor isolation, frozen plans, duplicate and expired requests, cancellation ahead of registration, file digest mismatch, concurrent commit and a unique claim across accounts. All use disposable local fixtures. Physical phones, browser eviction and long-running multi-device load remain untested.
 
 Review regression coverage includes login with unavailable guest storage, a guest writer opening while sign-in is queued, a stale sign-in acknowledgement, late merge registration, deployment upload limits, durable expiry, and receipt recovery after a viewer downgrade or access removal.
+
+## Nested sorting and movement
+
+[Sorting tests](../apps/web/tests/sorting.test.ts) use disposable PostgreSQL databases, the real command API, independent readers and a built browser shell.
+
+- T21–22 check both edge positions, a midpoint, reverse order, duplicate receipt, stale anchors, stale policy, cycle protection, read-only access, future inheritance, branch moves and atomic replacement of explicit overrides.
+- T23–24 exercise desktop drag, keyboard moves, offline reload and replay, guest ZIP and sign-in merge. Run them with `GUEST_BROWSER=firefox` or `GUEST_BROWSER=webkit` for additional engines.
+- T25 applies migration 004 to the previous schema populated with tied dates, a move and an archived item. T26 uses Chromium touch emulation at 390 px and verifies continuous typing across name-based reordering. Physical touch devices remain untested.
+- T27 races two insertions in one gap and verifies 40 successive narrow placements without rewriting the adjacent rows. The [transfer tests](../apps/web/tests/transfers.test.ts) restore a sorted workspace into a new workspace on another account.

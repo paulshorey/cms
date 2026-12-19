@@ -1,4 +1,11 @@
 import {
+  effectiveMode,
+  freshDate,
+  movedDate,
+  position,
+  sortedTree,
+} from "@cms/core/order";
+import {
   applyFields,
   emptyFields,
   type Item,
@@ -27,7 +34,32 @@ export function apply(
   snapshot: Snapshot,
   c: LocalCommand,
   ack?: Ack,
+  time = Date.now(),
 ): Snapshot {
+  const now = new Date(time).toISOString();
+  if (c.op === "setSort" || c.op === "setRootSort") {
+    const cleared = new Set(c.data.reset?.map((o) => o.id));
+    if (cleared.size)
+      snapshot = {
+        ...snapshot,
+        items: snapshot.items.map((i) =>
+          cleared.has(i.id)
+            ? {
+                ...i,
+                childSort: null,
+                updatedAt: ack?.recordedAt ?? now,
+                version: String(BigInt(i.version) + 1n),
+              }
+            : i,
+        ),
+      };
+    if (c.op === "setRootSort")
+      return {
+        ...snapshot,
+        rootSort: c.data.mode,
+        sortVersion: ack?.version ?? snapshot.sortVersion,
+      };
+  }
   const id = c.itemId;
   const creating = createsItem(c);
   let item: Item | undefined = creating
@@ -38,11 +70,22 @@ export function apply(
         archived: false,
         version: "0",
         sortKey: "0",
+        childSort: null,
+        createdAt: now,
         ...emptyFields,
       }
     : snapshot.items.find((i) => i.id === id);
   if (!item) return snapshot;
   let { items, links, attachments } = snapshot;
+  if (creating) {
+    const parentId = item.parentId;
+    item.sortDate =
+      ack?.sortDate ??
+      freshDate(
+        items.filter((i) => i.parentId === parentId),
+        time,
+      );
+  }
   switch (c.op) {
     case "draft":
       item = { ...item, body: c.data.body };
@@ -55,9 +98,20 @@ export function apply(
     case "setText":
       item = { ...item, body: c.data.body };
       break;
-    case "move":
-      item = { ...item, parentId: c.data.parentId };
+    case "setSort":
+      item = { ...item, childSort: c.data.mode };
       break;
+    case "move": {
+      const { parentId, slot } = c.data;
+      const siblings = items.filter(
+        (i) => i.parentId === parentId && i.id !== id,
+      );
+      const mode = slot?.mode ?? effectiveMode(snapshot, parentId);
+      const date =
+        ack?.sortDate ?? movedDate(siblings, mode, slot, position(item), time);
+      item = { ...item, parentId, sortDate: date ?? item.sortDate };
+      break;
+    }
     case "setLink":
       links = links.filter(
         (l) => l.sourceId !== id || l.targetId !== c.data.targetId,
@@ -93,9 +147,16 @@ export function apply(
       attachments = attachments.filter((f) => f.id !== c.data.attachmentId);
       break;
   }
+  item = {
+    ...item,
+    updatedAt: ack?.updatedAt ?? now,
+    sourceUpdatedAt: ack && !ack.changed ? item.sourceUpdatedAt : null,
+  };
   if (ack)
     item = {
       ...item,
+      createdAt: ack.createdAt ?? item.createdAt,
+      sortDate: ack.sortDate ?? item.sortDate,
       version: ack.version,
       sortKey: ack.sortKey,
       completedAt: ack.completedAt,
@@ -108,8 +169,6 @@ export function apply(
   return { ...snapshot, items, links, attachments };
 }
 export function indexTree(snapshot: Snapshot) {
-  const all = new Map(snapshot.items.map((i) => [i.id, i]));
-  const children = new Map<string | null, Item[]>();
   const files = new Map<string, FileInfo[]>();
   const outgoing = new Map<string, string[]>(),
     incoming = new Map<string, string[]>();
@@ -118,24 +177,18 @@ export function indexTree(snapshot: Snapshot) {
     if (a) a.push(value);
     else map.set(key, [value]);
   }
-  for (const i of all.values()) if (!i.archived) add(children, i.parentId, i);
-  const visible = new Map<string, Item>();
-  const stack = [...(children.get(null) ?? [])].reverse();
-  while (stack.length) {
-    const i = stack.pop()!;
-    if (visible.has(i.id)) continue;
-    visible.set(i.id, i);
-    for (const child of [...(children.get(i.id) ?? [])].reverse())
-      stack.push(child);
-  }
-  for (const f of snapshot.attachments)
-    if (visible.has(f.itemId)) add(files, f.itemId, f);
+  for (const f of snapshot.attachments) add(files, f.itemId, f);
+  const { visible, children, modes } = sortedTree(
+    snapshot,
+    (id) => files.get(id)?.[0].originalName,
+  );
+  for (const id of files.keys()) if (!visible.has(id)) files.delete(id);
   for (const l of snapshot.links)
     if (visible.has(l.sourceId) && visible.has(l.targetId)) {
       add(outgoing, l.sourceId, l.targetId);
       add(incoming, l.targetId, l.sourceId);
     }
-  return { visible, children, files, outgoing, incoming };
+  return { visible, children, modes, files, outgoing, incoming };
 }
 export function affected(s: Snapshot, c: RequestCommand) {
   const i = s.items.find((x) => x.id === c.itemId);
@@ -144,7 +197,11 @@ export function affected(s: Snapshot, c: RequestCommand) {
     case "restoreText":
       return i?.body;
     case "move":
-      return i?.parentId;
+      return c.data.slot ? [i?.parentId, i?.sortDate] : i?.parentId;
+    case "setSort":
+      return i?.childSort ?? null;
+    case "setRootSort":
+      return s.rootSort;
     case "setLink":
       return s.links.some(
         (l) => l.sourceId === c.itemId && l.targetId === c.data.targetId,

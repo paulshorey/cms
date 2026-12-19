@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./order": "./src/order.ts",
     "./model": "./src/model.ts",
     "./layout": "./src/layout.ts",
     "./portable": "./src/portable.ts"

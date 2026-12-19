@@ -36,6 +36,10 @@ The outline opens expanded. Children indent one step per level, including in sea
 
 Preview includes pending edits stored on this device. Revisit an editor to send them. Returning to Preview or choosing **Sync** refreshes the view. Files need a connection.
 
+## Sorting and moving branches
+
+In **Text tree**, use the sort button for the workspace and **…** on a row for its children. Choose manual, creation time, modification time or name. Drag the six dots to move a whole branch. The middle of a row nests it, and the edges place it before or after. See [sorting and keyboard controls](docs/sorting.md).
+
 ## Editing
 
 Choose **New item**, type, or supply another piece of content. A blank placeholder stays local. Enter inserts a newline. Use Cmd/Ctrl+Enter for a sibling, add Shift for a child. **Move under** changes containment. **Link to** adds an independent reference. Archive hides the entire branch and retains the most recent Undo across reloads. Restore copies only an earlier text value.
