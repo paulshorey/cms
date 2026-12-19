@@ -4,6 +4,15 @@ import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { migrate, provision } from "@cms/core";
 import { z } from "zod";
 const derive = promisify(scrypt);
+export function serverConfig(env: NodeJS.ProcessEnv) {
+  const secure = !!env.RAILWAY_PROJECT_ID || env.NODE_ENV === "production";
+  return {
+    secure,
+    host: secure ? "0.0.0.0" : env.HOST?.trim() || "0.0.0.0",
+    port: Number(env.PORT ?? 4380),
+    tailscaleHost: secure ? undefined : env.TAILSCALE_DEV_HOST,
+  };
+}
 export function poolFor(
   url = z.string().min(1).parse(process.env.DATABASE_URL),
 ) {

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { fixture } from "./fixture.ts";
+import { serverConfig } from "../server/config.ts";
 import { mutate, transaction, snapshot } from "@cms/core";
 import { indexTree, apply } from "../src/tree.ts";
 import { writeFile } from "node:fs/promises";
@@ -255,43 +256,101 @@ test("T14 · 5000 items, depth 100, 10000 references", async (t) => {
 function rawRequest(
   port: number,
   path: string,
-  headers: Record<string, string>,
+  headers: Record<string, string | undefined>,
   body: unknown,
 ) {
   const payload = JSON.stringify(body);
-  return new Promise<{ status: number; body: any; cookie?: string }>(
-    (resolve, reject) => {
-      const req = http.request(
-        {
-          hostname: "127.0.0.1",
-          port,
-          path: "/api/v1" + path,
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Content-Length": String(Buffer.byteLength(payload)),
-            "X-CMS": "1",
-            ...headers,
-          },
-        },
-        (res) => {
-          let data = "";
-          res.setEncoding("utf8");
-          res.on("data", (chunk) => (data += chunk));
-          res.on("end", () =>
-            resolve({
-              status: res.statusCode ?? 0,
-              body: JSON.parse(data),
-              cookie: res.headers["set-cookie"]?.[0]?.split(";")[0],
-            }),
-          );
-        },
-      );
-      req.on("error", reject);
-      req.end(payload);
+  const requestHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+    "Content-Length": String(Buffer.byteLength(payload)),
+    "X-CMS": "1",
+  };
+  for (const [k, v] of Object.entries(headers)) {
+    if (v === undefined) delete requestHeaders[k];
+    else requestHeaders[k] = v;
+  }
+  return new Promise<{
+    status: number;
+    body: any;
+    cookie?: string;
+    setCookie?: string;
+  }>((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: "/api/v1" + path,
+        method: "POST",
+        headers: requestHeaders,
+      },
+      (res) => {
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => (data += chunk));
+        res.on("end", () => {
+          const setCookie = res.headers["set-cookie"]?.[0];
+          resolve({
+            status: res.statusCode ?? 0,
+            body: JSON.parse(data),
+            cookie: setCookie?.split(";")[0],
+            setCookie,
+          });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(payload);
+  });
+}
+
+test("serverConfig honors HOST and TAILSCALE_DEV_HOST only outside production", () => {
+  assert.deepEqual(serverConfig({}), {
+    secure: false,
+    host: "0.0.0.0",
+    port: 4380,
+    tailscaleHost: undefined,
+  });
+  assert.deepEqual(
+    serverConfig({
+      HOST: " 127.0.0.1 ",
+      PORT: "5300",
+      TAILSCALE_DEV_HOST: "mac.tailnet.ts.net",
+    }),
+    {
+      secure: false,
+      host: "127.0.0.1",
+      port: 5300,
+      tailscaleHost: "mac.tailnet.ts.net",
     },
   );
-}
+  assert.equal(serverConfig({ HOST: "   " }).host, "0.0.0.0");
+  assert.deepEqual(
+    serverConfig({
+      NODE_ENV: "production",
+      HOST: "127.0.0.1",
+      TAILSCALE_DEV_HOST: "mac.tailnet.ts.net",
+    }),
+    {
+      secure: true,
+      host: "0.0.0.0",
+      port: 4380,
+      tailscaleHost: undefined,
+    },
+  );
+  assert.deepEqual(
+    serverConfig({
+      RAILWAY_PROJECT_ID: "proj-1",
+      HOST: "127.0.0.1",
+      TAILSCALE_DEV_HOST: "mac.tailnet.ts.net",
+    }),
+    {
+      secure: true,
+      host: "0.0.0.0",
+      port: 4380,
+      tailscaleHost: undefined,
+    },
+  );
+});
 
 test("tailscaleHost allows exact private HTTPS origin in local dev and rejects mismatches", async (t) => {
   const { origin, password } = await fixture(t, {
@@ -354,9 +413,26 @@ test("tailscaleHost allows exact private HTTPS origin in local dev and rejects m
   );
   assert.equal(local.status, 200);
 
-  // Rejected origins: scheme mismatch, cross-origin, near-miss hosts, invalid ports.
+  // Missing or wrong X-CMS header is rejected even for matching private HTTPS origin.
+  for (const xCms of [undefined, "0"]) {
+    const res = await rawRequest(
+      port,
+      "/login",
+      {
+        Host: "mac.tailnet.ts.net:5300",
+        Origin: "https://mac.tailnet.ts.net:5300",
+        "X-CMS": xCms,
+      },
+      creds,
+    );
+    assert.equal(res.status, 403, `expected 403 for X-CMS=${String(xCms)}`);
+    assert.equal(res.body.code, "csrf");
+  }
+
+  // Rejected origins: scheme mismatch, port mismatch, cross-origin, near-miss hosts, invalid ports.
   for (const [host, orig] of [
     ["mac.tailnet.ts.net:5300", "http://mac.tailnet.ts.net:5300"],
+    ["mac.tailnet.ts.net:5300", "https://mac.tailnet.ts.net:5301"],
     ["mac.tailnet.ts.net:5300", "https://evil.example"],
     ["other.tailnet.ts.net:5300", "https://other.tailnet.ts.net:5300"],
     ["sub.mac.tailnet.ts.net:5300", "https://sub.mac.tailnet.ts.net:5300"],
@@ -378,6 +454,56 @@ test("tailscaleHost allows exact private HTTPS origin in local dev and rejects m
     assert.equal(res.status, 403, `expected 403 for ${host} / ${orig}`);
     assert.equal(res.body.code, "csrf");
   }
+});
+
+test("local dev without tailscaleHost rejects HTTPS private origins and secure mode keeps production policy", async (t) => {
+  const localDev = await fixture(t);
+  const localPort = Number(new URL(localDev.origin).port);
+  const rejected = await rawRequest(
+    localPort,
+    "/login",
+    {
+      Host: "mac.tailnet.ts.net:5300",
+      Origin: "https://mac.tailnet.ts.net:5300",
+    },
+    { username: "paul", password: localDev.password },
+  );
+  assert.equal(rejected.status, 403);
+  assert.equal(rejected.body.code, "csrf");
+
+  const prod = await fixture(t, {
+    secure: true,
+    tailscaleHost: "mac.tailnet.ts.net",
+  });
+  const prodPort = Number(new URL(prod.origin).port);
+  const prodCreds = { username: "paul", password: prod.password };
+
+  const prodLogin = await rawRequest(
+    prodPort,
+    "/login",
+    {
+      Host: "cms.example.com",
+      Origin: "https://cms.example.com",
+      "X-Forwarded-Proto": "https",
+    },
+    prodCreds,
+  );
+  assert.equal(prodLogin.status, 200);
+  assert.ok(prodLogin.setCookie?.startsWith("__Host-cms="));
+  assert.match(prodLogin.setCookie ?? "", /;\s*Secure\b/i);
+
+  const prodHttp = await rawRequest(
+    prodPort,
+    "/login",
+    {
+      Host: "cms.example.com",
+      Origin: "http://cms.example.com",
+      "X-Forwarded-Proto": "https",
+    },
+    prodCreds,
+  );
+  assert.equal(prodHttp.status, 403);
+  assert.equal(prodHttp.body.code, "csrf");
 });
 
 test("malformed tailscaleHost values fail closed", async (t) => {

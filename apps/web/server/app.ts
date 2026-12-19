@@ -88,6 +88,8 @@ export function application({
   const Store = connectPgSimple(session);
   const name = secure ? "__Host-cms" : "cms";
   const privateHost = secure ? undefined : parseTailscaleHost(tailscaleHost);
+  // Trust the loopback proxy so express-rate-limit reads forwarded client IPs;
+  // CSRF validation still checks the raw Host header against privateHost.
   if (secure) app.set("trust proxy", 1);
   else if (privateHost) app.set("trust proxy", "loopback");
   app.use(
