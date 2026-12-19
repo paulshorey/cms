@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { chromium, firefox, webkit, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
-import { compareDates, between, sortedTree } from "@cms/core/order";
+import { compareDates, between, freshDate, sortedTree } from "@cms/core/order";
 import type { Snapshot } from "@cms/core/model";
 import { apply } from "../src/tree.ts";
 
@@ -26,7 +26,9 @@ async function setup(t: TestContext) {
   async function add(body: string, parentId: string | null = null) {
     const id = randomUUID();
     const ack = await send(id, "0", "create", { body, parentId });
-    assert.equal(Number(ack.sortDate), Date.parse(ack.createdAt));
+    const created = Date.parse(ack.createdAt);
+    assert(compareDates(ack.sortDate, String(created)) >= 0);
+    assert(compareDates(ack.sortDate, String(created + 1)) < 0);
     return id;
   }
   const snapshot = (): Promise<Snapshot> => c.call(c.path + "/snapshot");
@@ -129,6 +131,10 @@ test("T21 · exact positions, anchored moves, stale destinations, history and re
     assert(compareDates(low, next) < 0 && compareDates(next, high) < 0);
     high = next;
   }
+  assert.equal(
+    freshDate([{ id: b, sortKey: "1", sortDate: "1000" }], 1000),
+    "1000.5",
+  );
 
   // Exercise the boundary without issuing a thousand preparatory moves.
   await db.query("UPDATE items SET sort_date=$1 WHERE id=$2", ["1", b]);
@@ -197,6 +203,46 @@ test("T22 · inherited settings follow moves, future items and deliberate reset 
   );
   await send(d, "3", "move", { parentId: b, slot: { mode: "name" } });
   assert.equal((await modes()).get(later), "name");
+  await send(d, "4", "setSort", { mode: "manual" });
+  await send(x, "1", "setSort", { mode: "name-desc" });
+  await send(x, "2", "setArchived", { archived: true });
+  const beforeReset = await snapshot();
+  const reviewed = beforeReset.items
+    .filter((i) => i.childSort)
+    .map(({ id, version }) => ({ id, version }));
+  assert.deepEqual(reviewed.map(({ id }) => id).sort(), [a, d].sort());
+  const pendingRootReset = {
+    itemId: c.w,
+    op: "setRootSort",
+    mutationId: randomUUID(),
+    baseVersion: beforeReset.sortVersion!,
+    data: { mode: "created", reset: reviewed },
+  } as const;
+  await send(
+    c.w,
+    pendingRootReset.baseVersion,
+    pendingRootReset.op,
+    { ...pendingRootReset.data, reset: reviewed.slice(0, 1) },
+    409,
+  );
+  assert.deepEqual(await snapshot(), beforeReset);
+  await send(
+    c.w,
+    pendingRootReset.baseVersion,
+    pendingRootReset.op,
+    pendingRootReset.data,
+  );
+  const afterReset = await snapshot();
+  assert.equal(afterReset.rootSort, "created");
+  assert.deepEqual(
+    afterReset.items.filter((i) => !i.parentId).map((i) => i.id),
+    [a, b],
+  );
+  assert.deepEqual(apply(afterReset, pendingRootReset).items, afterReset.items);
+  await send(x, "3", "setArchived", { archived: false });
+  assert.equal((await modes()).get(x), "name-desc");
+  await send(x, "4", "setSort", { mode: null });
+  assert.equal((await modes()).get(x), "created");
   const v = await client("viewer");
   await c.call(c.path + "/members/" + v.actor, { role: "viewer" }, 200, "PUT");
   for (const [op, id] of [
@@ -221,14 +267,24 @@ const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
 const row = (p: Page, id: string) =>
   p.locator('.text-entry[data-item-id="' + id + '"]');
-async function drag(p: Page, id: string, target: string, percent: number) {
+async function drag(
+  p: Page,
+  id: string,
+  target: string,
+  percent: number,
+  straightDown = false,
+) {
   const handle = row(p, id).locator(".move-grip");
   await handle.scrollIntoViewIfNeeded();
   const from = (await handle.boundingBox())!;
   const to = (await row(p, target).boundingBox())!;
   await p.mouse.move(from.x + 10, from.y + 12);
   await p.mouse.down();
-  await p.mouse.move(to.x + 68, to.y + to.height * percent, { steps: 7 });
+  await p.mouse.move(
+    straightDown ? from.x + 10 : to.x + 68,
+    to.y + to.height * percent,
+    { steps: 7 },
+  );
   await p.mouse.up();
 }
 const browserForTest = () =>
@@ -251,7 +307,13 @@ async function shot(p: Page, name: string) {
       path: process.env.CMS_TEST_SCREENSHOTS + "/" + name + ".png",
     });
 }
-async function choose(p: Page, trigger: string, method: string, reset = false) {
+async function choose(
+  p: Page,
+  trigger: string,
+  method: string,
+  reset = false,
+  direction?: string,
+) {
   await button(p, trigger).click();
 
   const popup = p.getByRole("dialog", {
@@ -263,6 +325,7 @@ async function choose(p: Page, trigger: string, method: string, reset = false) {
     trigger === "Sort workspace" ? "sorting-workspace" : "sorting-menu",
   );
   await popup.getByRole("button", { name: method, exact: true }).click();
+  if (direction) await popup.getByRole("button", { name: direction }).click();
   if (reset) await popup.getByRole("checkbox").check();
   await button(p, "Apply").click();
   await popup.waitFor({ state: "hidden" });
@@ -290,7 +353,7 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
       .evaluateAll((list) => list.map((n) => n.getAttribute("data-item-id")));
   await shot(p, "sorting-tree");
   await p.context().setOffline(true);
-  await drag(p, x, d, 0.1);
+  await drag(p, x, d, 0.1, true);
   assert.deepEqual(await order(), [a, b, x, y, d]);
   assert.equal(await row(p, y).getAttribute("data-depth"), "2");
   await drag(p, a, y, 0.5);
@@ -301,19 +364,20 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
   assert.equal(await row(p, b).getAttribute("data-depth"), "0");
   await drag(p, d, x, 0.1);
   assert.deepEqual(await order(), [a, d, x, y, b]);
-  await choose(p, "Options for Weekend", "Name");
+  await choose(p, "Options for Weekend", "Name", false, "Z to A");
+  assert.deepEqual(await order(), [a, x, y, d, b]);
   await p
     .getByRole("status")
     .filter({ hasText: "Saved on this device" })
     .waitFor();
   await p.reload();
   await row(p, y).waitFor();
-  assert.deepEqual(await order(), [a, d, x, y, b]);
+  assert.deepEqual(await order(), [a, x, y, d, b]);
   await p.context().setOffline(false);
   await button(p, "Sync").click();
   await synced();
   const state = await snapshot();
-  assert.equal(state.items.find((i) => i.id === a)?.childSort, "name");
+  assert.equal(state.items.find((i) => i.id === a)?.childSort, "name-desc");
   assert.equal(state.items.find((i) => i.id === b)?.parentId, null);
   assert.equal(state.items.find((i) => i.id === x)?.parentId, a);
   assert.equal(state.items.find((i) => i.id === y)?.parentId, x);
@@ -367,7 +431,7 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
   await synced();
   assert.equal((await snapshot()).rootSort, "modified");
 
-  await choose(p, "Options for Camping", "Name");
+  await choose(p, "Options for Camping", "Name", false, "A to Z");
   await synced();
   const beforeReset = (await snapshot()).items.find((i) => i.id === x)!;
   await p.context().setOffline(true);
@@ -489,28 +553,45 @@ test("T25 · migration preserves existing sibling order, duplicates, moves and a
     );
     await client.query(
       `INSERT INTO items(id,workspace_id,body,parent_id,sort_key,created_at,created_by,updated_by,archived) VALUES
-   ($3,$1,'Parent',null,1,'2025-04-03',$2,$2,false),
-   (gen_random_uuid(),$1,'First',$3,1,'2025-04-03',$2,$2,false),
-   (gen_random_uuid(),$1,'Archived',$3,2,'2025-04-03',$2,$2,true),
-   (gen_random_uuid(),$1,'Moved',$3,3,'2025-04-01',$2,$2,false)`,
+   ($3,$1,'Parent',null,1,'2025-04-03T00:00:00Z',$2,$2,false),
+   (gen_random_uuid(),$1,'Moved root',null,2,'2025-04-01T00:00:00Z',$2,$2,false),
+   (gen_random_uuid(),$1,'First',$3,1,'2025-04-03T00:00:00Z',$2,$2,false),
+   (gen_random_uuid(),$1,'Archived',$3,2,'2025-04-03T00:00:00Z',$2,$2,true),
+   (gen_random_uuid(),$1,'Moved',$3,3,'2025-04-01T00:00:00Z',$2,$2,false)`,
       [w, actor, root],
     );
+    await client.query(
+      `INSERT INTO item_revisions(workspace_id,item_id,version,actor_id,mutation_id,action,state,change)
+       VALUES($1,$2,1,$3,gen_random_uuid(),'create','{"body":"Parent"}','{}')`,
+      [w, root, actor],
+    );
+    const history = () => client.query("SELECT * FROM item_revisions");
+    const prior = (await history()).rows;
     await client.query(
       "SET CONSTRAINTS ALL IMMEDIATE; SET CONSTRAINTS ALL DEFERRED",
     );
     await client.query(await migration("004_sorting"));
     const rows = (
       await client.query(
-        "SELECT body,sort_date,version FROM items WHERE parent_id=$1 ORDER BY sort_date",
-        [root],
+        "SELECT body,sort_date,version,child_sort FROM items ORDER BY parent_id NULLS FIRST,sort_date",
       )
     ).rows;
     assert.deepEqual(
       rows.map((i) => i.body),
-      ["First", "Archived", "Moved"],
+      ["Parent", "Moved root", "First", "Archived", "Moved"],
     );
-    assert.equal(new Set(rows.map((i) => i.sort_date)).size, 3);
-    assert(rows.every((r) => r.version === "1"));
+    const initial = Date.parse("2025-04-03T00:00:00Z");
+    assert.deepEqual(
+      rows.map((i) => i.sort_date),
+      [initial, initial + 1, initial, initial + 1, initial + 2].map(String),
+    );
+    assert(rows.every((r) => r.version === "1" && r.child_sort === null));
+    assert.deepEqual((await history()).rows, prior);
+    assert.deepEqual(
+      (await client.query("SELECT root_sort,sort_version FROM workspaces"))
+        .rows,
+      [{ root_sort: "manual", sort_version: "1" }],
+    );
   } finally {
     await client.query("ROLLBACK");
     client.release();

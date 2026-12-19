@@ -11,7 +11,7 @@ Open **Text tree**. The sort button at the top controls the current list. In **A
 | Date modified | Use the last change to the item itself. A change to a child leaves the parent’s time alone.                               |
 | Name          | Compare the first nonblank line, then fall back to a filename or field for a textless item. Matching is case insensitive. |
 
-Select a direction and choose **Apply**. Switching to a different sort preserves the manual positions. A tie uses the manual order. The outline, search, Text tree, Preview, server snapshot and readable backups use the same sibling order.
+Select a direction and choose **Apply**. Switching to a different sort preserves the manual positions. Ties follow manual order in the chosen direction. The outline, search, Text tree, Preview, server snapshot and readable backups use the same sibling order.
 
 Children inherit the nearest custom setting. Changing a branch updates every level below it except where someone has chosen a different setting. This applies to future children as well. Select **Inherit** to remove an override. To replace custom settings throughout the visible branch, check **Replace … custom settings below** before applying. That action waits until earlier edits have synced. Archived branches retain their own overrides. The setting on an item controls its children. Its parent controls where that item appears.
 

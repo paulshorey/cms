@@ -27,6 +27,18 @@ type Session = {
 };
 const root = "workspace";
 const zones: Zone[] = ["before", "inside", "after"];
+function rowAtHeight(node: HTMLDivElement, y: number) {
+  const children = node.children;
+  let start = 0;
+  let end = children.length;
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2);
+    if (children[middle].getBoundingClientRect().bottom <= y)
+      start = middle + 1;
+    else end = middle;
+  }
+  return children[start] as HTMLElement | undefined;
+}
 function propose(
   tree: Tree,
   source: string,
@@ -139,8 +151,12 @@ export function useTreeMove(
     const el = document.elementFromPoint(s.x, s.y);
     if (el?.closest(".root-target"))
       return aim(s, { id: root, zone: "inside" });
-    const row = el?.closest<HTMLElement>(".text-entry");
-    if (!row || !canvas.current?.contains(row)) return aim(s);
+    const node = canvas.current;
+    const row =
+      node && el === node
+        ? rowAtHeight(node, s.y)
+        : el?.closest<HTMLElement>(".text-entry");
+    if (!row || !node?.contains(row)) return aim(s);
     const rect = row.getBoundingClientRect();
     const y = (s.y - rect.top) / rect.height;
     aim(s, {
@@ -155,14 +171,23 @@ export function useTreeMove(
     const node = canvas.current;
     if (!node) return;
     const box = node.getBoundingClientRect();
-    const header =
+    const header = Math.max(
+      0,
       document.querySelector(".guest-banner")?.getBoundingClientRect().bottom ??
-      0;
-    const dx = s.x < box.left + 22 ? -12 : s.x > box.right - 22 ? 12 : 0;
+        0,
+    );
+    const left = node.scrollLeft;
+    const top = window.scrollY;
+    const dx =
+      s.x < box.left + 12 && left > 0
+        ? -12
+        : s.x > box.right - 22 && left < node.scrollWidth - node.clientWidth
+          ? 12
+          : 0;
     const dy = s.y < header + 32 ? -14 : s.y > innerHeight - 40 ? 14 : 0;
     if (dx) node.scrollBy(dx, 0);
     if (dy) window.scrollBy(0, dy);
-    if (dx || dy) latest.current(s);
+    if (left !== node.scrollLeft || top !== window.scrollY) latest.current(s);
     frame.current = requestAnimationFrame(() => scroll(s));
   }
   useEffect(() => {

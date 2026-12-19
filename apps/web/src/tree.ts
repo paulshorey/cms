@@ -1,4 +1,5 @@
 import {
+  defaultSort,
   effectiveMode,
   freshDate,
   movedDate,
@@ -39,12 +40,12 @@ export function apply(
 ): Snapshot {
   const now = new Date(time).toISOString();
   if (c.op === "setSort" || c.op === "setRootSort") {
-    const cleared = new Set(c.data.reset?.map((o) => o.id));
+    const cleared = new Map(c.data.reset?.map((o) => [o.id, o.version]));
     if (cleared.size)
       snapshot = {
         ...snapshot,
         items: snapshot.items.map((i) =>
-          cleared.has(i.id)
+          cleared.get(i.id) === i.version
             ? {
                 ...i,
                 childSort: null,
@@ -206,7 +207,7 @@ export function affected(s: Snapshot, c: RequestCommand) {
     case "setSort":
       return i?.childSort ?? null;
     case "setRootSort":
-      return s.rootSort;
+      return s.rootSort ?? defaultSort;
     case "setLink":
       return s.links.some(
         (l) => l.sourceId === c.itemId && l.targetId === c.data.targetId,
