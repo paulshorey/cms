@@ -118,6 +118,10 @@ export function useTreeMove(
     if (current.current) report("Move cancelled.");
     clear();
   }
+  function cancelKeyboard() {
+    const session = current.current;
+    if (session && session.pointer === undefined) cancel();
+  }
   function aim(s: Session, t?: Target) {
     s.target = t;
     const g = propose(tree, s.id, t, draft);
@@ -196,10 +200,12 @@ export function useTreeMove(
     };
     window.addEventListener("keydown", escape);
     window.addEventListener("blur", cancel);
+    window.addEventListener("pointerdown", cancelKeyboard, true);
     return () => {
       cancelAnimationFrame(frame.current);
       window.removeEventListener("keydown", escape);
       window.removeEventListener("blur", cancel);
+      window.removeEventListener("pointerdown", cancelKeyboard, true);
     };
   }, []);
   useEffect(() => {
@@ -322,6 +328,7 @@ export function useTreeMove(
       onLostPointerCapture: (e: PointerEvent) => {
         if (current.current?.pointer === e.pointerId) cancel();
       },
+      onBlur: cancelKeyboard,
       onKeyDown: keys,
     },
     indicator: (id: string) =>

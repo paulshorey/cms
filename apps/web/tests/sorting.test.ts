@@ -391,6 +391,15 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
   );
   const handle = row(p, y).locator(".move-grip");
   await handle.press("Space");
+  await p.locator(".drag-guide").waitFor();
+  await p.getByLabel("Text for Weekend", { exact: true }).click();
+  await p.locator(".drag-guide").waitFor({ state: "hidden" });
+  assert.equal(await p.locator(".text-entry[data-drop]").count(), 0);
+  await handle.press("Space");
+  await p.locator(".drag-guide").waitFor();
+  await p.getByLabel("Text for Weekend", { exact: true }).focus();
+  await p.locator(".drag-guide").waitFor({ state: "hidden" });
+  await handle.press("Space");
   await handle.press("Home");
   await handle.press("Enter");
   await synced();
