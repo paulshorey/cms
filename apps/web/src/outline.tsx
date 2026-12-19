@@ -30,6 +30,20 @@ function Recovery({ sync }: { sync: Sync }) {
       <h2>
         Review {c.op} · {p.reason.replaceAll("_", " ")}
       </h2>
+      {["sorting_changed", "position_changed", "automatic_order"].includes(
+        p.reason,
+      ) && (
+        <p>
+          The list or its sorting changed. Cancel this operation, sync and
+          review the list again. Later drafts are still queued.
+        </p>
+      )}
+      {p.reason === "position_exhausted" && (
+        <p>
+          Cancel this operation and choose a wider gap, or move one of the
+          neighboring items to open the gap.
+        </p>
+      )}
       {p.reason === "content_required" && (
         <p>Add another piece of content before clearing the last one.</p>
       )}
@@ -47,7 +61,13 @@ function Recovery({ sync }: { sync: Sync }) {
             <textarea
               aria-label="Current"
               readOnly
-              value={text ? p.current.body : JSON.stringify(p.current)}
+              value={
+                text
+                  ? p.current.body
+                  : JSON.stringify(p.current, (key, value) =>
+                      key === "sortDate" ? undefined : value,
+                    )
+              }
             />
           </label>
         )}

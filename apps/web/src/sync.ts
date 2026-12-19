@@ -185,7 +185,7 @@ export class Sync {
             this.meta.problem &&
             e.command.op === "setArchived"
               ? s
-              : apply(s, e.command),
+              : apply(s, e.command, undefined, e.time),
           this.data,
         );
   }
@@ -318,12 +318,28 @@ export class Sync {
       item = s.items.find((i) => i.id === id);
     if (
       !this.online &&
-      !["create", "move", "setText", "setLink"].includes(edit.op)
+      ![
+        "create",
+        "move",
+        "setText",
+        "setLink",
+        "setSort",
+        "setRootSort",
+      ].includes(edit.op)
     )
       return false;
     if (
       edit.op === "move" &&
       wouldCycle(indexTree(s).visible, id, edit.data.parentId)
+    )
+      return false;
+    // A bulk reset pins the actual versions of every explicit override.
+    // Keep new edits available while the job is queued, but take the initial
+    // review only from a settled snapshot.
+    if (
+      (edit.op === "setSort" || edit.op === "setRootSort") &&
+      edit.data.reset &&
+      queue.length
     )
       return false;
     if (edit.op === "setLink" && id === edit.data.targetId) return false;
@@ -335,13 +351,20 @@ export class Sync {
       last.command.op === "setText"
     ) {
       last.command.data.body = edit.data.body;
+      last.time = Date.now();
     } else {
-      const predecessor = queue.findLast((e) => e.command.itemId === id)
-        ?.command.mutationId;
+      const predecessor = queue.findLast(
+        (e) =>
+          e.command.itemId === id &&
+          (e.command.op === "setRootSort") === (edit.op === "setRootSort"),
+      )?.command.mutationId;
       const command = {
         ...edit,
         mutationId: uuid(),
-        baseVersion: undoVersion ?? item?.version ?? "0",
+        baseVersion:
+          edit.op === "setRootSort"
+            ? (s.sortVersion ?? "1")
+            : (undoVersion ?? item?.version ?? "0"),
       } as RequestCommand;
       if (file) this.uploads.set(command.mutationId, file);
       queue.push({
@@ -602,6 +625,8 @@ export class Sync {
             JSON.stringify(current.original) !==
               JSON.stringify(affected(this.data!, c))
           ) {
+            if (c.op === "setRootSort")
+              throw new HttpError(409, "sorting_changed");
             const detail = await request<Detail>(
               this.path + "/items/" + c.itemId,
               this.account,
@@ -732,6 +757,24 @@ export class Sync {
         ],
       };
     }
+    // Cancelling a cascade removes the projected version bumps. Never let a
+    // following text save use a guessed version belonging to another device.
+    if (
+      !keep &&
+      (c.op === "setRootSort" || c.op === "setSort") &&
+      c.data.reset
+    ) {
+      for (const child of c.data.reset) {
+        const first = rest.find(
+          (e) =>
+            e.command.itemId === child.id && e.command.op !== "setRootSort",
+        );
+        if (first) {
+          first.command.baseVersion = child.version;
+          first.check = true;
+        }
+      }
+    }
     const replaceText = c.op === "setText" && !!d;
 
     this.meta.queue = rest.filter((e) => {
@@ -764,7 +807,11 @@ export class Sync {
     }
     // Recheck every subsequent same-item intent, even across intervening moves.
     for (const e of this.meta.queue) {
-      if (e.command.mutationId === predecessor || e.command.itemId !== c.itemId)
+      if (
+        e.command.mutationId === predecessor ||
+        e.command.itemId !== c.itemId ||
+        (e.command.op === "setRootSort") !== (c.op === "setRootSort")
+      )
         continue;
       e.predecessor = predecessor;
       e.command.baseVersion = currentVersion;

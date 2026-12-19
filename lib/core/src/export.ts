@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { type DB, access, requireThat } from "./db.ts";
+import { modifiedTime, createdTime } from "./order.ts";
+import { modeFor } from "./ordering.ts";
 import { itemColumns } from "./read.ts";
 import type { Item } from "./model.ts";
 import {
@@ -8,6 +10,7 @@ import {
   type Section,
   type NodeData,
   validateForest,
+  orderSection,
   limits,
   check,
 } from "./portable.ts";
@@ -15,8 +18,6 @@ import {
 type SourceItem = Item & {
   createdAt: string;
   updatedAt: string;
-  originalCreated: string | null;
-  originalUpdated: string | null;
 };
 export type ObjectInfo = { key: string; digest: string | null; id: string };
 export type ExportData = {
@@ -83,6 +84,7 @@ export async function capture(
     ref: ref("w", data.forest.length + 1),
     name: space.name,
     revision: space.revision,
+    rootSort: space.rootSort,
     nodes: [],
     roots: [],
   };
@@ -99,7 +101,7 @@ export async function capture(
     SELECT i.id,octet_length(i.body) bytes FROM items i LEFT JOIN visible v ON v.id=i.id
     WHERE i.workspace_id=$1 AND ($2::uuid IS NULL OR i.id IN (SELECT id FROM subtree))
     AND ($3 OR v.id IS NOT NULL) LIMIT $4)
-    SELECT ${itemColumns},i.source_created_at "originalCreated",i.source_updated_at "originalUpdated"
+    SELECT ${itemColumns}
     FROM items i JOIN chosen c ON i.id=c.id WHERE (SELECT sum(bytes) FROM chosen)<=$5
     ORDER BY i.sort_key,i.id`,
       [w, root, archive, limits.nodes - count + 1, limits.text],
@@ -122,6 +124,12 @@ export async function capture(
     );
   }
   check(rows.length <= limits.nodes, "backup_limit");
+  if (root)
+    section.rootSort = await modeFor(
+      db,
+      space,
+      rows.find((i) => i.id === root)!.parentId,
+    );
   const index = new Map<string, NodeData>();
   for (const i of rows) {
     index.set(i.id, {
@@ -135,12 +143,12 @@ export async function capture(
       taskStatus: i.taskStatus,
       dueOn: i.dueOn,
       completedAt: i.completedAt,
-      createdAt: i.originalCreated ?? i.createdAt,
-      updatedAt: i.originalUpdated ?? i.updatedAt,
+      createdAt: createdTime(i)!,
+      updatedAt: modifiedTime(i)!,
       outgoing: [],
       unresolved: [],
       attachments: [],
-      extensions: {},
+      extensions: { sortDate: i.sortDate, childSort: i.childSort ?? undefined },
     });
   }
   let inherited = false;
@@ -209,6 +217,7 @@ export async function capture(
     });
     data.files.set(fid, { id: a.id, key: a.object_key, digest: a.sha256 });
   }
+  orderSection(section);
   data.forest = validateForest(data.forest);
   return data;
 }

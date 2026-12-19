@@ -37,7 +37,9 @@ Generate fresh UUIDs locally. Retry a lost response with the identical command, 
 | ---------------- | --------------------------------------------------------------------------------------------------------- |
 | create           | Required nullable parentId, optional body, targetId and field values. At least one content value required |
 | setText          | Complete body, up to 250,000 UTF-16 code units                                                            |
-| move             | parentId or null for root, appended under the destination                                                 |
+| move             | parentId or null for root, optional slot for drag placement                                               |
+| setSort          | mode or null to inherit, optional reset list                                                              |
+| setRootSort      | mode and optional reset list, using the workspace ID and its sortVersion                                  |
 | setLink          | targetId and boolean present                                                                              |
 | setFields        | Any subset of numberValue, dateValue, taskStatus and dueOn. Omit to keep, null to clear                   |
 | setArchived      | Boolean archived. Undo uses the archive acknowledgement version                                           |
@@ -47,6 +49,27 @@ Generate fresh UUIDs locally. Retry a lost response with the identical command, 
 An open or done task counts as content. Setting a deadline creates an open task if necessary. Removing task status clears both task dates. A decimal has up to 200 digits on each side of the point. Outgoing links count even while an archived target is hidden. A child, inbound link or empty body alone never qualifies. The database verifies this rule on commit. A new file-only item uses baseVersion 0 and multipart parentId equal to a UUID or `root`. Later uploads omit parentId. Default limit 25 MiB. Supported formats are JPEG, PNG, GIF, WebP, AVIF, PDF and UTF-8 TXT, Markdown or CSV. Downloads are attachments. There is no public object route.
 
 Errors include a stable code. Authentication failure is 401, insufficient role or wrong account 403, unavailable resources 404, stale version or mutation reuse 409, oversized upload 413, unsupported file 415 and invalid input, cycles or missing content 422. Honor 429 Retry-After. A stale edit includes current authorized state when visible. Compare it against the latest draft. Issue a fresh command against the displayed version only after an explicit choice.
+
+## Sorting commands
+
+A snapshot exposes `rootSort` and `sortVersion`. Its active items are in preorder with siblings sorted. Each item includes its nullable `childSort` override, exact `sortDate` and legacy `sortKey`. Creation and modification timestamps remain ISO UTC. Source dates preserve imported chronology. Use the shared order module for ties and inheritance. The server owns positions.
+
+Allowed modes are `manual`, `created`, `modified`, `name` and their `-desc` variants. Send `setSort` against the parent item’s version. Send `setRootSort` with the workspace UUID as itemId and its independent sortVersion as baseVersion. The root receipt's version acknowledges the setting. It creates no item. An optional `reset` array lists the reviewed active descendants with explicit settings as objects containing `id` and `version`. The server validates the complete set under the lock before clearing it and writing item revisions. The whole operation advances the workspace revision once.
+
+A drag sends one `move` command. Exclude the moving row from the destination first. In manual mode, `afterId` is the preceding sibling and `beforeId` is the following sibling in display order. Use null at either boundary. For example, a drop at the start of the workspace uses the following data.
+
+```json
+{
+  "parentId": null,
+  "slot": {
+    "mode": "manual",
+    "afterId": null,
+    "beforeId": "94b0f281-4601-424a-ac31-dff46e6196ec"
+  }
+}
+```
+
+For automatic order, send only the destination mode in slot. A same-parent automatic reorder is rejected. A move without a slot still supports the existing parent picker. It appends to a manually sorted destination and leaves the item in place if its parent stays the same. Mismatched anchors or settings give 409. A manual gap that requires more than 1,024 fractional digits returns 409 `position_exhausted`. Choose a wider gap or move a neighboring item. A cycle gives 422. Retries reuse the original command and mutation ID. An item receipt includes its confirmed position and timestamps. Old receipts and cached snapshots can omit these fields.
 
 ## Portable transfers
 

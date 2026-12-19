@@ -1,3 +1,4 @@
+import { sortMode, type SortMode } from "./order.ts";
 import { z } from "zod";
 export const uuid = z.uuid().transform((s) => s.toLowerCase());
 export const version = z
@@ -32,6 +33,18 @@ export const base = {
 function action<T extends string, S extends z.ZodType>(op: T, data: S) {
   return z.strictObject({ ...base, op: z.literal(op), data });
 }
+const reset = z
+  .array(z.strictObject({ id: uuid, version }))
+  .max(10000)
+  .optional();
+const placement = z.discriminatedUnion("mode", [
+  z.strictObject({
+    mode: z.enum(["manual", "manual-desc"]),
+    beforeId: uuid.nullable(),
+    afterId: uuid.nullable(),
+  }),
+  z.strictObject({ mode: sortMode.exclude(["manual", "manual-desc"]) }),
+]);
 export const commandSchema = z.discriminatedUnion("op", [
   action(
     "create",
@@ -43,7 +56,9 @@ export const commandSchema = z.discriminatedUnion("op", [
     }),
   ),
   action("setText", z.strictObject({ body })),
-  action("move", z.strictObject(parent)),
+  action("move", z.strictObject({ ...parent, slot: placement.optional() })),
+  action("setSort", z.strictObject({ mode: sortMode.nullable(), reset })),
+  action("setRootSort", z.strictObject({ mode: sortMode, reset })),
   action(
     "setFields",
     fieldSchema().refine((d) => Object.keys(d).length > 0),
@@ -73,7 +88,14 @@ export type Upload = {
 };
 export type RequestCommand = Command | Upload;
 export type Role = "owner" | "editor" | "viewer";
-export type Space = { id: string; name: string; role: Role; revision: string };
+export type Space = {
+  rootSort?: SortMode;
+  sortVersion?: string;
+  id: string;
+  name: string;
+  role: Role;
+  revision: string;
+};
 export type Identity = {
   transfers?: boolean;
   guestMerge?: boolean;
@@ -97,6 +119,12 @@ export type Item = {
   parentId: string | null;
   version: string;
   sortKey: string;
+  sortDate?: string;
+  childSort?: SortMode | null;
+  createdAt?: string;
+  updatedAt?: string;
+  sourceCreatedAt?: string | null;
+  sourceUpdatedAt?: string | null;
   body: string;
   archived: boolean;
   completedAt: string | null;
@@ -121,6 +149,10 @@ export type Ack = {
   actorId: string;
   recordedAt: string;
   sortKey: string;
+  sortDate?: string;
+  childSort?: SortMode | null;
+  createdAt?: string;
+  updatedAt?: string;
   completedAt: string | null;
   attachment?: FileInfo;
 };

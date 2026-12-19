@@ -4,6 +4,7 @@ import {
   attachmentTypes,
   guestLimits,
   validateForest,
+  orderSection,
   selectBranch,
   type Section,
   type NodeData,
@@ -248,6 +249,10 @@ export function portable(set: Capture, branch?: string) {
     roots: [],
     nodes: [],
   };
+  const sorted =
+    data.rootSort !== undefined ||
+    data.items.some((i) => i.sortDate !== undefined);
+  if (sorted) section.rootSort = data.rootSort ?? "manual";
   const ids = new Map(data.items.map((i, n) => [i.id, ref("n", n + 1)])),
     nodes = new Map<string, NodeData>();
   for (const [index, i] of data.items.entries()) {
@@ -266,7 +271,9 @@ export function portable(set: Capture, branch?: string) {
       attachments: [],
       outgoing: [],
       unresolved: [],
-      extensions: {},
+      extensions: sorted
+        ? { sortDate: i.sortDate, childSort: i.childSort ?? undefined }
+        : {},
     };
     nodes.set(i.id, node);
     section.nodes.push(node);
@@ -296,6 +303,7 @@ export function portable(set: Capture, branch?: string) {
     files.set(key, f.id);
     hashes[key] = set.hashes[f.id];
   }
+  if (sorted) orderSection(section);
   const forest = validateForest([section]);
   if (branch) {
     const root = ids.get(branch);

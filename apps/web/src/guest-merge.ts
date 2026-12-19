@@ -182,6 +182,7 @@ export async function repair(
       throw Error("Enter text to keep this item and its children.");
     row.body = text;
   }
+  row.updatedAt = new Date().toISOString();
   data.revision = String(BigInt(data.revision) + 1n);
   const changed = {
     ...set,
@@ -191,7 +192,7 @@ export async function repair(
       ...set.timestamps,
       [row.id]: {
         ...set.timestamps[row.id],
-        updatedAt: new Date().toISOString(),
+        updatedAt: row.updatedAt,
       },
     },
   };

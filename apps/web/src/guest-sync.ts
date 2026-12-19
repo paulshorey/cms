@@ -103,6 +103,26 @@ export class GuestSync extends Sync {
     }
   }
   private install(set: Capture) {
+    // Legacy captures have a timestamp map and their array is in manual order.
+    // Upgrade only the active view, leaving frozen merge packets byte-identical.
+    if (set.data.items.some((i) => !i.sortDate)) {
+      const last = new Map<string | null, number>();
+      set = {
+        ...set,
+        data: {
+          ...set.data,
+          items: set.data.items.map((i) => {
+            const times = set.timestamps[i.id];
+            const ms = Math.max(
+              Date.parse(times.createdAt),
+              (last.get(i.parentId) ?? -Infinity) + 1,
+            );
+            last.set(i.parentId, ms);
+            return { ...i, ...times, sortDate: i.sortDate ?? String(ms) };
+          }),
+        },
+      };
+    }
     this.saved = this.current = set;
     this.data = set.data;
     this.meta.undo = set.undo;
@@ -271,7 +291,11 @@ export class GuestSync extends Sync {
       prior = data.items.find((i) => i.id === id);
     const command = {
       ...edit,
-      baseVersion: prior?.version ?? "0",
+      itemId: edit.op === "setRootSort" ? this.current.id : id,
+      baseVersion:
+        edit.op === "setRootSort"
+          ? (data.sortVersion ?? "1")
+          : (prior?.version ?? "0"),
       mutationId: uuid(),
     } as RequestCommand;
     const fail = (msg: string) => {
@@ -282,7 +306,11 @@ export class GuestSync extends Sync {
     if (command.op !== "upload" && !commandSchema.safeParse(command).success)
       return fail("Check the field value or text length.");
     const tree = indexTree(data);
-    if (createsItem(command) ? !!prior : !prior) return false;
+    if (
+      command.op !== "setRootSort" &&
+      (createsItem(command) ? !!prior : !prior)
+    )
+      return false;
     if (
       "parentId" in command.data &&
       command.data.parentId &&
@@ -296,8 +324,31 @@ export class GuestSync extends Sync {
       (id === command.data.targetId || !tree.visible.has(command.data.targetId))
     )
       return false;
-    const next = apply(data, command);
-    const now = new Date().toISOString();
+    const time = Date.now();
+    const next = apply(data, command, undefined, time);
+    if (next === data)
+      return fail(
+        "This position is unavailable. Choose another gap or move a nearby item.",
+      );
+    const now = new Date(time).toISOString();
+    const timestamps = { ...this.current.timestamps };
+    if (command.op === "setSort" || command.op === "setRootSort")
+      for (const x of command.data.reset ?? [])
+        timestamps[x.id] = { ...timestamps[x.id], updatedAt: now };
+    if (command.op === "setRootSort") {
+      next.sortVersion = String(BigInt(data.sortVersion ?? "1") + 1n);
+      next.revision = String(BigInt(data.revision) + 1n);
+      this.current = {
+        ...this.current,
+        data: next,
+        login: undefined,
+        timestamps,
+      };
+      this.data = next;
+      this.persist();
+      this.draw();
+      return true;
+    }
     const row = next.items.find((i) => i.id === id)!;
     // Upload and removals reuse the old item. Never mutate a saved snapshot.
     const updated = {
@@ -341,7 +392,7 @@ export class GuestSync extends Sync {
       undo,
       hashes,
       timestamps: {
-        ...this.current.timestamps,
+        ...timestamps,
         [id]: {
           createdAt: this.current.timestamps[id]?.createdAt ?? now,
           updatedAt: now,
