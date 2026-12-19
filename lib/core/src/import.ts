@@ -199,8 +199,8 @@ async function copyForest(
     const position = (order.get(parentId) ?? 0n) + 1n;
     order.set(parentId, position);
     if (!n.parent) roots.push(id);
-    // Roots append to the destination in source display order. Internal
-    // manual dates survive automatic sorting and a later switch back.
+    // Roots append to a populated destination in source display order.
+    // An empty automatic list keeps its hidden order for a switch to Manual.
     const inherited = modes.get(parentId)!;
     const childSort =
       n.extensions.childSort ??
@@ -213,7 +213,7 @@ async function copyForest(
       dates.get(parentId) ?? (n.parent ? undefined : reverse ? low : high);
     let date = n.extensions.sortDate ?? String(Date.parse(n.createdAt));
     const seen = used.get(parentId) ?? new Set<string>();
-    if (previous != null && (manual(inherited) || !n.parent)) {
+    if (previous != null && (manual(inherited) || (!n.parent && low != null))) {
       if (compareDates(date, previous) * (reverse ? -1 : 1) <= 0)
         date = between(
           reverse ? undefined : previous,

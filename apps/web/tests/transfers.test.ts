@@ -752,10 +752,24 @@ test("manual ranks and automatic and inherited lists survive a ZIP into another 
   const copy = restored.items.find((i) => i.body === "Zoo")!;
   assert.equal(copy.childSort, "manual");
   const source: Snapshot = await c.call(c.path + "/snapshot");
-  for (const i of restored.items.filter((i) => i.parentId === copy.id)) {
+  for (const i of restored.items) {
     assert.equal(
       i.sortDate,
       source.items.find((o) => o.body === i.body)?.sortDate,
     );
   }
+  await to.call("/workspaces/" + result.workspace + "/commands", {
+    op: "setRootSort",
+    itemId: result.workspace,
+    baseVersion: restored.sortVersion,
+    mutationId: randomUUID(),
+    data: { mode: "manual" },
+  });
+  const manualRestore: Snapshot = await to.call(
+    "/workspaces/" + result.workspace + "/snapshot",
+  );
+  assert.deepEqual(
+    manualRestore.items.filter((i) => i.parentId === null).map((i) => i.body),
+    ["Zoo", "Art"],
+  );
 });

@@ -852,6 +852,24 @@ nav {
   box-shadow: inset 0 0 0 2px #518367;
   border-radius: 8px;
 }
+@supports (content-visibility: auto) and
+  (contain-intrinsic-block-size: auto 42px) and (field-sizing: content) {
+  .long-tree .text-entry:not(:focus-within) {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 42px;
+  }
+  .long-tree .text-entry[data-drop="before"]::before {
+    top: 0;
+  }
+  .long-tree .text-entry[data-drop="after"]::after {
+    bottom: 0;
+  }
+}
+@media (min-width: 731px) {
+  .long-tree .text-entry {
+    min-width: 480px;
+  }
+}
 .root-target {
   margin: 0.95rem 0.2rem;
   padding: 0.8rem;

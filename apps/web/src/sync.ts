@@ -625,6 +625,8 @@ export class Sync {
             JSON.stringify(current.original) !==
               JSON.stringify(affected(this.data!, c))
           ) {
+            if (c.op === "setRootSort")
+              throw new HttpError(409, "sorting_changed");
             const detail = await request<Detail>(
               this.path + "/items/" + c.itemId,
               this.account,

@@ -241,7 +241,7 @@ async function choose(p: Page, trigger: string, method: string, reset = false) {
 }
 test("T23 · Text tree pointer and keyboard moves, offline replay and shared sorting", async (t) => {
   const p = await page(t);
-  const { origin, password, c, add, snapshot } = await setup(t);
+  const { origin, password, c, add, send, snapshot } = await setup(t);
   const a = await add("Weekend"),
     b = await add("Zoo", a),
     d = await add("Beach", a),
@@ -311,6 +311,33 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
   assert.equal((await snapshot()).rootSort, "name");
   await p.setViewportSize({ width: 390, height: 844 });
   await shot(p, "sorting-mobile");
+
+  const version = (await snapshot()).sortVersion!;
+  await p.context().setOffline(true);
+  await choose(p, "Sort workspace", "Manual");
+  await choose(p, "Sort workspace", "Date created");
+  await send(c.w, version, "setRootSort", { mode: "modified" });
+  await p.context().setOffline(false);
+  await button(p, "Sync").click();
+  const conflict = p.getByRole("heading", {
+    name: "Review setRootSort · sorting changed",
+  });
+  await conflict.waitFor();
+  let lookedUpItem = false;
+  p.on("request", (request) => {
+    if (request.url().endsWith(`/items/${c.w}`)) lookedUpItem = true;
+  });
+  await button(p, "Cancel operation").click();
+  await p.waitForFunction(() =>
+    document
+      .querySelector<HTMLTextAreaElement>('textarea[aria-label="Mine"]')
+      ?.value.includes('"created"'),
+  );
+  await conflict.waitFor();
+  assert.equal(lookedUpItem, false);
+  await button(p, "Cancel operation").click();
+  await synced();
+  assert.equal((await snapshot()).rootSort, "modified");
 });
 
 test("T24 · guest sorting, editing, offline ZIP and sign-in merge", async (t) => {

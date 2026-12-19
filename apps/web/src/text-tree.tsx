@@ -245,7 +245,13 @@ export function TextTree({
       {root && !first ? (
         <p>Item unavailable. Select another branch.</p>
       ) : (
-        <div className="tree-canvas" ref={canvas} {...handlers}>
+        <div
+          className={
+            rows.length > 300 ? "tree-canvas long-tree" : "tree-canvas"
+          }
+          ref={canvas}
+          {...handlers}
+        >
           {rows.map(({ item, depth }) => (
             <Entry
               key={item.id}
