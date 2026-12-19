@@ -10,7 +10,10 @@ import { poolFor, hash } from "../server/config.ts";
 import { storage } from "../server/files.ts";
 import { application } from "../server/app.ts";
 
-export async function fixture(t: TestContext) {
+export async function fixture(
+  t: TestContext,
+  options: { secure?: boolean; tailscaleHost?: string } = {},
+) {
   const adminURL = new URL(
     process.env.CMS_TEST_ADMIN_URL ?? "postgresql://localhost/postgres",
   );
@@ -43,7 +46,8 @@ export async function fixture(t: TestContext) {
     secret,
     storage: files,
     limit: 1024 * 32,
-    secure: false,
+    secure: options.secure ?? false,
+    tailscaleHost: options.tailscaleHost,
   });
   drain = app.locals.transferWorker?.idle;
   const server = app.listen(0, "127.0.0.1");

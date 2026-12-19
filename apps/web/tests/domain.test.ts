@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
+import http from "node:http";
 import { fixture } from "./fixture.ts";
 import { mutate, transaction, snapshot } from "@cms/core";
 import { indexTree, apply } from "../src/tree.ts";
@@ -249,4 +250,157 @@ test("T14 · 5000 items, depth 100, 10000 references", async (t) => {
     search: searched - indexed,
     edit: changed - searched,
   });
+});
+
+function rawRequest(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+  body: unknown,
+) {
+  const payload = JSON.stringify(body);
+  return new Promise<{ status: number; body: any; cookie?: string }>(
+    (resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: "/api/v1" + path,
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(Buffer.byteLength(payload)),
+            "X-CMS": "1",
+            ...headers,
+          },
+        },
+        (res) => {
+          let data = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => (data += chunk));
+          res.on("end", () =>
+            resolve({
+              status: res.statusCode ?? 0,
+              body: JSON.parse(data),
+              cookie: res.headers["set-cookie"]?.[0]?.split(";")[0],
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end(payload);
+    },
+  );
+}
+
+test("tailscaleHost allows exact private HTTPS origin in local dev and rejects mismatches", async (t) => {
+  const { origin, password } = await fixture(t, {
+    tailscaleHost: "Mac.Tailnet.ts.net",
+  });
+  const port = Number(new URL(origin).port);
+  const creds = { username: "paul", password };
+
+  // Valid private Tailscale HTTPS origin with port and X-Forwarded-For from loopback proxy.
+  const login = await rawRequest(
+    port,
+    "/login",
+    {
+      Host: "mac.tailnet.ts.net:5300",
+      Origin: "https://mac.tailnet.ts.net:5300",
+      "X-Forwarded-For": "100.64.0.1",
+    },
+    creds,
+  );
+  assert.equal(login.status, 200);
+  assert.ok(login.body.accountId);
+  assert.ok(login.cookie?.startsWith("cms="));
+
+  // Authenticated write works over the private HTTPS origin with the session cookie.
+  const ws = await rawRequest(
+    port,
+    "/workspaces",
+    {
+      Host: "mac.tailnet.ts.net:5300",
+      Origin: "https://mac.tailnet.ts.net:5300",
+      "X-Forwarded-For": "100.64.0.1",
+      "X-Expected-Account-Id": login.body.accountId,
+      Cookie: login.cookie!,
+    },
+    { id: randomUUID(), name: "Private" },
+  );
+  assert.equal(ws.status, 200);
+
+  // Valid private Tailscale HTTPS origin without explicit port and uppercase host.
+  const noPort = await rawRequest(
+    port,
+    "/login",
+    {
+      Host: "MAC.TAILNET.TS.NET",
+      Origin: "https://MAC.TAILNET.TS.NET",
+    },
+    creds,
+  );
+  assert.equal(noPort.status, 200);
+
+  // Direct loopback HTTP origin still works.
+  const local = await rawRequest(
+    port,
+    "/login",
+    {
+      Host: `127.0.0.1:${port}`,
+      Origin: `http://127.0.0.1:${port}`,
+    },
+    creds,
+  );
+  assert.equal(local.status, 200);
+
+  // Rejected origins: scheme mismatch, cross-origin, near-miss hosts, invalid ports.
+  for (const [host, orig] of [
+    ["mac.tailnet.ts.net:5300", "http://mac.tailnet.ts.net:5300"],
+    ["mac.tailnet.ts.net:5300", "https://evil.example"],
+    ["other.tailnet.ts.net:5300", "https://other.tailnet.ts.net:5300"],
+    ["sub.mac.tailnet.ts.net:5300", "https://sub.mac.tailnet.ts.net:5300"],
+    [
+      "mac.tailnet.ts.net.evil.test:5300",
+      "https://mac.tailnet.ts.net.evil.test:5300",
+    ],
+    ["mac.tailnet.ts.net:0", "https://mac.tailnet.ts.net:0"],
+    ["mac.tailnet.ts.net:70000", "https://mac.tailnet.ts.net:70000"],
+    ["mac.tailnet.ts.net:05300", "https://mac.tailnet.ts.net:05300"],
+    [`127.0.0.1:${port}`, `https://127.0.0.1:${port}`],
+  ]) {
+    const res = await rawRequest(
+      port,
+      "/login",
+      { Host: host, Origin: orig },
+      creds,
+    );
+    assert.equal(res.status, 403, `expected 403 for ${host} / ${orig}`);
+    assert.equal(res.body.code, "csrf");
+  }
+});
+
+test("malformed tailscaleHost values fail closed", async (t) => {
+  for (const bad of [
+    "mac.tailnet.ts.net,other.ts.net",
+    "mac.tailnet.ts.net:5300",
+    "https://mac.tailnet.ts.net",
+    "mac.tailnet.ts.net.",
+    "*.tailnet.ts.net",
+    "mac\u212A.tailnet.ts.net",
+  ]) {
+    const { origin, password } = await fixture(t, { tailscaleHost: bad });
+    const port = Number(new URL(origin).port);
+    const host = bad.includes("\u212A")
+      ? "mack.tailnet.ts.net:5300"
+      : "mac.tailnet.ts.net:5300";
+    const res = await rawRequest(
+      port,
+      "/login",
+      { Host: host, Origin: "https://" + host },
+      { username: "paul", password },
+    );
+    assert.equal(res.status, 403, `expected 403 for bad tailscaleHost ${bad}`);
+    assert.equal(res.body.code, "csrf");
+  }
 });
