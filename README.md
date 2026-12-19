@@ -13,7 +13,7 @@ umask 077
 cp apps/web/.env.example apps/web/.env
 ```
 
-In `apps/web/.env`, set the local database URL and generate separate random values for `SESSION_SECRET` (at least 32 characters) and `OWNER_PASSWORD` (at least 16). Use a password manager. The default development server listens on port 4380. Local files go in the ignored `apps/web/.storage` directory. Only run the HTTP development server on a trusted machine.
+In `apps/web/.env`, set the local database URL and generate separate random values for `SESSION_SECRET` (at least 32 characters) and `OWNER_PASSWORD` (at least 16). Use a password manager. The default development server listens on `0.0.0.0` port 4380; in local development, set `HOST=127.0.0.1` to bind loopback only, and `TAILSCALE_DEV_HOST=<machine>.<tailnet>.ts.net` (set automatically by `local-dev`) to allow same-origin HTTPS writes from that exact private Tailscale hostname (read at startup, so restart the server if Tailscale connects after launch). Local files go in the ignored `apps/web/.storage` directory. Only run the HTTP development server on a trusted machine.
 
 ```sh
 pnpm db:migrate

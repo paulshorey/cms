@@ -56,20 +56,42 @@ type Options = {
   secret: string;
   secure: boolean;
   limit?: number;
+  tailscaleHost?: string;
 };
+const dnsHostname =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+function parseTailscaleHost(raw?: string) {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= 253 && dnsHostname.test(trimmed))
+    return trimmed.toLowerCase();
+  console.warn(JSON.stringify({ event: "invalid_tailscale_host" }));
+  return undefined;
+}
+function isTailscaleHostHeader(host: string, privateHost: string) {
+  const match = /^([A-Za-z0-9.-]+)(?::([1-9]\d{0,4}))?$/.exec(host);
+  if (!match) return false;
+  if (match[2] !== undefined && Number(match[2]) > 65535) return false;
+  return match[1].toLowerCase() === privateHost;
+}
 export function application({
   pool,
   storage,
   secret,
   secure,
   limit = 25 * 1024 * 1024,
+  tailscaleHost,
 }: Options) {
   const app = express();
   const api = express.Router();
   const transfers = process.env.CMS_TRANSFERS !== "off";
   const Store = connectPgSimple(session);
   const name = secure ? "__Host-cms" : "cms";
+  const privateHost = secure ? undefined : parseTailscaleHost(tailscaleHost);
+  // Trust the loopback proxy so express-rate-limit reads forwarded client IPs;
+  // CSRF validation still checks the raw Host header against privateHost.
   if (secure) app.set("trust proxy", 1);
+  else if (privateHost) app.set("trust proxy", "loopback");
   app.use(
     helmet({
       strictTransportSecurity: secure ? undefined : false,
@@ -108,11 +130,16 @@ export function application({
     );
     // Custom header forces a preflight. No cross-origin access is enabled.
     if (!["HEAD", "GET"].includes(req.method)) {
+      const host = req.get("host");
+      const scheme =
+        secure ||
+        (privateHost && host && isTailscaleHostHeader(host, privateHost))
+          ? "https"
+          : "http";
       requireThat(
         req.get("X-CMS") === "1" &&
           (!req.get("origin") ||
-            req.get("origin") ===
-              (secure ? "https" : "http") + "://" + req.get("host")),
+            (!!host && req.get("origin") === scheme + "://" + host)),
         403,
         "csrf",
       );
