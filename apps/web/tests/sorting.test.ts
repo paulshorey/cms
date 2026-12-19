@@ -5,6 +5,7 @@ import { chromium, firefox, webkit, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
 import { compareDates, between, sortedTree } from "@cms/core/order";
 import type { Snapshot } from "@cms/core/model";
+import { apply } from "../src/tree.ts";
 
 async function setup(t: TestContext) {
   const f = await fixture(t);
@@ -128,6 +129,31 @@ test("T21 · exact positions, anchored moves, stale destinations, history and re
     assert(compareDates(low, next) < 0 && compareDates(next, high) < 0);
     high = next;
   }
+
+  // Exercise the boundary without issuing a thousand preparatory moves.
+  await db.query("UPDATE items SET sort_date=$1 WHERE id=$2", ["1", b]);
+  await db.query("UPDATE items SET sort_date=$1 WHERE id=$2", [
+    "1." + "0".repeat(1023) + "1",
+    d,
+  ]);
+  const atLimit = await snapshot();
+  const exhausted = {
+    parentId: a,
+    slot: { mode: "manual-desc", afterId: d, beforeId: b },
+  } as const;
+  const pending = {
+    op: "move",
+    itemId: x,
+    baseVersion: "4",
+    mutationId: randomUUID(),
+    data: exhausted,
+  } as const;
+  assert.equal(apply(atLimit, pending), atLimit);
+  assert.equal(
+    (await send(x, "4", "move", exhausted, 409)).code,
+    "position_exhausted",
+  );
+  assert.deepEqual(await snapshot(), atLimit);
 });
 
 test("T22 · inherited settings follow moves, future items and deliberate reset of overrides", async (t) => {
@@ -228,7 +254,9 @@ async function shot(p: Page, name: string) {
 async function choose(p: Page, trigger: string, method: string, reset = false) {
   await button(p, trigger).click();
 
-  const popup = p.getByRole("dialog", { name: "Sort children" });
+  const popup = p.getByRole("dialog", {
+    name: trigger === "Sort workspace" ? "Sort workspace" : "Sort children",
+  });
   await popup.waitFor();
   await shot(
     p,
@@ -338,6 +366,30 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
   await button(p, "Cancel operation").click();
   await synced();
   assert.equal((await snapshot()).rootSort, "modified");
+
+  await choose(p, "Options for Camping", "Name");
+  await synced();
+  const beforeReset = (await snapshot()).items.find((i) => i.id === x)!;
+  await p.context().setOffline(true);
+  await choose(p, "Options for Weekend", "Date created", true);
+  await p.getByLabel("Text for Camping", { exact: true }).fill("Camping draft");
+  await send(x, beforeReset.version, "setText", { body: "Camping remotely" });
+  await p.context().setOffline(false);
+  await button(p, "Sync").click();
+  await p
+    .getByRole("heading", { name: "Review setSort · sorting changed" })
+    .waitFor();
+  await button(p, "Cancel operation").click();
+  await p
+    .getByRole("heading", { name: "Review setText · stale version" })
+    .waitFor();
+  assert.equal(await p.getByLabel("Mine").inputValue(), "Camping draft");
+  assert.equal(await p.getByLabel("Current").inputValue(), "Camping remotely");
+  await button(p, "Use current").click();
+  await synced();
+  const afterReset = (await snapshot()).items.find((i) => i.id === x)!;
+  assert.equal(afterReset.body, "Camping remotely");
+  assert.equal(afterReset.childSort, "name");
 });
 
 test("T24 · guest sorting, editing, offline ZIP and sign-in merge", async (t) => {

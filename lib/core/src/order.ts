@@ -94,16 +94,18 @@ export const modifiedTime = (item: Item) =>
     : item.updatedAt;
 export function compareItems(mode: SortMode, name: (row: Item) => string) {
   const direction = descending(mode) ? -1 : 1;
+  const time = mode.startsWith("created") ? createdTime : modifiedTime;
+  const timestamp = (item: Item) => {
+    const ms = Date.parse(time(item) ?? "");
+    return Number.isNaN(ms) ? -Infinity : ms;
+  };
   return (a: Item, b: Item) => {
     let cmp = 0;
     if (mode.startsWith("name")) {
       const left = name(a).normalize().toLowerCase(),
         right = name(b).normalize().toLowerCase();
       cmp = left < right ? -1 : left > right ? 1 : 0;
-    } else if (!manual(mode)) {
-      const time = mode.startsWith("created") ? createdTime : modifiedTime;
-      cmp = Date.parse(time(a) ?? "") - Date.parse(time(b) ?? "");
-    }
+    } else if (!manual(mode)) cmp = timestamp(a) - timestamp(b);
     return direction * (cmp || compareManual(a, b));
   };
 }
@@ -145,7 +147,7 @@ export function insertionDate(rows: Position[], slot: Slot, now = Date.now()) {
       .find((r) => compareDates(position(r), value) > 0);
     value = between(value, next && position(next));
   }
-  return sortDateSchema.safeParse(value).success ? value : undefined;
+  return value;
 }
 export function movedDate(
   rows: Position[],
@@ -165,12 +167,11 @@ export function movedDate(
       .slice()
       .sort(compareManual)
       .at(first ? 0 : -1);
-  const date = between(
+  return between(
     !first && edge ? position(edge) : undefined,
     first && edge ? position(edge) : undefined,
     now,
   );
-  return sortDateSchema.safeParse(date).success ? date : undefined;
 }
 export function freshDate(rows: Position[], now: number) {
   const date = String(now);

@@ -69,7 +69,7 @@ A drag sends one `move` command. Exclude the moving row from the destination fir
 }
 ```
 
-For automatic order, send only the destination mode in slot. A same-parent automatic reorder is rejected. A move without a slot still supports the existing parent picker. It appends in manual order and does nothing if the parent is unchanged. Mismatched anchors or settings give 409. A cycle gives 422. Retries reuse the original command and mutation ID. An item receipt includes its confirmed position and timestamps. Old receipts and cached snapshots can omit these fields.
+For automatic order, send only the destination mode in slot. A same-parent automatic reorder is rejected. A move without a slot still supports the existing parent picker. It appends to a manually sorted destination and leaves the item in place if its parent stays the same. Mismatched anchors or settings give 409. A manual gap that requires more than 1,024 fractional digits returns 409 `position_exhausted`. Choose a wider gap or move a neighboring item. A cycle gives 422. Retries reuse the original command and mutation ID. An item receipt includes its confirmed position and timestamps. Old receipts and cached snapshots can omit these fields.
 
 ## Portable transfers
 

@@ -292,7 +292,10 @@ export class GuestSync extends Sync {
     const command = {
       ...edit,
       itemId: edit.op === "setRootSort" ? this.current.id : id,
-      baseVersion: prior?.version ?? "0",
+      baseVersion:
+        edit.op === "setRootSort"
+          ? (data.sortVersion ?? "1")
+          : (prior?.version ?? "0"),
       mutationId: uuid(),
     } as RequestCommand;
     const fail = (msg: string) => {
@@ -323,6 +326,10 @@ export class GuestSync extends Sync {
       return false;
     const time = Date.now();
     const next = apply(data, command, undefined, time);
+    if (next === data)
+      return fail(
+        "This position is unavailable. Choose another gap or move a nearby item.",
+      );
     const now = new Date(time).toISOString();
     const timestamps = { ...this.current.timestamps };
     if (command.op === "setSort" || command.op === "setRootSort")

@@ -97,7 +97,11 @@ export function SortMenu({
         initialFocus={0}
         className="sort-popup"
       >
-        <div className="sort-panel" role="dialog" aria-label="Sort children">
+        <div
+          className="sort-panel"
+          role="dialog"
+          aria-label={item ? "Sort children" : "Sort workspace"}
+        >
           <div className="sort-heading">
             <strong>{item ? "Sort children" : "Sort workspace"}</strong>
             <small>{item ? title(tree, item) : sync.space.name}</small>

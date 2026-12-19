@@ -49,8 +49,8 @@ Review regression coverage includes login with unavailable guest storage, a gues
 
 [Sorting tests](../apps/web/tests/sorting.test.ts) use disposable PostgreSQL databases, the real command API, independent readers and a built browser shell.
 
-- T21–22 check both edge positions, a midpoint, reverse order, duplicate receipt, stale anchors, stale policy, cycle protection, read-only access, future inheritance, branch moves and atomic replacement of explicit overrides.
-- T23–24 exercise desktop drag, keyboard moves, offline reload and replay, recovery after competing workspace sort changes, guest ZIP and sign-in merge. Run them with `GUEST_BROWSER=firefox` or `GUEST_BROWSER=webkit` for additional engines.
+- T21–22 check both edge positions, a midpoint, reverse order, duplicate receipt, stale anchors, exhausted precision, stale policy, cycle protection, read-only access, future inheritance, branch moves and atomic replacement of explicit overrides.
+- T23–24 exercise desktop drag, keyboard moves, offline reload and replay, recovery after competing workspace sort and descendant changes, guest ZIP and sign-in merge. Run them with `GUEST_BROWSER=firefox` or `GUEST_BROWSER=webkit` for additional engines.
 - T25 applies migration 004 to the previous schema populated with tied dates, a move and an archived item. T26 uses Chromium touch emulation at 390 px and verifies continuous typing across name-based reordering. Physical touch devices remain untested.
 - T27 races two insertions in one gap and verifies 40 successive narrow placements without rewriting the adjacent rows. The [transfer tests](../apps/web/tests/transfers.test.ts) restore a sorted workspace into a new workspace on another account and verify the hidden root order after switching back to Manual.
 - A local Chromium run with 5,000 items, 100 levels and 10,000 links checked the complete Text tree against the server snapshot. Sign-in through ready took 1.1 seconds, dragging through sync took 647 ms and applying descending name order through sync took 736 ms. These figures are local observations.

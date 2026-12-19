@@ -3,6 +3,7 @@ import {
   freshDate,
   movedDate,
   position,
+  sortDateSchema,
   sortedTree,
 } from "@cms/core/order";
 import {
@@ -79,12 +80,14 @@ export function apply(
   let { items, links, attachments } = snapshot;
   if (creating) {
     const parentId = item.parentId;
-    item.sortDate =
+    const date =
       ack?.sortDate ??
       freshDate(
         items.filter((i) => i.parentId === parentId),
         time,
       );
+    if (!sortDateSchema.safeParse(date).success) return snapshot;
+    item.sortDate = date;
   }
   switch (c.op) {
     case "draft":
@@ -109,7 +112,9 @@ export function apply(
       const mode = slot?.mode ?? effectiveMode(snapshot, parentId);
       const date =
         ack?.sortDate ?? movedDate(siblings, mode, slot, position(item), time);
-      item = { ...item, parentId, sortDate: date ?? item.sortDate };
+      if (date === undefined || !sortDateSchema.safeParse(date).success)
+        return snapshot;
+      item = { ...item, parentId, sortDate: date };
       break;
     }
     case "setLink":

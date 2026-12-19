@@ -30,15 +30,18 @@ function Recovery({ sync }: { sync: Sync }) {
       <h2>
         Review {c.op} · {p.reason.replaceAll("_", " ")}
       </h2>
-      {[
-        "sorting_changed",
-        "position_changed",
-        "automatic_order",
-        "position_exhausted",
-      ].includes(p.reason) && (
+      {["sorting_changed", "position_changed", "automatic_order"].includes(
+        p.reason,
+      ) && (
         <p>
           The list or its sorting changed. Cancel this operation, sync and
-          choose the position again. Later drafts are still queued.
+          review the list again. Later drafts are still queued.
+        </p>
+      )}
+      {p.reason === "position_exhausted" && (
+        <p>
+          Cancel this operation and choose a wider gap, or move one of the
+          neighboring items to open the gap.
         </p>
       )}
       {p.reason === "content_required" && (
