@@ -1,8 +1,27 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { Identity } from "@cms/core/model";
 import { request, HttpError } from "./http";
 import { remember, quarantine } from "./sync";
 import { signIn } from "./guest-sync";
+import { pendingSets } from "./guest-store";
+import { counts } from "./guest-panel";
+
+const resetStorageKey = "cms-password-reset-request";
+
+function readSavedResetRequest() {
+  try {
+    return sessionStorage.getItem(resetStorageKey) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveResetRequest(id: string) {
+  try {
+    if (id) sessionStorage.setItem(resetStorageKey, id);
+    else sessionStorage.removeItem(resetStorageKey);
+  } catch {}
+}
 
 export type AuthMode = "signin" | "signup" | "reset";
 
@@ -66,14 +85,38 @@ export function Auth({
   const [username, setUsername] = useState("");
   const [waiting, wait] = useState(false);
   const [error, setError] = useState("");
-  const [requestId, setRequestId] = useState("");
+  const [requestId, setRequestId] = useState(() => readSavedResetRequest());
+  const [resetStep, setResetStep] = useState<"request" | "complete">(() =>
+    readSavedResetRequest() ? "complete" : "request",
+  );
   const [resetComplete, setResetComplete] = useState(false);
+  const [localTemporary, setLocalTemporary] = useState<string>();
+
+  useEffect(() => {
+    if (temporarySummary !== undefined) return;
+    let active = true;
+    void pendingSets("")
+      .then(([set]) => {
+        if (active)
+          setLocalTemporary(set?.data.items.length ? counts(set) : undefined);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [temporarySummary]);
+
+  const summary = temporarySummary ?? localTemporary;
 
   function switchMode(next: AuthMode) {
     setMode(next);
     setError("");
-    setRequestId("");
     setResetComplete(false);
+    if (next === "reset") {
+      const saved = readSavedResetRequest();
+      setRequestId(saved);
+      setResetStep(saved ? "complete" : "request");
+    }
     onModeChange?.(next);
   }
 
@@ -132,7 +175,7 @@ export function Auth({
     if (waiting) return;
     const form = new FormData(event.currentTarget);
     setError("");
-    if (!requestId) {
+    if (resetStep === "request") {
       const trimmed = username.trim();
       if (!trimmed) {
         setError("Enter a username.");
@@ -145,7 +188,9 @@ export function Auth({
           undefined,
           { username: trimmed },
         );
+        saveResetRequest(result.requestId);
         setRequestId(result.requestId);
+        setResetStep("complete");
       } catch (e) {
         setError(resetError(e, "request"));
       } finally {
@@ -154,9 +199,14 @@ export function Auth({
       return;
     }
 
+    const trimmedRequestId = requestId.trim();
     const code = String(form.get("code") ?? "").trim();
     const password = String(form.get("password") ?? "");
     const confirmation = String(form.get("confirmation") ?? "");
+    if (!trimmedRequestId || !code) {
+      setError("Enter the request reference and reset code.");
+      return;
+    }
     if (
       password.length < 8 ||
       password.length > 1024 ||
@@ -172,10 +222,13 @@ export function Auth({
     wait(true);
     try {
       await request<{ ok: true }>("/password-reset/complete", undefined, {
-        requestId,
+        requestId: trimmedRequestId,
         code,
         password,
       });
+      saveResetRequest("");
+      setRequestId("");
+      setResetStep("request");
       setResetComplete(true);
     } catch (e) {
       setError(resetError(e, "complete"));
@@ -280,8 +333,8 @@ export function Auth({
               Minimum 8 characters, any type of characters.
             </small>
             <p>
-              {temporarySummary
-                ? `Your account starts with a Personal workspace. Your temporary edits (${temporarySummary}) will be moved into it automatically.`
+              {summary
+                ? `Your account starts with a Personal workspace. Your temporary edits (${summary}) will be moved into it automatically.`
                 : "Your account starts with a Personal workspace. Use a trusted browser—workspace content stays readable here offline."}
             </p>
             <button disabled={waiting} className="primary">
@@ -322,10 +375,12 @@ export function Auth({
             </div>
           ) : (
             <form
-              key={requestId ? "reset-complete" : "reset-request"}
+              key={
+                resetStep === "complete" ? "reset-complete" : "reset-request"
+              }
               onSubmit={(e) => void submitReset(e)}
             >
-              {requestId ? (
+              {resetStep === "complete" ? (
                 <>
                   <p role="status">
                     If your account is eligible, Outline sends the code to Paul.{" "}
@@ -342,9 +397,20 @@ export function Auth({
                   <label>
                     Request reference
                     <input
+                      name="requestId"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      maxLength={64}
+                      required
                       value={requestId}
-                      readOnly
-                      onFocus={(e) => e.currentTarget.select()}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setRequestId(next);
+                        saveResetRequest(next.trim());
+                      }}
+                      onFocus={(e) => {
+                        if (e.currentTarget.value) e.currentTarget.select();
+                      }}
                     />
                   </label>
                   <label>
@@ -354,7 +420,7 @@ export function Auth({
                       autoComplete="one-time-code"
                       autoCapitalize="none"
                       spellCheck={false}
-                      maxLength={32}
+                      maxLength={64}
                       required
                     />
                   </label>
@@ -392,11 +458,23 @@ export function Auth({
                       type="button"
                       disabled={waiting}
                       onClick={() => {
+                        saveResetRequest("");
                         setRequestId("");
+                        setResetStep("request");
                         setError("");
                       }}
                     >
                       Start over
+                    </button>
+                  </div>
+                  <div className="auth-actions">
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={waiting}
+                      onClick={() => switchMode("signin")}
+                    >
+                      Back to sign in
                     </button>
                   </div>
                 </>
@@ -420,6 +498,17 @@ export function Auth({
                     Request reset code
                   </button>
                   <div className="auth-actions">
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={waiting}
+                      onClick={() => {
+                        setError("");
+                        setResetStep("complete");
+                      }}
+                    >
+                      I already have a code
+                    </button>
                     <button
                       type="button"
                       className="quiet"

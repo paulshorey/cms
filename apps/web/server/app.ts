@@ -313,6 +313,7 @@ export function application({
             console.error(
               JSON.stringify({
                 event: "password_reset_sms_failed",
+                requestId,
                 code:
                   error instanceof SmsError
                     ? error.code

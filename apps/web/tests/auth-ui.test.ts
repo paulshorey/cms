@@ -210,7 +210,7 @@ test("create account from Temporary automatically creates Personal workspace and
 });
 
 test("create account auto-merge falls back to banner for invalid file repair and lost upload recovery", async (t) => {
-  const { origin, p, attach, apiSnapshot } = await setup(t);
+  const { origin, p, password, attach, apiSnapshot } = await setup(t);
 
   // Part 1: invalid file causes auto-merge to fall back to banner where user can repair and merge.
   await p.goto(origin);
@@ -299,6 +299,72 @@ test("create account auto-merge falls back to banner for invalid file repair and
   const resumed = await apiSnapshot("resumeuser", "pass 9012");
   assert.equal(resumed.snap.items.length, 1);
   assert.equal(resumed.snap.attachments.length, 1);
+
+  // Part 4: standalone /signup displays temporary edits summary and auto-merges.
+  await click(p, "Sign out");
+  await p.getByRole("link", { name: "Write without signing in" }).click();
+  await text(p).waitFor();
+  await text(p).fill("Standalone note");
+  await count(p, "1 item, 0 files");
+  await p.goto(origin + "/signup");
+  await p.getByText(/1 item, 0 files.*moved into it automatically/i).waitFor();
+  await p.getByLabel("Username").fill("standaloneuser");
+  await p.getByLabel("Password").fill("pass 1111");
+  await click(p, "Create account");
+  await p.getByText(/Merged 1 item/).waitFor();
+  await banner(p).waitFor({ state: "detached" });
+  const standalone = await apiSnapshot("standaloneuser", "pass 1111");
+  assert.equal(standalone.snap.items.length, 1);
+  assert.equal(standalone.snap.items[0].body, "Standalone note");
+
+  // Part 5: failed signup followed by existing-account sign-in must NOT auto-merge.
+  await click(p, "Sign out");
+  await p.getByRole("link", { name: "Write without signing in" }).click();
+  await text(p).waitFor();
+  await text(p).fill("Manual choice note");
+  await count(p, "1 item, 0 files");
+  await click(p, "Create account");
+  const dialog4 = p.getByRole("dialog");
+  await dialog4.getByLabel("Username").fill("paul");
+  await dialog4.getByLabel("Password").fill("pass 2222");
+  await dialog4
+    .getByRole("button", { name: "Create account", exact: true })
+    .click();
+  await dialog4.getByText(/already taken/i).waitFor();
+  await dialog4
+    .getByRole("button", { name: "I already have an account", exact: true })
+    .click();
+  await dialog4.getByLabel("Username").fill("other");
+  await dialog4.getByLabel("Password").fill(password);
+  await dialog4.getByRole("button", { name: "Sign in", exact: true }).click();
+  await load(p);
+  await count(p, "1 item, 0 files");
+  await button(p, "Merge to Personal").waitFor();
+
+  // Part 6: CMS_GUEST=off clears autoMerge and leaves edits in banner with unavailable notice.
+  await click(p, "Sign out");
+  await p.getByRole("link", { name: "Write without signing in" }).click();
+  await text(p).waitFor();
+  await text(p).fill("Guest off note");
+  await count(p, "1 item, 0 files");
+  const priorGuestEnv = process.env.CMS_GUEST;
+  process.env.CMS_GUEST = "off";
+  t.after(() => {
+    if (priorGuestEnv === undefined) delete process.env.CMS_GUEST;
+    else process.env.CMS_GUEST = priorGuestEnv;
+  });
+  await click(p, "Create account");
+  const dialog5 = p.getByRole("dialog");
+  await dialog5.getByLabel("Username").fill("guestoffuser");
+  await dialog5.getByLabel("Password").fill("pass 3333");
+  await dialog5
+    .getByRole("button", { name: "Create account", exact: true })
+    .click();
+  await load(p);
+  await count(p, "1 item, 0 files");
+  await p.getByText(/Merging is temporarily unavailable/i).waitFor();
+  if (priorGuestEnv === undefined) delete process.env.CMS_GUEST;
+  else process.env.CMS_GUEST = priorGuestEnv;
 });
 
 test("forgot password flow sends operator SMS, resets password, revokes existing browser sessions and allows new sign-in", async (t) => {
@@ -337,28 +403,43 @@ test("forgot password flow sends operator SMS, resets password, revokes existing
   const code = /^Code: ([0-9a-f]{32})$/m.exec(messages[0])?.[1];
   assert.ok(code);
 
+  // Reloading while waiting for Paul preserves the request reference in sessionStorage.
+  await q.reload();
+  await click(q, "Forgot password?");
+  assert.equal(await q.getByLabel("Request reference").inputValue(), reference);
+
   // Mismatched confirmation is caught before submitting.
-  await q.getByLabel("Reset code").fill(code);
+  await q.getByLabel("Reset code").fill("  " + code + "  ");
   await q.getByLabel("New password", { exact: true }).fill("new secret 2027");
   await q.getByLabel("Confirm new password").fill("different 2027");
   await click(q, "Reset password");
   await q.getByText("The passwords must match.").waitFor();
 
-  // Matching new password completes reset.
-  await q.getByLabel("Confirm new password").fill("new secret 2027");
-  await click(q, "Reset password");
-  await q.getByText(/Password updated/).waitFor();
+  // Completing from a fresh browser context via "I already have a code" with padded whitespace works.
+  const freshCtx = await browser.newContext();
+  freshCtx.setDefaultTimeout(10000);
+  const r = await freshCtx.newPage();
+  t.after(async () => freshCtx.close());
+  await r.goto(origin + "/login");
+  await click(r, "Forgot password?");
+  await click(r, "I already have a code");
+  await r.getByLabel("Request reference").fill(" " + reference + " ");
+  await r.getByLabel("Reset code").fill(" " + code + " ");
+  await r.getByLabel("New password", { exact: true }).fill("new secret 2027");
+  await r.getByLabel("Confirm new password").fill("new secret 2027");
+  await click(r, "Reset password");
+  await r.getByText(/Password updated/).waitFor();
 
   // Browser A's session is revoked immediately on next sync.
   await click(p, "Sync");
   await p.getByLabel("Password").waitFor();
 
-  // Browser B clicks Sign in (username preserved) and logs in with new password.
-  await click(q, "Sign in");
-  assert.equal(await q.getByLabel("Username").inputValue(), "paul");
-  await q.getByLabel("Password").fill("new secret 2027");
-  await click(q, "Sign in");
-  await load(q);
-  await click(q, "Keep safe");
-  assert.equal(await text(q).inputValue(), "Keep safe");
+  // Fresh context signs in with the new password.
+  await click(r, "Sign in");
+  await r.getByLabel("Username").fill("paul");
+  await r.getByLabel("Password").fill("new secret 2027");
+  await click(r, "Sign in");
+  await load(r);
+  await click(r, "Keep safe");
+  assert.equal(await text(r).inputValue(), "Keep safe");
 });
