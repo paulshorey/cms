@@ -19,6 +19,14 @@ export default defineRailway((ctx) => {
         : null;
   if (!branch) throw new Error("Unknown CMS environment");
   const db = postgres("Postgres");
+  db.networking = { tcpProxies: { "5432": {} } };
+  db.variables = {
+    DATABASE_PUBLIC_URL: {
+      type: "literal",
+      value:
+        "postgresql://${{PGUSER}}:${{POSTGRES_PASSWORD}}@${{RAILWAY_TCP_PROXY_DOMAIN}}:${{RAILWAY_TCP_PROXY_PORT}}/${{PGDATABASE}}?sslmode=require",
+    },
+  };
   const files = bucket(branch === "prod" ? "production-files" : "files", {
     region: "iad",
   });
