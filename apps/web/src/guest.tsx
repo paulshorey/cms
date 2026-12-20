@@ -1,4 +1,6 @@
-import { useEffect, useReducer, useState, type ReactNode } from "react";
+import { useEffect, useReducer, useState } from "react";
+import type { Identity } from "@cms/core/model";
+import { Auth, authModalTitle, type AuthMode } from "./auth";
 import { GuestSync, withGuestLock } from "./guest-sync";
 import { downloadGuest, changeSet } from "./guest-store";
 import { Modal, Discard, counts } from "./guest-panel";
@@ -8,10 +10,10 @@ import { TransferContext } from "./transfer-actions";
 import { itemPath } from "./hierarchy";
 
 export function Temporary({
-  login,
+  enter,
   offlineReady,
 }: {
-  login: ReactNode;
+  enter: (i: Identity) => void;
   offlineReady: boolean;
 }) {
   const [, draw] = useReducer((n) => n + 1, 0);
@@ -21,7 +23,14 @@ export function Temporary({
       ? "text"
       : "item";
   const [sync] = useState(() => new GuestSync(draw, mode === "preview"));
-  const [dialog, show] = useState<"login" | "discard">();
+  const [dialog, show] = useState<"auth" | "discard">();
+  const [authInitial, setAuthInitial] = useState<AuthMode>("signin");
+  const [authMode, setAuthMode] = useState<AuthMode>("signin");
+  function openAuth(next: AuthMode) {
+    setAuthInitial(next);
+    setAuthMode(next);
+    show("auth");
+  }
   const [reading, read] = useState(false);
   useEffect(() => {
     if (sync.leader) read(false);
@@ -73,11 +82,19 @@ export function Temporary({
         : itemPath("guest", row) + (target === "text" ? "/text" : ""),
     );
   }
-  const signIn = (
+  const createAccount = (
     <button
       className="primary"
       disabled={warning || sync.protectedChange}
-      onClick={() => show("login")}
+      onClick={() => openAuth("signup")}
+    >
+      Create account
+    </button>
+  );
+  const signIn = (
+    <button
+      disabled={warning || sync.protectedChange}
+      onClick={() => openAuth("signin")}
     >
       Sign in
     </button>
@@ -130,11 +147,13 @@ export function Temporary({
             <div>
               <strong>Temporary edits: {counts(set)}</strong>
               <p>
-                Changes to your notes and files are stored in this browser. Sign
-                in to sync them across devices or download a backup.
+                Changes to your notes and files are stored in this browser.
+                Create an account or sign in to sync them across devices, or
+                download a backup.
               </p>
             </div>
             <div className="actions">
+              {createAccount}
               {signIn}
               {download}
             </div>
@@ -187,7 +206,12 @@ export function Temporary({
                       : "No account needed"}
           {offlineReady && sync.data && !warning ? " · Available offline" : ""}
         </small>
-        {!has && !warning && signIn}
+        {!has && !warning && (
+          <>
+            {createAccount}
+            {signIn}
+          </>
+        )}
       </header>
       {sync.message && (
         <p className="notice" role="alert">
@@ -216,9 +240,15 @@ export function Temporary({
         ) : (
           <Outline sync={sync} textMode={mode === "text"} />
         ))}
-      {dialog === "login" && (
-        <Modal name="Sign in" close={() => show(undefined)}>
-          {login}
+      {dialog === "auth" && (
+        <Modal name={authModalTitle[authMode]} close={() => show(undefined)}>
+          <Auth
+            enter={enter}
+            dialog
+            initialMode={authInitial}
+            temporarySummary={has ? counts(set) : undefined}
+            onModeChange={setAuthMode}
+          />
         </Modal>
       )}
       {dialog === "discard" && has && (

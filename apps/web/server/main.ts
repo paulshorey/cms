@@ -30,6 +30,7 @@ process.on("SIGTERM", () => {
   app.locals.transferWorker?.stop();
   server.close(async () => {
     await app.locals.transferWorker?.idle();
+    await app.locals.drainPasswordResets?.();
     await pool.end();
   });
 });

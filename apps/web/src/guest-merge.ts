@@ -29,7 +29,7 @@ export async function freeze(set: Capture, target: Target, path: string) {
   if (set.intent || !set.owner) throw new Changed();
   const { bytes } = packet(set, target);
   const intent = { id: uuid(), target, path, digest: await digest(bytes) };
-  const frozen = { ...set, intent };
+  const frozen = { ...set, intent, autoMerge: undefined };
   await changeSet(set, frozen);
   return frozen;
 }

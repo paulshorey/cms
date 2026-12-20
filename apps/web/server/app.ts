@@ -8,6 +8,7 @@ import connectPgSimple from "connect-pg-simple";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
 import { pipeline } from "node:stream/promises";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { unlink } from "node:fs/promises";
@@ -17,15 +18,20 @@ import { z } from "zod";
 import {
   InvalidTransfer,
   access,
+  accountExists,
   active,
   createSpace,
   detail,
   Fault,
   fileForDownload,
   history,
+  isCurrentCredentialVersion,
   membership,
   mutate,
+  provision,
   requireThat,
+  reservePasswordReset,
+  resetPasswordWithCode,
   snapshot,
   spaces,
   transaction,
@@ -34,19 +40,25 @@ import {
 import {
   base,
   commandSchema,
+  newPasswordSchema,
+  resetCodeSchema,
+  usernameSchema,
   uuid,
+  uuidV4,
   version,
   type Role,
   type Upload,
 } from "@cms/core/model";
 import { guestRoutes } from "./guest.ts";
 import { routes, transferWorker } from "./transfers.ts";
-import { login } from "./config.ts";
+import { hash, login } from "./config.ts";
 import { inspect, type Storage } from "./files.ts";
+import { readSmsConfig, sendSms, SmsError, type SmsConfig } from "./sms.ts";
 
 declare module "express-session" {
   interface SessionData {
     accountId: string;
+    credentialVersion?: number;
     captureAttempt?: string;
   }
 }
@@ -57,6 +69,10 @@ type Options = {
   secure: boolean;
   limit?: number;
   tailscaleHost?: string;
+  passwordReset?: {
+    readConfig?: () => SmsConfig;
+    send?: (message: string, config: SmsConfig) => Promise<void>;
+  };
 };
 const dnsHostname =
   /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
@@ -81,10 +97,17 @@ export function application({
   secure,
   limit = 25 * 1024 * 1024,
   tailscaleHost,
+  passwordReset,
 }: Options) {
   const app = express();
   const api = express.Router();
   const transfers = process.env.CMS_TRANSFERS !== "off";
+  const readSms = passwordReset?.readConfig ?? readSmsConfig;
+  const deliverSms = passwordReset?.send ?? sendSms;
+  const pendingResets = new Set<Promise<void>>();
+  app.locals.drainPasswordResets = async () => {
+    while (pendingResets.size) await Promise.allSettled([...pendingResets]);
+  };
   const Store = connectPgSimple(session);
   const name = secure ? "__Host-cms" : "cms";
   const privateHost = secure ? undefined : parseTailscaleHost(tailscaleHost);
@@ -179,22 +202,175 @@ export function application({
         .strictObject({
           username: z.string().max(64),
           captureAttempt: uuid.optional(),
-          password: z.string().max(512),
+          password: z.string().max(1024),
         })
         .parse(req.body);
-      const accountId = await login(pool, username, password);
-      requireThat(accountId, 401, "invalid_login");
+      const auth = await login(pool, username, password);
+      requireThat(
+        auth &&
+          (await isCurrentCredentialVersion(
+            pool,
+            auth.accountId,
+            auth.credentialVersion,
+          )),
+        401,
+        "invalid_login",
+      );
+      await new Promise<void>((ok, fail) =>
+        req.session.regenerate((e) => (e ? fail(e) : ok())),
+      );
+      req.session.accountId = auth.accountId;
+      req.session.credentialVersion = auth.credentialVersion;
+      req.session.captureAttempt = captureAttempt;
+      res.json({ accountId: auth.accountId });
+    },
+  );
+  api.post(
+    "/register",
+    rateLimit({
+      windowMs: 60_000,
+      limit: 20,
+      message: { code: "rate_limited" },
+    }),
+    async (req, res) => {
+      const { username, password, captureAttempt } = z
+        .strictObject({
+          username: z.string(),
+          password: z.string(),
+          captureAttempt: uuid.optional(),
+        })
+        .parse(req.body);
+      const parsedUsername = usernameSchema.safeParse(username);
+      requireThat(parsedUsername.success, 422, "invalid_username");
+      const parsedPassword = newPasswordSchema.safeParse(password);
+      requireThat(parsedPassword.success, 422, "invalid_password");
+      requireThat(
+        !(await accountExists(pool, parsedUsername.data)),
+        409,
+        "username_taken",
+      );
+      const accountId = await provision(
+        pool,
+        parsedUsername.data,
+        await hash(parsedPassword.data),
+      );
+      requireThat(accountId, 409, "username_taken");
       await new Promise<void>((ok, fail) =>
         req.session.regenerate((e) => (e ? fail(e) : ok())),
       );
       req.session.accountId = accountId;
+      req.session.credentialVersion = 0;
       req.session.captureAttempt = captureAttempt;
-      res.json({ accountId });
+      res.status(201).json({ accountId });
     },
   );
-  api.use((req, res, next) => {
+  api.post(
+    "/password-reset/request",
+    rateLimit({
+      windowMs: 60_000,
+      limit: 20,
+      message: { code: "rate_limited" },
+    }),
+    async (req, res) => {
+      const { username } = z
+        .strictObject({ username: z.string().max(320) })
+        .parse(req.body);
+      const identifier = username.trim();
+      requireThat(
+        identifier.length > 0 && !identifier.includes("\0"),
+        422,
+        "invalid_username",
+      );
+      let smsConfig: SmsConfig;
+      try {
+        smsConfig = readSms();
+      } catch {
+        throw new Fault(503, "recovery_unavailable");
+      }
+      const requestId = randomUUID();
+      res.json({ requestId });
+      // Keep account lookup, throttling and provider timing out of the public response.
+      let task!: Promise<void>;
+      task = Promise.resolve()
+        .then(async () => {
+          try {
+            const delivery = await reservePasswordReset(
+              pool,
+              identifier,
+              requestId,
+            );
+            if (!delivery) return;
+            const safeUsername = Array.from(
+              delivery.username.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " "),
+            )
+              .slice(0, 80)
+              .join("");
+            await deliverSms(
+              `Outline password reset\nAccount: ${safeUsername}\nRequest: ${requestId}\nCode: ${delivery.code}\nExpires in 30 min. Verify the account owner before sharing.`,
+              smsConfig,
+            );
+          } catch (error) {
+            console.error(
+              JSON.stringify({
+                event: "password_reset_sms_failed",
+                code:
+                  error instanceof SmsError
+                    ? error.code
+                    : "service_unavailable",
+              }),
+            );
+          }
+        })
+        .finally(() => {
+          pendingResets.delete(task);
+        });
+      pendingResets.add(task);
+    },
+  );
+  api.post(
+    "/password-reset/complete",
+    rateLimit({
+      windowMs: 60_000,
+      limit: 20,
+      skipSuccessfulRequests: true,
+      message: { code: "rate_limited" },
+    }),
+    async (req, res) => {
+      const { requestId, code, password } = z
+        .strictObject({
+          requestId: z.string(),
+          code: z.string(),
+          password: z.string(),
+        })
+        .parse(req.body);
+      const parsedRequestId = uuidV4.safeParse(requestId);
+      const parsedCode = resetCodeSchema.safeParse(code);
+      requireThat(
+        parsedRequestId.success && parsedCode.success,
+        422,
+        "invalid_reset_code",
+      );
+      const parsedPassword = newPasswordSchema.safeParse(password);
+      requireThat(parsedPassword.success, 422, "invalid_password");
+      const changed = await resetPasswordWithCode(
+        pool,
+        parsedRequestId.data,
+        parsedCode.data,
+        () => hash(parsedPassword.data),
+      );
+      requireThat(changed, 422, "invalid_reset_code");
+      res.json({ ok: true });
+    },
+  );
+  api.use(async (req, res, next) => {
     const actor = req.session.accountId;
     requireThat(actor, 401, "unauthenticated");
+    const expectedVersion = req.session.credentialVersion ?? 0;
+    if (!(await isCurrentCredentialVersion(pool, actor, expectedVersion))) {
+      await new Promise<void>((ok) => req.session.destroy(() => ok()));
+      res.clearCookie(name, { secure, httpOnly: true, sameSite: "strict" });
+      throw new Fault(401, "unauthenticated");
+    }
     if (req.method !== "GET" || req.get("X-Expected-Account-Id"))
       requireThat(
         actor === req.get("X-Expected-Account-Id"),

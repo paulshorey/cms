@@ -1,0 +1,364 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { chromium, type Page } from "playwright";
+import { fixture } from "./fixture.ts";
+import type { SmsConfig } from "../server/sms.ts";
+import type { Snapshot } from "@cms/core/model";
+
+const sampleSmsConfig: SmsConfig = {
+  accountSid: "AC" + "1".repeat(32),
+  username: "AC" + "1".repeat(32),
+  password: "secret-auth-token",
+  from: "+15551234567",
+  to: "+15557654321",
+};
+
+const button = (p: Page, name: string) =>
+  p.getByRole("button", { name, exact: true });
+const click = (p: Page, name: string) => button(p, name).click();
+const text = (p: Page) => p.getByLabel("Text", { exact: true });
+const banner = (p: Page) => p.getByRole("region", { name: "Temporary edits" });
+const count = (p: Page, s: string) =>
+  banner(p)
+    .getByText("Temporary edits: " + s, { exact: true })
+    .waitFor();
+const load = (p: Page) =>
+  p.getByRole("status").filter({ hasText: "Synced" }).waitFor();
+
+async function loseResponse(page: Page, pattern: string) {
+  await page.evaluate((pattern) => {
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await fetch(...args);
+      if (new RegExp(pattern).test(String(args[0]))) {
+        window.fetch = fetch;
+        throw new TypeError("Simulated lost response");
+      }
+      return response;
+    };
+  }, pattern);
+}
+
+async function setup(t: TestContext) {
+  const messages: string[] = [];
+  const f = await fixture(t, {
+    passwordReset: {
+      readConfig: () => sampleSmsConfig,
+      send: async (message) => {
+        messages.push(message);
+      },
+    },
+  });
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+  async function attach(page: Page, name = "notes.txt", content = "Data") {
+    await page.getByLabel("Choose file").setInputFiles({
+      name,
+      mimeType: "text/plain",
+      buffer: Buffer.from(content),
+    });
+    await click(page, "Upload");
+  }
+  async function apiSnapshot(username: string, password: string) {
+    const res = await fetch(f.origin + "/api/v1/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({ username, password }),
+    });
+    assert.equal(res.status, 200);
+    const cookie = res.headers.get("set-cookie")!.split(";")[0];
+    const { accountId } = await res.json();
+    const me = await (
+      await fetch(f.origin + "/api/v1/me", {
+        headers: { cookie, "X-Expected-Account-Id": accountId },
+      })
+    ).json();
+    const space = me.workspaces[0];
+    const snap: Snapshot = await (
+      await fetch(f.origin + "/api/v1/workspaces/" + space.id + "/snapshot", {
+        headers: { cookie, "X-Expected-Account-Id": accountId },
+      })
+    ).json();
+    async function fileBytes(itemId: string, fileId: string) {
+      const dl = await fetch(
+        f.origin +
+          "/api/v1/workspaces/" +
+          space.id +
+          "/items/" +
+          itemId +
+          "/attachments/" +
+          fileId,
+        { headers: { cookie, "X-Expected-Account-Id": accountId } },
+      );
+      assert.equal(dl.status, 200);
+      return Buffer.from(await dl.arrayBuffer()).toString();
+    }
+    return { me, space, snap, fileBytes };
+  }
+  return { ...f, browser, context, p, messages, attach, apiSnapshot };
+}
+
+test("create account without temporary edits provisions Personal workspace and supports sign-out/sign-in", async (t) => {
+  const { origin, p } = await setup(t);
+  await p.goto(origin + "/signup");
+  await p.getByLabel("Username").fill("freshuser");
+  await p.getByLabel("Password").fill("my pass!");
+  await click(p, "Create account");
+  await load(p);
+  assert.equal(await banner(p).count(), 0);
+  await p.getByLabel("Workspace", { exact: true }).waitFor();
+  assert.equal(
+    await p
+      .getByLabel("Workspace", { exact: true })
+      .locator("option")
+      .textContent(),
+    "Personal",
+  );
+  await click(p, "+ New item");
+  await text(p).fill("Hello Personal");
+  await load(p);
+  await click(p, "Sign out");
+  await p.getByLabel("Password").waitFor();
+  await p.getByLabel("Username").fill("FRESHUSER");
+  await p.getByLabel("Password").fill("my pass!");
+  await click(p, "Sign in");
+  await load(p);
+  await click(p, "Hello Personal");
+  assert.equal(await text(p).inputValue(), "Hello Personal");
+});
+
+test("create account from Temporary automatically creates Personal workspace and merges nested content and files", async (t) => {
+  const { origin, p, attach, apiSnapshot } = await setup(t);
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin);
+  await text(p).waitFor();
+  await text(p).fill("Trip");
+  await count(p, "1 item, 0 files");
+  await p.getByLabel("Number", { exact: true }).fill("0.00");
+  await text(p).focus();
+  await click(p, "+ Child");
+  await attach(p, "notes.txt", "Itinerary");
+  await count(p, "2 items, 1 file");
+  await click(p, "+ Child");
+  await text(p).fill("Flight");
+  await click(p, "Link to");
+  await p
+    .locator(".picker")
+    .getByRole("button", { name: "Trip", exact: true })
+    .click();
+  await click(p, "+ New item");
+  await text(p).fill("Groceries");
+  await count(p, "4 items, 1 file");
+
+  // Attempt with taken username first — temporary edits remain intact.
+  await click(p, "Create account");
+  const dialog = p.getByRole("dialog");
+  await dialog.getByText(/4 items, 1 file/).waitFor();
+  await dialog.getByLabel("Username").fill("paul");
+  await dialog.getByLabel("Password").fill("tree 🌲 99");
+  await dialog
+    .getByRole("button", { name: "Create account", exact: true })
+    .click();
+  await dialog.getByText(/already taken/i).waitFor();
+
+  // Pick an available username — creates account + Personal workspace and auto-merges without manual merge click.
+  await dialog.getByLabel("Username").fill("traveler");
+  await dialog
+    .getByRole("button", { name: "Create account", exact: true })
+    .click();
+  await p.getByText(/Merged 4 items/).waitFor();
+  await banner(p).waitFor({ state: "detached" });
+  await load(p);
+
+  const { space, snap, fileBytes } = await apiSnapshot(
+    "traveler",
+    "tree 🌲 99",
+  );
+  assert.equal(space.name, "Personal");
+  assert.equal(snap.items.length, 4);
+  const byBody = (b: string) => snap.items.find((i) => i.body === b)!;
+  assert.deepEqual(
+    snap.items.filter((i) => !i.parentId).map((i) => i.body),
+    ["Trip", "Groceries"],
+  );
+  assert.equal(byBody("Trip").numberValue, "0.00");
+  assert.equal(byBody("").parentId, byBody("Trip").id);
+  assert.equal(byBody("Flight").parentId, byBody("").id);
+  assert.deepEqual(snap.links, [
+    { sourceId: byBody("Flight").id, targetId: byBody("Trip").id },
+  ]);
+  assert.equal(snap.attachments.length, 1);
+  assert.equal(
+    await fileBytes(byBody("").id, snap.attachments[0].id),
+    "Itinerary",
+  );
+
+  // Reload confirms persistence and no leftover temporary banner.
+  await p.reload();
+  await load(p);
+  assert.equal(await banner(p).count(), 0);
+  await click(p, "Trip");
+  assert.equal(await text(p).inputValue(), "Trip");
+});
+
+test("create account auto-merge falls back to banner for invalid file repair and lost upload recovery", async (t) => {
+  const { origin, p, attach, apiSnapshot } = await setup(t);
+
+  // Part 1: invalid file causes auto-merge to fall back to banner where user can repair and merge.
+  await p.goto(origin);
+  await text(p).waitFor();
+  await attach(p, "broken.png", "not-a-png");
+  await count(p, "1 item, 1 file");
+  await click(p, "+ Child");
+  await text(p).fill("Line item");
+  await count(p, "2 items, 1 file");
+
+  await click(p, "Create account");
+  const dialog = p.getByRole("dialog");
+  await dialog.getByLabel("Username").fill("repairuser");
+  await dialog.getByLabel("Password").fill("pass 1234");
+  await dialog
+    .getByRole("button", { name: "Create account", exact: true })
+    .click();
+  await p.getByText(/Some content couldn’t be accepted/).waitFor();
+  await count(p, "2 items, 1 file");
+
+  await click(p, "Temporary edits: 2 items, 1 file");
+  await p.locator("summary").click();
+  await p.getByLabel("Text for an otherwise empty item").fill("Receipt");
+  await click(p, "Save file change");
+  await count(p, "2 items, 0 files");
+  await click(p, "Merge to Personal");
+  await click(p, "Confirm merge");
+  await p.getByText(/Merged 2 items/).waitFor();
+  await banner(p).waitFor({ state: "detached" });
+
+  const repaired = await apiSnapshot("repairuser", "pass 1234");
+  assert.equal(repaired.snap.items.length, 2);
+  assert.equal(
+    repaired.snap.items.find((i) => i.body === "Line item")?.parentId,
+    repaired.snap.items.find((i) => i.body === "Receipt")?.id,
+  );
+
+  // Part 2: dropped /register response recovers and auto-merges on reload, and lost upload response resumes cleanly.
+  await click(p, "Sign out");
+  await p.getByRole("link", { name: "Write without signing in" }).click();
+  await text(p).waitFor();
+  await text(p).fill("Recovered note");
+  await attach(p, "doc.txt", "Saved bytes");
+  await count(p, "1 item, 1 file");
+
+  await loseResponse(p, "/register$");
+  await click(p, "Create account");
+  const dialog2 = p.getByRole("dialog");
+  await dialog2.getByLabel("Username").fill("recoveruser");
+  await dialog2.getByLabel("Password").fill("pass 5678");
+  await dialog2
+    .getByRole("button", { name: "Create account", exact: true })
+    .click();
+  await dialog2.getByText(/Couldn’t create account/).waitFor();
+
+  // Reloading picks up the committed session + captureAttempt and auto-merges into Personal.
+  await p.reload();
+  await p.getByText(/Merged 1 item/).waitFor();
+  await banner(p).waitFor({ state: "detached" });
+  const recovered = await apiSnapshot("recoveruser", "pass 5678");
+  assert.equal(recovered.snap.items.length, 1);
+  assert.equal(recovered.snap.items[0].body, "Recovered note");
+  assert.equal(recovered.snap.attachments.length, 1);
+
+  // Part 3: lost upload response during auto-merge falls back to Resume merge in the banner.
+  await click(p, "Sign out");
+  await p.getByRole("link", { name: "Write without signing in" }).click();
+  await text(p).waitFor();
+  await attach(p, "resume.txt", "Resume bytes");
+  await count(p, "1 item, 1 file");
+
+  await loseResponse(p, "/guest/.+/files/");
+  await click(p, "Create account");
+  const dialog3 = p.getByRole("dialog");
+  await dialog3.getByLabel("Username").fill("resumeuser");
+  await dialog3.getByLabel("Password").fill("pass 9012");
+  await dialog3
+    .getByRole("button", { name: "Create account", exact: true })
+    .click();
+  await button(p, "Resume merge").waitFor();
+  await p.reload();
+  await button(p, "Resume merge").waitFor();
+  await click(p, "Resume merge");
+  await p.getByText(/Merged 1 item/).waitFor();
+  await banner(p).waitFor({ state: "detached" });
+  const resumed = await apiSnapshot("resumeuser", "pass 9012");
+  assert.equal(resumed.snap.items.length, 1);
+  assert.equal(resumed.snap.attachments.length, 1);
+});
+
+test("forgot password flow sends operator SMS, resets password, revokes existing browser sessions and allows new sign-in", async (t) => {
+  const { origin, browser, p, password, messages, drainPasswordResets } =
+    await setup(t);
+
+  // Browser A: paul is signed in with an item.
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+  await click(p, "+ New item");
+  await text(p).fill("Keep safe");
+  await load(p);
+
+  // Browser B: separate context requests a password reset.
+  const recoveryCtx = await browser.newContext();
+  recoveryCtx.setDefaultTimeout(10000);
+  const q = await recoveryCtx.newPage();
+  t.after(async () => recoveryCtx.close());
+
+  await q.goto(origin + "/login");
+  await q.getByLabel("Username").fill("paul");
+  await click(q, "Forgot password?");
+  assert.equal(await q.getByLabel("Username").inputValue(), "paul");
+  await click(q, "Request reset code");
+  await q.getByRole("link", { name: "Contact Paul" }).waitFor();
+  const reference = await q.getByLabel("Request reference").inputValue();
+  assert.match(reference, /^[0-9a-f-]{36}$/);
+
+  await drainPasswordResets();
+  assert.equal(messages.length, 1);
+  assert(messages[0].includes("Account: paul"));
+  assert(messages[0].includes("Request: " + reference));
+  const code = /^Code: ([0-9a-f]{32})$/m.exec(messages[0])?.[1];
+  assert.ok(code);
+
+  // Mismatched confirmation is caught before submitting.
+  await q.getByLabel("Reset code").fill(code);
+  await q.getByLabel("New password", { exact: true }).fill("new secret 2027");
+  await q.getByLabel("Confirm new password").fill("different 2027");
+  await click(q, "Reset password");
+  await q.getByText("The passwords must match.").waitFor();
+
+  // Matching new password completes reset.
+  await q.getByLabel("Confirm new password").fill("new secret 2027");
+  await click(q, "Reset password");
+  await q.getByText(/Password updated/).waitFor();
+
+  // Browser A's session is revoked immediately on next sync.
+  await click(p, "Sync");
+  await p.getByLabel("Password").waitFor();
+
+  // Browser B clicks Sign in (username preserved) and logs in with new password.
+  await click(q, "Sign in");
+  assert.equal(await q.getByLabel("Username").inputValue(), "paul");
+  await q.getByLabel("Password").fill("new secret 2027");
+  await click(q, "Sign in");
+  await load(q);
+  await click(q, "Keep safe");
+  assert.equal(await text(q).inputValue(), "Keep safe");
+});

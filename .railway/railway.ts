@@ -35,6 +35,12 @@ export default defineRailway((ctx) => {
     env: {
       OWNER_PASSWORD: preserve(),
       SESSION_SECRET: preserve(),
+      TWILIO_ACCOUNT_SID: preserve(),
+      TWILIO_AUTH_TOKEN: preserve(),
+      TWILIO_API_KEY_SID: preserve(),
+      TWILIO_API_KEY_SECRET: preserve(),
+      TWILIO_FROM_NUMBER: preserve(),
+      TWILIO_TO_NUMBER: preserve(),
       NODE_ENV: "production",
       DATABASE_URL: ref(db, "DATABASE_URL"),
       BUCKET: ref(files, "BUCKET"),

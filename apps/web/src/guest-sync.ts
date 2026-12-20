@@ -38,9 +38,10 @@ export async function withGuestLock<T>(run: () => Promise<T>) {
 }
 export async function signIn(
   authenticate: (attempt?: string) => Promise<Identity>,
+  options: { autoMerge?: boolean } = {},
 ) {
   return withGuestLock(async () => {
-    const attempt = await prepareLogin();
+    const attempt = await prepareLogin(options.autoMerge);
     const me = await authenticate(attempt);
     if (attempt !== me.captureAttempt) throw Error("Session changed");
     await bindGuest(me.accountId, attempt);
@@ -342,6 +343,7 @@ export class GuestSync extends Sync {
         ...this.current,
         data: next,
         login: undefined,
+        autoMerge: undefined,
         timestamps,
       };
       this.data = next;
@@ -389,6 +391,7 @@ export class GuestSync extends Sync {
       data: next,
       // A delayed sign-in acknowledgement applies to the revision it reviewed.
       login: undefined,
+      autoMerge: undefined,
       undo,
       hashes,
       timestamps: {

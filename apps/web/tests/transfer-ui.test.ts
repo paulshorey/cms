@@ -53,6 +53,7 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto(origin + "/w/" + c.w + "/i/" + a);
+  await page.getByLabel("Username").fill("paul");
   await page.getByLabel("Password").fill(password);
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });

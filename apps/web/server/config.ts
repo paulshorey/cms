@@ -1,7 +1,7 @@
 import pg from "pg";
 import { promisify } from "node:util";
 import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
-import { migrate, provision } from "@cms/core";
+import { findAccountForLogin, migrate, provision } from "@cms/core";
 import { z } from "zod";
 const derive = promisify(scrypt);
 export function serverConfig(env: NodeJS.ProcessEnv) {
@@ -31,16 +31,18 @@ export async function hash(password: string) {
   );
 }
 export async function login(pool: pg.Pool, subject: string, password: string) {
-  const row = (
-    await pool.query(
-      "SELECT id,password_hash FROM accounts WHERE auth_subject=$1",
-      [subject],
-    )
-  ).rows[0];
+  const row = await findAccountForLogin(pool, subject);
   const [salt, digest] = String(row?.password_hash ?? "missing:").split(":");
   const candidate = (await derive(password, salt, 64)) as Buffer;
-  return row && timingSafeEqual(candidate, Buffer.from(digest, "hex"))
-    ? (row.id as string)
+  const expected =
+    digest && /^[0-9a-f]{128}$/i.test(digest)
+      ? Buffer.from(digest, "hex")
+      : undefined;
+  return row && expected && timingSafeEqual(candidate, expected)
+    ? {
+        accountId: row.id,
+        credentialVersion: row.credential_version,
+      }
     : undefined;
 }
 export async function install(pool: pg.Pool) {

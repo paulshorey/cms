@@ -246,6 +246,28 @@ article {
 .login label {
   margin: 1rem 0;
 }
+.field-hint {
+  display: block;
+  margin: -0.65rem 0 1rem;
+}
+.auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 1.1rem;
+  margin-top: 0.9rem;
+}
+button.quiet {
+  color: var(--green);
+  padding: 0.2rem 0;
+  border: 0;
+  text-decoration: underline;
+  background: none;
+}
+button.quiet:hover:not(:disabled) {
+  background: none;
+  color: #154c32;
+}
 @media (max-width: 730px) {
   header {
     padding: 0.65rem;
@@ -602,11 +624,9 @@ nav {
 }
 .transfer button.quiet {
   margin-top: 1rem;
-  color: var(--green);
-  padding-inline: 0;
-  border: 0;
-  text-decoration: underline;
-  background: none;
+}
+.transfer .auth-actions button.quiet {
+  margin-top: 0;
 }
 .transfer button.recent {
   display: flex;
@@ -759,6 +779,7 @@ nav {
 .guest-login label {
   display: grid;
   gap: 0.4rem;
+  margin: 0.9rem 0;
 }
 .guest-banner[role="alert"] {
   background: #ffebe0;
