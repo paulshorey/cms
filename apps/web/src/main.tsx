@@ -18,88 +18,10 @@ import { Transfers, resume } from "./transfers";
 import { TransferContext, type Intent } from "./transfer-actions";
 import { Temporary } from "./guest";
 import { Pending } from "./guest-panel";
-import { recoverGuest, signIn } from "./guest-sync";
+import { recoverGuest } from "./guest-sync";
+import { Auth } from "./auth";
 import "./style.css";
 
-function Login({
-  enter,
-  dialog,
-}: {
-  enter: (i: Identity) => void;
-  dialog?: boolean;
-}) {
-  const [waiting, wait] = useState(false);
-  const [error, setError] = useState("");
-  return (
-    <main className={dialog ? "guest-login" : "login"}>
-      <div className="brand">✳ Outline</div>
-      {!dialog && <h1>Welcome back</h1>}
-      <form
-        onSubmit={async (e) => {
-          e.preventDefault();
-          if (waiting) return;
-          wait(true);
-          try {
-            const form = new FormData(e.currentTarget);
-            const i = await signIn(async (captureAttempt) => {
-              const result = await request<{ accountId: string }>(
-                "/login",
-                undefined,
-                { ...Object.fromEntries(form), captureAttempt },
-              );
-              return request<Identity>("/me", result.accountId);
-            });
-            await quarantine(i).catch(() => {});
-            await remember(i).catch(() => {});
-            if (dialog || location.pathname === "/login")
-              window.history.replaceState(null, "", "/");
-            enter(i);
-          } catch (e) {
-            setError(
-              e instanceof DOMException && e.name === "TimeoutError"
-                ? "Finish saving temporary edits in the other tab, then try again."
-                : "Couldn’t sign in. Check your connection and credentials.",
-            );
-          } finally {
-            wait(false);
-          }
-        }}
-      >
-        <label>
-          Username
-          <input
-            name="username"
-            autoComplete="username"
-            required
-            defaultValue="paul"
-          />
-        </label>
-        <label>
-          Password
-          <input
-            name="password"
-            type="password"
-            autoComplete="current-password"
-            required
-          />
-        </label>
-        <p>
-          Use a trusted browser. Workspace content stays readable here offline.
-          Changes on this device can be lost if you clear browser storage.
-        </p>
-        <button disabled={waiting} className="primary">
-          Sign in
-        </button>
-        {!dialog && (
-          <p>
-            <a href="/">Write without signing in</a>
-          </p>
-        )}
-        <p role="alert">{error}</p>
-      </form>
-    </main>
-  );
-}
 function Workspace({
   me,
   space,
@@ -459,9 +381,12 @@ function App() {
   if (me === undefined) return <main>Opening Outline…</main>;
   if (!me)
     return guest ? (
-      <Temporary login={<Login enter={update} dialog />} offlineReady={ready} />
+      <Temporary enter={update} offlineReady={ready} />
     ) : (
-      <Login enter={update} />
+      <Auth
+        enter={update}
+        initialMode={location.pathname === "/signup" ? "signup" : "signin"}
+      />
     );
   const space =
     me.workspaces.find((s) => s.id === location.pathname.split("/")[2]) ??

@@ -1,23 +1,26 @@
 # HTTP API v1
 
-All paths start with `/api/v1`. Use same-origin requests, JSON and the HTTP-only session cookie. Writes require `X-CMS: 1` and a matching Origin when sent. After login include `X-Expected-Account-Id` on every write and retry. The session defines the actor. No public registration is exposed. Calendar dates are YYYY-MM-DD. Timestamps are ISO UTC. Versions, revision counters, sort keys, byte sizes and signed decimal values travel as strings.
+All paths start with `/api/v1`. Use same-origin requests, JSON and the HTTP-only session cookie. Writes require `X-CMS: 1` and a matching Origin when sent. After authentication include `X-Expected-Account-Id` on every write and retry. The session defines the actor. Calendar dates are YYYY-MM-DD. Timestamps are ISO UTC. Versions, revision counters, sort keys, byte sizes and signed decimal values travel as strings.
 
-| Request                               | Result or body                                                                    |
-| ------------------------------------- | --------------------------------------------------------------------------------- |
-| POST /login                           | username and password, returns accountId                                          |
-| GET /me                               | accountId and workspaces with name, role and revision                             |
-| POST /logout                          | empty JSON object, destroys session                                               |
-| POST /workspaces                      | id and name. An exact owner retry is safe                                         |
-| GET W/members                         | Owner and grants, owner only                                                      |
-| PUT or DELETE W/members/{accountId}   | Owner sets role to editor or viewer, or revokes a grant                           |
-| GET W/snapshot                        | Complete active items, links and attachment metadata at one revision              |
-| GET W/items/{id}                      | Active item with outgoing IDs, backlinks and files                                |
-| POST W/commands                       | One command and a compact version receipt                                         |
-| GET W/receipts/{mutationId}           | Same authorized editor and workspace only                                         |
-| GET W/items/{id}/history              | Descending pages of 25, optional beforeVersion                                    |
-| GET W/items/{id}/history/{version}    | Recorded state and action details                                                 |
-| POST W/items/{id}/attachments         | One multipart file, mutationId, baseVersion, plus parentId on file-first creation |
-| GET W/items/{id}/attachments/{fileId} | Private authenticated download of that exact active file                          |
+| Request                               | Result or body                                                                                 |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| POST /register                        | username, password (8–1,024 chars), optional captureAttempt; creates Personal workspace, 201   |
+| POST /login                           | username (case-insensitive) and password, optional captureAttempt; returns accountId           |
+| POST /password-reset/request          | username; returns public requestId and texts a 30-min code to the configured operator if valid |
+| POST /password-reset/complete         | requestId, 32-hex code, new password (8–1,024 chars); updates password and revokes sessions    |
+| GET /me                               | accountId, username, captureAttempt and workspaces with name, role and revision                |
+| POST /logout                          | empty JSON object, destroys session                                                            |
+| POST /workspaces                      | id and name. An exact owner retry is safe                                                      |
+| GET W/members                         | Owner and grants, owner only                                                                   |
+| PUT or DELETE W/members/{accountId}   | Owner sets role to editor or viewer, or revokes a grant                                        |
+| GET W/snapshot                        | Complete active items, links and attachment metadata at one revision                           |
+| GET W/items/{id}                      | Active item with outgoing IDs, backlinks and files                                             |
+| POST W/commands                       | One command and a compact version receipt                                                      |
+| GET W/receipts/{mutationId}           | Same authorized editor and workspace only                                                      |
+| GET W/items/{id}/history              | Descending pages of 25, optional beforeVersion                                                 |
+| GET W/items/{id}/history/{version}    | Recorded state and action details                                                              |
+| POST W/items/{id}/attachments         | One multipart file, mutationId, baseVersion, plus parentId on file-first creation              |
+| GET W/items/{id}/attachments/{fileId} | Private authenticated download of that exact active file                                       |
 
 W means `/workspaces/{workspaceId}`. Viewers can read active data and download files. Editors can change content and inspect all revisions of active items, including earlier text. Ownership alone controls membership. A workspace grant covers future items too.
 
@@ -48,7 +51,7 @@ Generate fresh UUIDs locally. Retry a lost response with the identical command, 
 
 An open or done task counts as content. Setting a deadline creates an open task if necessary. Removing task status clears both task dates. A decimal has up to 200 digits on each side of the point. Outgoing links count even while an archived target is hidden. A child, inbound link or empty body alone never qualifies. The database verifies this rule on commit. A new file-only item uses baseVersion 0 and multipart parentId equal to a UUID or `root`. Later uploads omit parentId. Default limit 25 MiB. Supported formats are JPEG, PNG, GIF, WebP, AVIF, PDF and UTF-8 TXT, Markdown or CSV. Downloads are attachments. There is no public object route.
 
-Errors include a stable code. Authentication failure is 401, insufficient role or wrong account 403, unavailable resources 404, stale version or mutation reuse 409, oversized upload 413, unsupported file 415 and invalid input, cycles or missing content 422. Honor 429 Retry-After. A stale edit includes current authorized state when visible. Compare it against the latest draft. Issue a fresh command against the displayed version only after an explicit choice.
+Errors include a stable code. Authentication failure is 401, insufficient role or wrong account 403, unavailable resources 404, stale version, mutation reuse or `username_taken` 409, oversized upload 413, unsupported file 415, invalid input, cycles, `invalid_username`, `invalid_password`, `invalid_reset_code` or missing content 422, and `recovery_unavailable` 503 when SMS recovery is unconfigured. Honor 429 Retry-After. A stale edit includes current authorized state when visible. Compare it against the latest draft. Issue a fresh command against the displayed version only after an explicit choice.
 
 ## Sorting commands
 
@@ -113,7 +116,7 @@ The next command after a restore must use a fresh snapshot. Never derive updated
 
 ## Temporary editing
 
-Anonymous editing and backup run locally. All merge requests need an authenticated session and the usual expected-account header. Login accepts an optional random `captureAttempt` UUID for session recovery. It carries no content or claim secret. `GET /me` includes it when present, plus the current username and `guestMerge` feature state.
+Anonymous editing and backup run locally. All merge requests need an authenticated session and the usual expected-account header. Both `/login` and `/register` accept an optional random `captureAttempt` UUID for session recovery. It carries no content or claim secret. `GET /me` includes it when present, plus the current username and `guestMerge` feature state.
 
 | Request                        | Purpose                                                                                                                                                                                                                                                                                                  |
 | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

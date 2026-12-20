@@ -1,6 +1,31 @@
 import { sortMode, type SortMode } from "./order.ts";
 import { z } from "zod";
 export const uuid = z.uuid().transform((s) => s.toLowerCase());
+export const usernameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .refine(
+    (s) => s === s.toWellFormed() && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s),
+  );
+export const newPasswordSchema = z
+  .string()
+  .min(8)
+  .max(1024)
+  .refine((s) => s.trim().length > 0 && s === s.toWellFormed());
+export const resetCodeSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(/^[0-9a-f]{32}$/);
+export const uuidV4 = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
 export const version = z
   .string()
   .regex(/^[1-9]\d{0,18}$/)

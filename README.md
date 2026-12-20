@@ -24,7 +24,7 @@ Open [localhost](http://localhost:4380) to type immediately in **Temporary**, or
 
 ## Start without an account
 
-[Temporary editing](docs/temporary.md) keeps guest notes, files and relationships in this browser. Download a local backup, or sign in to choose a destination and confirm the merge. Open [sign in](http://localhost:4380/login) to go directly to the login screen.
+[Temporary editing](docs/temporary.md) keeps guest notes, files and relationships in this browser. Download a local backup, **Create account** to provision a new **Personal** workspace and automatically merge your temporary edits into it, or **Sign in** to choose a destination and confirm the merge. Open [sign in](http://localhost:4380/login) or [create account](http://localhost:4380/signup) to go directly to the authentication screen, including operator-verified **Forgot password?** recovery.
 
 ## Views
 

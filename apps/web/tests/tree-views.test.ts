@@ -46,6 +46,7 @@ async function setup(t: TestContext) {
   }
   async function login(route: string) {
     await page.goto(url + route);
+    await page.getByLabel("Username").fill("paul");
     await page.getByLabel("Password").fill(password);
     await button(page, "Sign in").click();
     await status(page, "Available offline");

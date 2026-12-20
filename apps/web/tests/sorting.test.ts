@@ -339,6 +339,7 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
     x = await add("Camping"),
     y = await add("Tent", x);
   await p.goto(origin + "/w/" + c.w + "/text");
+  await p.getByLabel("Username").fill("paul");
   await p.getByLabel("Password").fill(password);
   await button(p, "Sign in").click();
   const synced = () =>
@@ -519,6 +520,7 @@ test("T24 · guest sorting, editing, offline ZIP and sign-in merge", async (t) =
   );
   await p.context().setOffline(false);
   await button(p, "Sign in").click();
+  await p.getByLabel("Username").fill("paul");
   await p.getByLabel("Password").fill(password);
   await p.locator("form").getByRole("button", { name: "Sign in" }).click();
   await button(p, "Merge to Personal").click();

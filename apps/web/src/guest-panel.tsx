@@ -439,10 +439,19 @@ export function Pending({ me, sync }: { me: Identity; sync: Sync }) {
       window.removeEventListener("focus", refresh);
     };
   }, [actor]);
-  const revision = set && [set.id, set.data.revision, set.intent?.id].join("/");
+  const revision =
+    set &&
+    [
+      set.id,
+      set.data.revision,
+      set.intent?.id,
+      set.autoMerge ? "auto" : "",
+    ].join("/");
   useEffect(() => {
     open(undefined);
     if (set?.intent && !running.current) void run("check");
+    else if (set?.autoMerge && !set.intent && !running.current)
+      void autoMerge(set);
   }, [revision]);
   async function showReceipt(receipt?: Receipt) {
     if (!receipt) return;
@@ -453,6 +462,66 @@ export function Pending({ me, sync }: { me: Identity; sync: Sync }) {
     });
     if (mounted.current && sync.space.id === receipt.workspace)
       await sync.sync(true);
+  }
+  async function autoMerge(targetSet: Capture) {
+    if (running.current) return;
+    const clearFlag = () =>
+      changeSet(targetSet, { ...targetSet, autoMerge: undefined }).catch(
+        () => {},
+      );
+    if (
+      me.transfers === false ||
+      me.guestMerge === false ||
+      sync.space.role !== "owner"
+    ) {
+      await clearFlag();
+      return;
+    }
+    const controller = new AbortController();
+    running.current = controller;
+    report("Merging into " + sync.space.name + "…");
+    tell("");
+    open(undefined);
+    let id: string | undefined;
+    try {
+      const choice = await request<Choice>(
+        "/guest/targets/" + sync.space.id,
+        actor,
+        undefined,
+        controller.signal,
+      );
+      if (choice.shared || choice.snapshot.id !== sync.space.id) {
+        await clearFlag();
+        return;
+      }
+      const source = await freeze(
+        targetSet,
+        {
+          workspace: sync.space.id,
+          parent: null,
+          revision: choice.snapshot.revision,
+          shared: false,
+        },
+        choice.snapshot.name,
+      );
+      id = source.intent?.id;
+      trackIntent(id);
+      await showReceipt(
+        await merge(source, "resume", report, controller.signal),
+      );
+    } catch (e) {
+      if (!id) await clearFlag();
+      if (
+        !(e instanceof Changed) &&
+        !controller.signal.aborted &&
+        (!id || cancellingIntent.current !== id)
+      )
+        tell(issue(e));
+    } finally {
+      running.current = undefined;
+      trackIntent(undefined);
+      report("");
+    }
   }
   async function run(
     action: "resume" | "check" | "cancel",
@@ -521,8 +590,9 @@ export function Pending({ me, sync }: { me: Identity; sync: Sync }) {
                 </small>
               )}
               <p>
-                You added some content anonymously before signing in. Merge it
-                to your account to avoid losing it.
+                {progress
+                  ? "Moving your temporary edits into your account."
+                  : "You added some content anonymously before signing in. Merge it to your account to avoid losing it."}
               </p>
               {viewer && !set.intent && (
                 <small>

@@ -35,6 +35,7 @@ export type Capture = {
   hashes: Record<string, string>;
   intent?: MergeIntent;
   login?: string;
+  autoMerge?: boolean;
   undo?: { id: string; version: string };
 };
 export const temporary = {
@@ -100,6 +101,7 @@ export function same(a: Capture | undefined, b: Capture) {
     a.owner === b.owner &&
     a.data.revision === b.data.revision &&
     a.login === b.login &&
+    !!a.autoMerge === !!b.autoMerge &&
     a.intent?.id === b.intent?.id
   );
 }
@@ -143,13 +145,17 @@ export async function changeSet(
 }
 // Only a random sign-in attempt id is included with credentials. A reload
 // after losing the login response can finish binding the matching local set.
-export async function prepareLogin() {
+export async function prepareLogin(autoMerge = false) {
   // An unreadable temporary database must not disable account sign-in.
   // If we can read a saved capture, preserve it unless we can record the link.
   const [set] = await pendingSets("").catch(() => []);
   if (!set?.data.items.length) return;
   const login = uuid();
-  await changeSet(set, { ...set, login });
+  await changeSet(set, {
+    ...set,
+    login,
+    autoMerge: autoMerge || undefined,
+  });
   return login;
 }
 export async function bindGuest(owner: string, attempt?: string) {
