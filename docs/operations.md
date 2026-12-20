@@ -15,7 +15,9 @@ The TypeScript graph in `.railway/railway.ts` owns the project. Use Railway CLI 
 
 ## Credentials and accounts
 
-Use different session and bootstrap secrets in every environment. Railway provides private database and S3 references. Keep credentials out of browser bundles, SQL logs, Git and issue threads. Only server-side variables belong in `apps/web/.env`. Do not expose a database TCP proxy to run the app.
+Use different session and bootstrap secrets in every environment. Railway provides private database and S3 references; `apps/web` uses the private `DATABASE_URL` reference and never depends on the public TCP proxy. Keep credentials out of browser bundles, SQL logs, Git and issue threads. Only server-side variables belong in `apps/web/.env`.
+
+Both PostgreSQL services declare a port `5432` TLS TCP proxy and `DATABASE_PUBLIC_URL` (`sslmode=require`) in `.railway/railway.ts` for read-only operator inspection through the `database-query` skill (`agents-sql` targets `cms-dev` and `cms-prod`, registered via local `DB_CMS_DEV` / `DB_CMS_PROD` and `DB_CMS_*_READONLY` exports). The dedicated `agent_readonly` role withholds `session`, `accounts.password_hash`, and (where `003_guest.sql` is applied) `guest_claims.secret_digest`. After migrations add tables or change credential columns—including promoting `002_portable.sql` through `004_sorting.sql` to `prod`—review the local secrets list and rerun `agents-sql secrets` and `agents-sql setup` for that target so grants stay current.
 
 The first migration with OWNER_PASSWORD provisions `paul` and a Personal workspace. Accounts store salted scrypt hashes. Provision an additional account by injecting NEW_PASSWORD privately in the selected runtime, running `pnpm --filter @cms/web admin account <username>` and clearing NEW_PASSWORD. Use the returned ID in the membership API. There is no self-service password reset. Rotating SESSION_SECRET invalidates session cookies. Before real use, choose a recovery and rotation process for operator passwords.
 
