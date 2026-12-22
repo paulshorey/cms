@@ -1848,8 +1848,28 @@ test("Account password change recovers cleanly from a post-commit session save o
     "Unsaved local draft survives post-commit session failure",
   );
 
-  // 3. Password reset commits on server, success response is interrupted, and code is retried ->
-  // UI accounts for the code having already been consumed by the interrupted reset!
+  // 3. Password reset recovery preserves requestId-bound API-key revocation across pre-commit reload & retry,
+  // clears revocation when manually changing requestId or clicking Start over, and handles post-commit interrupted code retries!
+  const viewerClient = await client("viewer");
+  const viewerKeyToRevoke = await viewerClient.call(
+    "/api-keys",
+    {
+      name: "Viewer Compromised Key",
+      scope: "read",
+      allWorkspaces: true,
+      currentPassword: password,
+    },
+    201,
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${viewerKeyToRevoke.token}` },
+      })
+    ).status,
+    200,
+  );
+
   await pReset.setViewportSize({ width: 390, height: 840 });
   await pReset.goto(origin + "/login");
   await click(pReset, "Forgot password?");
@@ -1860,10 +1880,17 @@ test("Account password change recovers cleanly from a post-commit session save o
   const viewerCode = /^Code: ([0-9a-f]{32})$/m.exec(smsMessages[0])![1];
 
   const viewerResetPass = "viewer-reset-committed-2027!";
-  let interruptResetOnce = true;
+  let resetAttemptPhase: "pre-commit-drop" | "post-commit-drop" | "live" =
+    "pre-commit-drop";
   await pReset.route("**/api/v1/password-reset/complete", async (route) => {
-    if (interruptResetOnce) {
-      interruptResetOnce = false;
+    if (resetAttemptPhase === "pre-commit-drop") {
+      resetAttemptPhase = "post-commit-drop";
+      // Drop BEFORE forwarding to the server so the transaction never commits!
+      await route.abort("connectionreset");
+      return;
+    }
+    if (resetAttemptPhase === "post-commit-drop") {
+      resetAttemptPhase = "live";
       const committed = await route.fetch();
       assert.equal(committed.status(), 200);
       await route.abort("connectionreset");
@@ -1889,14 +1916,71 @@ test("Account password change recovers cleanly from a post-commit session save o
       /password-reset response was interrupted—your new password may already be saved/i,
     )
     .waitFor();
+  // Because the first interruption occurred BEFORE commit, viewerKeyToRevoke is still active right now.
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${viewerKeyToRevoke.token}` },
+      })
+    ).status,
+    200,
+  );
 
-  // Verify only the public requestId + ambiguity marker are persisted in sessionStorage (never passwords or reset codes).
+  // Reload the page completely after the pre-commit interruption and return to Forgot password? ->
+  // verify BOTH requestId AND the "Also revoke all active API keys" choice survive reload without storing secrets!
+  await pReset.reload();
+  await click(pReset, "Forgot password?");
+  assert.equal(
+    await pReset.getByLabel("Request reference").inputValue(),
+    viewerRequestId,
+  );
+  assert.equal(
+    await pReset.getByLabel("Also revoke all active API keys").isChecked(),
+    true,
+    "pre-commit reload must preserve the user's requestId-bound API key revocation choice",
+  );
+
+  // Verify only non-secret public requestId markers are persisted in sessionStorage (never passwords or reset codes).
   const storedSessionEntries = await pReset.evaluate(() =>
     Object.entries(sessionStorage),
   );
   const storedDump = JSON.stringify(storedSessionEntries);
   assert.equal(storedDump.includes(viewerCode), false);
   assert.equal(storedDump.includes(viewerResetPass), false);
+
+  // Manually replacing Request reference clears the previous request's revocation checkbox & ambiguity!
+  await pReset
+    .getByLabel("Request reference")
+    .fill("00000000-0000-4000-8000-000000000099");
+  assert.equal(
+    await pReset.getByLabel("Also revoke all active API keys").isChecked(),
+    false,
+    "manually editing Request reference to another request must clear the previous revocation choice",
+  );
+  // Restore viewerRequestId and re-enable revocation, then submit retry (which commits on server + drops response)!
+  await pReset.getByLabel("Request reference").fill(viewerRequestId);
+  await pReset.getByLabel("Also revoke all active API keys").check();
+  await pReset.getByLabel("Reset code").fill(viewerCode);
+  await pReset
+    .getByLabel("New password", { exact: true })
+    .fill(viewerResetPass);
+  await pReset.getByLabel("Confirm new password").fill(viewerResetPass);
+  await click(pReset, "Reset password");
+
+  await pReset
+    .getByText(
+      /password-reset response was interrupted—your new password may already be saved/i,
+    )
+    .waitFor();
+  // The retry committed with revokeApiKeys: true -> viewerKeyToRevoke is immediately revoked (401)!
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${viewerKeyToRevoke.token}` },
+      })
+    ).status,
+    401,
+  );
 
   // Follow the recommended sign-in flow, encounter an unsuccessful sign-in (mistyped password), and return to recovery!
   await click(pReset, "Back to sign in");
@@ -1982,6 +2066,12 @@ test("Account password change recovers cleanly from a post-commit session save o
   assert.equal(
     await pReset.evaluate(() =>
       sessionStorage.getItem("cms-password-reset-ambiguous"),
+    ),
+    null,
+  );
+  assert.equal(
+    await pReset.evaluate(() =>
+      sessionStorage.getItem("cms-password-reset-revoke-keys"),
     ),
     null,
   );

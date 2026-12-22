@@ -36,6 +36,7 @@ import {
   commitBatch,
   archiveCopy,
   assertLiveWriteCredential,
+  withLiveWriteCredential,
   type Job,
   type SourceDocument,
   type JobKey,
@@ -215,9 +216,16 @@ export function routes(
       .update(JSON.stringify(scope))
       .digest("hex");
     const credGuard = guardFor?.(req, res);
-    await transaction(pool, (db) =>
-      register(db, job, { kind: "export", scope, digest }, credGuard),
-    );
+    await transaction(pool, async (db) => {
+      await register(db, job, { kind: "export", scope, digest }, credGuard);
+      await assertLiveWriteCredential(
+        db,
+        job.actor,
+        undefined,
+        credGuard,
+        false,
+      );
+    });
     wake();
     res.json({ id: job.id });
   });
@@ -249,8 +257,8 @@ export function routes(
       const digest = hash.digest("hex");
       const source = await storage.put(file.path, file.size);
       const credGuard = guardFor?.(req, res);
-      const inserted = await transaction(pool, (db) =>
-        register(
+      const inserted = await transaction(pool, async (db) => {
+        const ok = await register(
           db,
           job,
           {
@@ -260,8 +268,16 @@ export function routes(
             target,
           },
           credGuard,
-        ),
-      ).catch(async (error) => {
+        );
+        await assertLiveWriteCredential(
+          db,
+          job.actor,
+          undefined,
+          credGuard,
+          false,
+        );
+        return ok;
+      }).catch(async (error) => {
         // A domain error means rollback is certain. A connection loss during COMMIT does not.
         if (error instanceof Fault)
           await storage.remove(source).catch(() => {});
@@ -307,10 +323,11 @@ export function routes(
     const job = key(req, res);
     const credGuard = guardFor?.(req, res);
     res.json(
-      await transaction(pool, async (db) => {
-        await assertLiveWriteCredential(db, job.actor, undefined, credGuard);
-        return planTransfer(db, job, selections);
-      }),
+      await transaction(pool, (db) =>
+        withLiveWriteCredential(db, job.actor, undefined, credGuard, () =>
+          planTransfer(db, job, selections),
+        ),
+      ),
     );
   });
   api.post(root + "/commit", async (req, res) => {
@@ -337,10 +354,11 @@ export function routes(
   api.post(root + "/cancel", async (req, res) => {
     const job = key(req, res);
     const credGuard = guardFor?.(req, res);
-    await transaction(pool, async (db) => {
-      await assertLiveWriteCredential(db, job.actor, undefined, credGuard);
-      await retire(db, job);
-    });
+    await transaction(pool, (db) =>
+      withLiveWriteCredential(db, job.actor, undefined, credGuard, () =>
+        retire(db, job),
+      ),
+    );
     wake();
     res.json({ ok: true });
   });

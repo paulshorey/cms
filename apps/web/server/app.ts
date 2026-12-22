@@ -58,6 +58,7 @@ import {
   spaces,
   touchAccountSession,
   transaction,
+  withLiveWriteCredential,
   type ApiKeySessionGuard,
   type AuthenticatedApiKey,
   type DB,
@@ -1251,15 +1252,15 @@ export function application({
       .parse(req.body);
     const credGuard = writeCredentialGuardFor(req, res);
     res.json(
-      await transaction(pool, async (db) => {
-        await assertLiveWriteCredential(
+      await transaction(pool, (db) =>
+        withLiveWriteCredential(
           db,
           res.locals.actor,
           undefined,
           credGuard,
-        );
-        return createSpace(db, res.locals.actor, id, wsName);
-      }),
+          () => createSpace(db, res.locals.actor, id, wsName),
+        ),
+      ),
     );
   });
 
@@ -1325,8 +1326,8 @@ export function application({
           w,
           String(req.params.member),
           role,
-          (txDb) =>
-            assertLiveWriteCredential(txDb, res.locals.actor, w, credGuard),
+          (txDb, run) =>
+            withLiveWriteCredential(txDb, res.locals.actor, w, credGuard, run),
         ),
       ),
     );

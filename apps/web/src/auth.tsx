@@ -20,6 +20,7 @@ import { counts } from "./guest-panel";
 
 const resetStorageKey = "cms-password-reset-request";
 const ambiguousResetStorageKey = "cms-password-reset-ambiguous";
+const revokeKeysResetStorageKey = "cms-password-reset-revoke-keys";
 
 function readSavedResetRequest() {
   try {
@@ -48,6 +49,21 @@ function saveAmbiguousResetRequest(id: string) {
   try {
     if (id) sessionStorage.setItem(ambiguousResetStorageKey, id);
     else sessionStorage.removeItem(ambiguousResetStorageKey);
+  } catch {}
+}
+
+function readRevokeKeysResetRequest() {
+  try {
+    return sessionStorage.getItem(revokeKeysResetStorageKey) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveRevokeKeysResetRequest(id: string) {
+  try {
+    if (id) sessionStorage.setItem(revokeKeysResetStorageKey, id);
+    else sessionStorage.removeItem(revokeKeysResetStorageKey);
   } catch {}
 }
 
@@ -154,7 +170,10 @@ export function Auth({
   const [resetStep, setResetStep] = useState<"request" | "complete">(() =>
     readSavedResetRequest() ? "complete" : "request",
   );
-  const [revokeKeysOnReset, setRevokeKeysOnReset] = useState(false);
+  const [revokeKeysOnReset, setRevokeKeysOnReset] = useState(() => {
+    const saved = readSavedResetRequest();
+    return Boolean(saved && readRevokeKeysResetRequest() === saved);
+  });
   const [revokedKeysOnComplete, setRevokedKeysOnComplete] = useState(false);
   const [resetComplete, setResetComplete] = useState(false);
   const [ambiguousRequestId, setAmbiguousRequestId] = useState(() =>
@@ -206,6 +225,9 @@ export function Auth({
       const saved = readSavedResetRequest();
       setRequestId(saved);
       setAmbiguousRequestId(readAmbiguousResetRequest());
+      setRevokeKeysOnReset(
+        Boolean(saved && readRevokeKeysResetRequest() === saved),
+      );
       setResetStep(saved ? "complete" : "request");
     }
     if (
@@ -297,6 +319,7 @@ export function Auth({
       );
       saveResetRequest("");
       saveAmbiguousResetRequest("");
+      saveRevokeKeysResetRequest("");
       await quarantine(i).catch(() => {});
       await remember(i).catch(() => {});
       if (
@@ -338,6 +361,7 @@ export function Auth({
         );
         saveResetRequest(result.requestId);
         saveAmbiguousResetRequest("");
+        saveRevokeKeysResetRequest("");
         setRequestId(result.requestId);
         setAmbiguousRequestId("");
         setRevokeKeysOnReset(false);
@@ -380,6 +404,7 @@ export function Auth({
       });
       saveResetRequest("");
       saveAmbiguousResetRequest("");
+      saveRevokeKeysResetRequest("");
       setRequestId("");
       setAmbiguousRequestId("");
       setRevokedKeysOnComplete(revokeKeysOnReset);
@@ -617,11 +642,24 @@ export function Auth({
                       onChange={(e) => {
                         const next = e.target.value;
                         const trimmedNext = next.trim();
+                        const prevTrimmed = requestId.trim();
                         setRequestId(next);
                         saveResetRequest(trimmedNext);
-                        if (!trimmedNext) {
-                          saveAmbiguousResetRequest("");
-                          setAmbiguousRequestId("");
+                        if (trimmedNext !== prevTrimmed) {
+                          if (
+                            ambiguousRequestId &&
+                            ambiguousRequestId !== trimmedNext
+                          ) {
+                            saveAmbiguousResetRequest("");
+                            setAmbiguousRequestId("");
+                          }
+                          const savedRevokeId = readRevokeKeysResetRequest();
+                          if (savedRevokeId !== trimmedNext) {
+                            saveRevokeKeysResetRequest("");
+                            setRevokeKeysOnReset(false);
+                          } else if (trimmedNext) {
+                            setRevokeKeysOnReset(true);
+                          }
                         }
                       }}
                       onFocus={(e) => {
@@ -670,7 +708,14 @@ export function Auth({
                     <input
                       type="checkbox"
                       checked={revokeKeysOnReset}
-                      onChange={(e) => setRevokeKeysOnReset(e.target.checked)}
+                      onChange={(e) => {
+                        const nextChecked = e.target.checked;
+                        const trimmedId = requestId.trim();
+                        setRevokeKeysOnReset(nextChecked);
+                        saveRevokeKeysResetRequest(
+                          nextChecked && trimmedId ? trimmedId : "",
+                        );
+                      }}
                     />
                     Also revoke all active API keys
                   </label>
@@ -684,6 +729,7 @@ export function Auth({
                       onClick={() => {
                         saveResetRequest("");
                         saveAmbiguousResetRequest("");
+                        saveRevokeKeysResetRequest("");
                         setRequestId("");
                         setAmbiguousRequestId("");
                         setRevokeKeysOnReset(false);
@@ -730,6 +776,12 @@ export function Auth({
                       className="quiet"
                       disabled={waiting}
                       onClick={() => {
+                        saveResetRequest("");
+                        saveAmbiguousResetRequest("");
+                        saveRevokeKeysResetRequest("");
+                        setRequestId("");
+                        setAmbiguousRequestId("");
+                        setRevokeKeysOnReset(false);
                         setError("");
                         setResetStep("complete");
                       }}

@@ -196,34 +196,36 @@ export async function membership(
   w: string,
   account: string,
   role: "viewer" | "editor" | null,
-  afterLock?: (db: DB) => Promise<void>,
+  aroundWrite?: <T>(db: DB, run: () => Promise<T>) => Promise<T>,
 ) {
   await access(db, actor, w, "owner", true);
-  if (afterLock) await afterLock(db);
-  requireThat(actor !== account, 422, "owner_role");
-  const result = role
-    ? await db.query(
-        `INSERT INTO workspace_members(workspace_id,account_id,role,granted_by)
- SELECT $1,id,$3,$4 FROM accounts WHERE id=$2 ON CONFLICT(workspace_id,account_id) DO UPDATE
- SET role=excluded.role,granted_by=$4,granted_at=now() WHERE workspace_members.role<>excluded.role`,
-        [w, account, role, actor],
-      )
-    : await db.query(
-        "DELETE FROM workspace_members WHERE workspace_id=$1 AND account_id=$2",
-        [w, account],
-      );
-  if (role && !result.rowCount)
-    requireThat(
-      (
-        await db.query(
-          "SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND account_id=$2",
-          [w, account],
+  const apply = async () => {
+    requireThat(actor !== account, 422, "owner_role");
+    const result = role
+      ? await db.query(
+          `INSERT INTO workspace_members(workspace_id,account_id,role,granted_by)
+   SELECT $1,id,$3,$4 FROM accounts WHERE id=$2 ON CONFLICT(workspace_id,account_id) DO UPDATE
+   SET role=excluded.role,granted_by=$4,granted_at=now() WHERE workspace_members.role<>excluded.role`,
+          [w, account, role, actor],
         )
-      ).rowCount,
-    );
-  if (result.rowCount)
-    await db.query("UPDATE workspaces SET revision=revision+1 WHERE id=$1", [
-      w,
-    ]);
-  return { changed: !!result.rowCount };
+      : await db.query(
+          "DELETE FROM workspace_members WHERE workspace_id=$1 AND account_id=$2",
+          [w, account],
+        );
+    if (role && !result.rowCount)
+      requireThat(
+        (
+          await db.query(
+            "SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND account_id=$2",
+            [w, account],
+          )
+        ).rowCount,
+      );
+    if (result.rowCount)
+      await db.query("UPDATE workspaces SET revision=revision+1 WHERE id=$1", [
+        w,
+      ]);
+    return { changed: !!result.rowCount };
+  };
+  return aroundWrite ? aroundWrite(db, apply) : apply();
 }

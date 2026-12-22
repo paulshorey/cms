@@ -528,27 +528,39 @@ export async function changeAccountPassword(
       [accountId],
     );
 
-    const nowMs = Date.now();
     const policy: SessionLifetimePolicy = {
       idleTimeoutMs: options.idleTimeoutMs,
       maxAgeMs: options.maxAgeMs,
     };
     const deleted = (
-      await db.query<StoredSessionRow>(
-        "DELETE FROM session WHERE sess->>'accountId' = $1 RETURNING sid, sess, expire",
+      await db.query<StoredSessionRow & { unexpired: boolean }>(
+        `DELETE FROM session
+         WHERE sess->>'accountId' = $1
+         RETURNING sid, sess, expire, expire > clock_timestamp() AS unexpired`,
         [accountId],
       )
     ).rows;
+    const revokedApiKeys = options.revokeApiKeys
+      ? await revokeActiveKeysInTx(db, accountId)
+      : 0;
+    const dbNowMs = Number(
+      (
+        await db.query<{ dbNowMs: number }>(
+          'SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::double precision AS "dbNowMs"',
+        )
+      ).rows[0].dbNowMs,
+    );
     if (options.currentSessionId !== undefined) {
       requireThat(
         deleted.some(
           (r) =>
             r.sid === options.currentSessionId &&
+            r.unexpired &&
             isLiveAccountSessionRow(
               r,
               expectedCredentialVersion,
               expectedSessionVersion,
-              nowMs,
+              dbNowMs,
               policy,
             ),
         ),
@@ -559,17 +571,15 @@ export async function changeAccountPassword(
     const revokedSessions = deleted.filter(
       (r) =>
         r.sid !== options.currentSessionId &&
+        r.unexpired &&
         isLiveAccountSessionRow(
           r,
           expectedCredentialVersion,
           expectedSessionVersion,
-          nowMs,
+          dbNowMs,
           policy,
         ),
     ).length;
-    const revokedApiKeys = options.revokeApiKeys
-      ? await revokeActiveKeysInTx(db, accountId)
-      : 0;
 
     return {
       credentialVersion: updated.credential_version,
@@ -739,15 +749,22 @@ export async function revokeAccountSession(
         idleTimeoutMs,
         account.session_version,
         maxAgeMs,
+        true,
       );
     }
     const rows = (
       await db.query<StoredSessionRow>(
-        "SELECT sid, sess, expire FROM session WHERE sess->>'accountId' = $1 AND expire > now()",
+        "SELECT sid, sess, expire FROM session WHERE sess->>'accountId' = $1 AND expire > clock_timestamp()",
         [accountId],
       )
     ).rows;
-    const nowMs = Date.now();
+    const nowMs = Number(
+      (
+        await db.query<{ dbNowMs: number }>(
+          'SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::double precision AS "dbNowMs"',
+        )
+      ).rows[0].dbNowMs,
+    );
     const policy: SessionLifetimePolicy = { idleTimeoutMs, maxAgeMs };
     const match = rows.find(
       (r) =>
@@ -765,6 +782,18 @@ export async function revokeAccountSession(
       "DELETE FROM session WHERE sid = $1 AND sess->>'accountId' = $2",
       [match.sid, accountId],
     );
+    if (currentSessionId) {
+      await assertLiveAccountSession(
+        db,
+        accountId,
+        currentSessionId,
+        account.credential_version,
+        idleTimeoutMs,
+        account.session_version,
+        maxAgeMs,
+        false,
+      );
+    }
     return { revoked: (deleted.rowCount ?? 0) > 0 };
   });
 }
@@ -793,26 +822,35 @@ export async function revokeOtherAccountSessions(
     ).rows[0];
     requireThat(updated, 401, "unauthenticated");
 
-    const nowMs = Date.now();
     const policy: SessionLifetimePolicy = {
       idleTimeoutMs,
       maxAgeMs: options.maxAgeMs,
     };
     const deleted = (
-      await db.query<StoredSessionRow>(
-        "DELETE FROM session WHERE sess->>'accountId' = $1 RETURNING sid, sess, expire",
+      await db.query<StoredSessionRow & { unexpired: boolean }>(
+        `DELETE FROM session
+         WHERE sess->>'accountId' = $1
+         RETURNING sid, sess, expire, expire > clock_timestamp() AS unexpired`,
         [accountId],
       )
     ).rows;
+    const dbNowMs = Number(
+      (
+        await db.query<{ dbNowMs: number }>(
+          'SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::double precision AS "dbNowMs"',
+        )
+      ).rows[0].dbNowMs,
+    );
     requireThat(
       deleted.some(
         (r) =>
           r.sid === currentSessionId &&
+          r.unexpired &&
           isLiveAccountSessionRow(
             r,
             expectedCredentialVersion,
             expectedSessionVersion,
-            nowMs,
+            dbNowMs,
             policy,
           ),
       ),
@@ -822,11 +860,12 @@ export async function revokeOtherAccountSessions(
     const revokedCount = deleted.filter(
       (r) =>
         r.sid !== currentSessionId &&
+        r.unexpired &&
         isLiveAccountSessionRow(
           r,
           expectedCredentialVersion,
           expectedSessionVersion,
-          nowMs,
+          dbNowMs,
           policy,
         ),
     ).length;

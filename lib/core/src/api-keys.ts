@@ -239,6 +239,19 @@ export async function assertLiveWriteCredential(
   }
 }
 
+export async function withLiveWriteCredential<T>(
+  db: DB,
+  actorId: string,
+  workspaceId: string | undefined,
+  guard: WriteCredentialGuard | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  await assertLiveWriteCredential(db, actorId, workspaceId, guard, true);
+  const result = await run();
+  await assertLiveWriteCredential(db, actorId, workspaceId, guard, false);
+  return result;
+}
+
 async function lockVerifiedAccount(
   db: DB,
   accountId: string,
@@ -269,8 +282,33 @@ async function lockVerifiedAccount(
       sessionGuard.idleTimeoutMs,
       account.session_version,
       sessionGuard.maxAgeMs,
+      true,
     );
   }
+  return account;
+}
+
+async function withVerifiedAccount<T>(
+  db: DB,
+  accountId: string,
+  sessionGuard: ApiKeySessionGuard | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  const account = await lockVerifiedAccount(db, accountId, sessionGuard);
+  const result = await run();
+  if (sessionGuard?.currentSessionId) {
+    await assertLiveAccountSession(
+      db,
+      accountId,
+      sessionGuard.currentSessionId,
+      account.credential_version,
+      sessionGuard.idleTimeoutMs,
+      account.session_version,
+      sessionGuard.maxAgeMs,
+      false,
+    );
+  }
+  return result;
 }
 
 export async function createApiKey(
@@ -297,19 +335,20 @@ export async function createApiKey(
   }
 
   const { keyPrefix, token, tokenHash } = generateToken(rootItemId !== null);
-  const key = await transaction(pool, async (db) => {
-    await lockVerifiedAccount(db, accountId, sessionGuard);
-    return insertVerifiedApiKey(db, accountId, {
-      name,
-      scope: input.scope,
-      allWorkspaces: input.allWorkspaces,
-      workspaceIds: uniqueWorkspaces,
-      rootItemId,
-      expiresAt,
-      keyPrefix,
-      tokenHash,
-    });
-  });
+  const key = await transaction(pool, (db) =>
+    withVerifiedAccount(db, accountId, sessionGuard, () =>
+      insertVerifiedApiKey(db, accountId, {
+        name,
+        scope: input.scope,
+        allWorkspaces: input.allWorkspaces,
+        workspaceIds: uniqueWorkspaces,
+        rootItemId,
+        expiresAt,
+        keyPrefix,
+        tokenHash,
+      }),
+    ),
+  );
 
   return { key, token };
 }
@@ -325,84 +364,87 @@ export async function rotateApiKey(
 ): Promise<{ key: ApiKeySummary; token: string; revokedKeyId: string }> {
   if (options.expiresAt !== undefined) validateFutureExpiry(options.expiresAt);
 
-  const { key, token } = await transaction(pool, async (db) => {
-    await lockVerifiedAccount(db, accountId, options.sessionGuard);
-    const existing = (
-      await db.query<{
-        id: string;
-        name: string;
-        scope: ApiKeyScope;
-        allWorkspaces: boolean;
-        rootItemId: string | null;
-        createdAt: string;
-        expiresAt: string | null;
-        revokedAt: string | null;
-      }>(
-        `SELECT id, name, scope, all_workspaces "allWorkspaces", root_item_id "rootItemId",
-           created_at "createdAt", expires_at "expiresAt", revoked_at "revokedAt"
-         FROM api_keys
-         WHERE id=$1 AND account_id=$2
-         FOR NO KEY UPDATE`,
-        [keyId, accountId],
-      )
-    ).rows[0];
-    requireThat(existing);
-    requireThat(!existing.revokedAt, 409, "key_already_revoked");
+  const { key, token } = await transaction(pool, (db) =>
+    withVerifiedAccount(db, accountId, options.sessionGuard, async () => {
+      const existing = (
+        await db.query<{
+          id: string;
+          name: string;
+          scope: ApiKeyScope;
+          allWorkspaces: boolean;
+          rootItemId: string | null;
+          createdAt: string;
+          expiresAt: string | null;
+          revokedAt: string | null;
+        }>(
+          `SELECT id, name, scope, all_workspaces "allWorkspaces", root_item_id "rootItemId",
+             created_at "createdAt", expires_at "expiresAt", revoked_at "revokedAt"
+           FROM api_keys
+           WHERE id=$1 AND account_id=$2
+           FOR NO KEY UPDATE`,
+          [keyId, accountId],
+        )
+      ).rows[0];
+      requireThat(existing);
+      requireThat(!existing.revokedAt, 409, "key_already_revoked");
 
-    const {
-      keyPrefix,
-      token: nextToken,
-      tokenHash,
-    } = generateToken(existing.rootItemId !== null);
-
-    const workspaceIds = existing.allWorkspaces
-      ? []
-      : (
-          await db.query<{ workspace_id: string }>(
-            "SELECT workspace_id FROM api_key_workspaces WHERE api_key_id=$1 ORDER BY workspace_id",
-            [keyId],
-          )
-        ).rows.map((r) => r.workspace_id);
-
-    let nextExpiresAt: string | null;
-    if (options.expiresAt !== undefined) {
-      nextExpiresAt = options.expiresAt;
-    } else if (existing.expiresAt) {
-      const durationMs = Math.max(
-        86_400_000,
-        Date.parse(existing.expiresAt) - Date.parse(existing.createdAt),
-      );
-      nextExpiresAt = new Date(Date.now() + durationMs).toISOString();
-    } else {
-      nextExpiresAt = null;
-    }
-
-    await db.query("UPDATE api_keys SET revoked_at=now() WHERE id=$1", [keyId]);
-
-    let summary: ApiKeySummary;
-    try {
-      summary = await insertVerifiedApiKey(db, accountId, {
-        name: existing.name,
-        scope: existing.scope,
-        allWorkspaces: existing.allWorkspaces,
-        workspaceIds,
-        rootItemId: existing.rootItemId,
-        expiresAt: nextExpiresAt,
+      const {
         keyPrefix,
+        token: nextToken,
         tokenHash,
-      });
-    } catch (err) {
-      if (
-        err instanceof Fault &&
-        ((err.status === 404 && err.code === "unavailable") ||
-          (err.status === 403 && err.code === "forbidden"))
-      ) {
-        throw new Fault(409, "scope_unavailable");
+      } = generateToken(existing.rootItemId !== null);
+
+      const workspaceIds = existing.allWorkspaces
+        ? []
+        : (
+            await db.query<{ workspace_id: string }>(
+              "SELECT workspace_id FROM api_key_workspaces WHERE api_key_id=$1 ORDER BY workspace_id",
+              [keyId],
+            )
+          ).rows.map((r) => r.workspace_id);
+
+      let nextExpiresAt: string | null;
+      if (options.expiresAt !== undefined) {
+        nextExpiresAt = options.expiresAt;
+      } else if (existing.expiresAt) {
+        const durationMs = Math.max(
+          86_400_000,
+          Date.parse(existing.expiresAt) - Date.parse(existing.createdAt),
+        );
+        nextExpiresAt = new Date(Date.now() + durationMs).toISOString();
+      } else {
+        nextExpiresAt = null;
       }
-      throw err;
-    }
-    return { key: summary, token: nextToken };
-  });
+
+      await db.query("UPDATE api_keys SET revoked_at=now() WHERE id=$1", [
+        keyId,
+      ]);
+
+      let summary: ApiKeySummary;
+      try {
+        summary = await insertVerifiedApiKey(db, accountId, {
+          name: existing.name,
+          scope: existing.scope,
+          allWorkspaces: existing.allWorkspaces,
+          workspaceIds,
+          rootItemId: existing.rootItemId,
+          expiresAt: nextExpiresAt,
+          keyPrefix,
+          tokenHash,
+        });
+      } catch (err) {
+        if (
+          err instanceof Fault &&
+          ((err.status === 404 && err.code === "unavailable") ||
+            (err.status === 403 && err.code === "forbidden"))
+        ) {
+          throw new Fault(409, "scope_unavailable");
+        }
+        throw err;
+      }
+      return { key: summary, token: nextToken };
+    }),
+  );
 
   return { key, token, revokedKeyId: keyId };
 }
@@ -513,23 +555,24 @@ export async function revokeApiKey(
   keyId: string,
   sessionGuard?: ApiKeySessionGuard,
 ) {
-  return transaction(pool, async (db) => {
-    await lockVerifiedAccount(db, accountId, sessionGuard);
-    const existing = (
-      await db.query<{ revoked_at: string | null }>(
-        "SELECT revoked_at FROM api_keys WHERE id=$1 AND account_id=$2 FOR NO KEY UPDATE",
-        [keyId, accountId],
-      )
-    ).rows[0];
-    requireThat(existing);
-    if (!existing.revoked_at) {
-      await db.query("UPDATE api_keys SET revoked_at=now() WHERE id=$1", [
-        keyId,
-      ]);
-      return { revoked: true };
-    }
-    return { revoked: false };
-  });
+  return transaction(pool, (db) =>
+    withVerifiedAccount(db, accountId, sessionGuard, async () => {
+      const existing = (
+        await db.query<{ revoked_at: string | null }>(
+          "SELECT revoked_at FROM api_keys WHERE id=$1 AND account_id=$2 FOR NO KEY UPDATE",
+          [keyId, accountId],
+        )
+      ).rows[0];
+      requireThat(existing);
+      if (!existing.revoked_at) {
+        await db.query("UPDATE api_keys SET revoked_at=now() WHERE id=$1", [
+          keyId,
+        ]);
+        return { revoked: true };
+      }
+      return { revoked: false };
+    }),
+  );
 }
 
 export async function revokeAllApiKeys(
@@ -537,11 +580,12 @@ export async function revokeAllApiKeys(
   accountId: string,
   sessionGuard?: ApiKeySessionGuard,
 ) {
-  return transaction(pool, async (db) => {
-    await lockVerifiedAccount(db, accountId, sessionGuard);
-    const revokedCount = await revokeActiveKeysInTx(db, accountId);
-    return { revokedCount };
-  });
+  return transaction(pool, (db) =>
+    withVerifiedAccount(db, accountId, sessionGuard, async () => {
+      const revokedCount = await revokeActiveKeysInTx(db, accountId);
+      return { revokedCount };
+    }),
+  );
 }
 
 export async function authenticateApiKey(

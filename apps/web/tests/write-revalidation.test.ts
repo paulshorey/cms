@@ -1622,3 +1622,388 @@ test("credentials that pass initial workspace-lock authorization but expire agai
     1,
   );
 });
+
+test("administrative writes (key rotation, key creation, membership change, and workspace creation) recheck browser session deadlines before commit after passing initial lock authorization", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const other = await client("other");
+  const w = paul.w;
+
+  const loginExpiringSession = async () => {
+    const loginRes = await fetch(`${origin}/api/v1/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({ username: "paul", password }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0];
+    const sid = (
+      await db.query<{ sid: string }>(
+        "SELECT sid FROM session WHERE sess->>'accountId' = $1 ORDER BY (sess->>'createdAt') DESC LIMIT 1",
+        [paul.actor],
+      )
+    ).rows[0].sid;
+    return {
+      cookie,
+      sid,
+      armDeadlineMs: async (ms: number) => {
+        const nearCreatedAt = new Date(
+          Date.now() - 30 * 86_400_000 + ms,
+        ).toISOString();
+        await db.query(
+          `UPDATE session
+           SET sess = jsonb_set(sess::jsonb, '{createdAt}', to_jsonb($2::text))::json
+           WHERE sid = $1`,
+          [sid, nearCreatedAt],
+        );
+      },
+    };
+  };
+
+  // --- 1. API key rotation passes lockVerifiedAccount, blocks on api_keys FOR SHARE held by an active content reader/writer, and rolls back when session expires before commit ---
+  const origKey = await paul.call(
+    "/api-keys",
+    {
+      name: "Admin Rotation Guard Key",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      currentPassword: password,
+    },
+    201,
+  );
+  const keyCountBefore = (
+    await db.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM api_keys WHERE account_id = $1",
+      [paul.actor],
+    )
+  ).rows[0].n;
+
+  const keyShareLocker = await db.connect();
+  await keyShareLocker.query("BEGIN");
+  await keyShareLocker.query(
+    "SELECT id FROM api_keys WHERE id = $1 FOR SHARE",
+    [origKey.key.id],
+  );
+  const keySharePid = (
+    await keyShareLocker.query<{ pid: number }>(
+      "SELECT pg_backend_pid() AS pid",
+    )
+  ).rows[0].pid;
+
+  const sessRotate = await loginExpiringSession();
+  await sessRotate.armDeadlineMs(650);
+
+  let pendingRotate!: Promise<Response>;
+  try {
+    pendingRotate = fetch(
+      `${origin}/api/v1/api-keys/${origKey.key.id}/rotate`,
+      {
+        method: "POST",
+        headers: {
+          cookie: sessRotate.cookie,
+          "Content-Type": "application/json",
+          "X-CMS": "1",
+          "X-Expected-Account-Id": paul.actor,
+        },
+        body: JSON.stringify({ currentPassword: password }),
+      },
+    );
+    for (let i = 0; i < 150; i++) {
+      const waiting = await db.query(
+        "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        [keySharePid],
+      );
+      if (waiting.rowCount && waiting.rowCount > 0) break;
+      if (i === 149)
+        throw new Error(
+          "Timed out waiting for rotateApiKey to block on api_keys FOR SHARE",
+        );
+      await wait(15);
+    }
+    await wait(750);
+  } finally {
+    await keyShareLocker.query("COMMIT").catch(() => {});
+    keyShareLocker.release();
+  }
+
+  const rotateRes = await pendingRotate;
+  assert.equal(rotateRes.status, 401);
+  assert.equal(
+    ((await rotateRes.json()) as { code: string }).code,
+    "unauthenticated",
+  );
+  // Original key remains unrevoked and usable, and no replacement row was committed!
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${origKey.token}` },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM api_keys WHERE account_id = $1",
+        [paul.actor],
+      )
+    ).rows[0].n,
+    keyCountBefore,
+  );
+
+  // Authorized retry from paul's active session succeeds once, and a second retry against origKey returns 409 key_already_revoked!
+  const rotatedOk = await paul.call(
+    `/api-keys/${origKey.key.id}/rotate`,
+    { currentPassword: password },
+    201,
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${origKey.token}` },
+      })
+    ).status,
+    401,
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${rotatedOk.token}` },
+      })
+    ).status,
+    200,
+  );
+  const secondRotateErr = await paul.call(
+    `/api-keys/${origKey.key.id}/rotate`,
+    { currentPassword: password },
+    409,
+  );
+  assert.equal(secondRotateErr.code, "key_already_revoked");
+
+  // --- 2. API key creation passes lockVerifiedAccount, blocks on workspaces FOR UPDATE (FK check on api_key_workspaces), and rolls back on session expiry ---
+  const keyCountBeforeCreate = (
+    await db.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM api_keys WHERE account_id = $1",
+      [paul.actor],
+    )
+  ).rows[0].n;
+  const wsFullLocker = await db.connect();
+  await wsFullLocker.query("BEGIN");
+  await wsFullLocker.query(
+    "SELECT id FROM workspaces WHERE id = $1 FOR UPDATE",
+    [w],
+  );
+  const wsFullPid = (
+    await wsFullLocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+  ).rows[0].pid;
+
+  const sessCreate = await loginExpiringSession();
+  await sessCreate.armDeadlineMs(650);
+
+  let pendingCreateKey!: Promise<Response>;
+  try {
+    pendingCreateKey = fetch(`${origin}/api/v1/api-keys`, {
+      method: "POST",
+      headers: {
+        cookie: sessCreate.cookie,
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": paul.actor,
+      },
+      body: JSON.stringify({
+        name: "Rolled Back Expired Session Key",
+        scope: "read",
+        allWorkspaces: false,
+        workspaceIds: [w],
+        currentPassword: password,
+      }),
+    });
+    for (let i = 0; i < 150; i++) {
+      const waiting = await db.query(
+        "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        [wsFullPid],
+      );
+      if (waiting.rowCount && waiting.rowCount > 0) break;
+      if (i === 149)
+        throw new Error(
+          "Timed out waiting for createApiKey to block on workspaces FOR UPDATE FK check",
+        );
+      await wait(15);
+    }
+    await wait(750);
+  } finally {
+    await wsFullLocker.query("COMMIT").catch(() => {});
+    wsFullLocker.release();
+  }
+
+  const createKeyRes = await pendingCreateKey;
+  assert.equal(createKeyRes.status, 401);
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM api_keys WHERE account_id = $1",
+        [paul.actor],
+      )
+    ).rows[0].n,
+    keyCountBeforeCreate,
+  );
+
+  // --- 3. Membership change passes workspaces lock + initial credential check, blocks on workspace_members row lock, and rolls back grant + workspace revision on session expiry ---
+  await paul.call(
+    `${paul.path}/members/${other.actor}`,
+    { role: "viewer" },
+    200,
+    "PUT",
+  );
+  const revBeforeMember = (
+    await db.query<{ revision: string }>(
+      "SELECT revision FROM workspaces WHERE id = $1",
+      [w],
+    )
+  ).rows[0].revision;
+
+  const memberRowLocker = await db.connect();
+  await memberRowLocker.query("BEGIN");
+  await memberRowLocker.query(
+    "SELECT role FROM workspace_members WHERE workspace_id = $1 AND account_id = $2 FOR NO KEY UPDATE",
+    [w, other.actor],
+  );
+  const memberRowPid = (
+    await memberRowLocker.query<{ pid: number }>(
+      "SELECT pg_backend_pid() AS pid",
+    )
+  ).rows[0].pid;
+
+  const sessMember = await loginExpiringSession();
+  await sessMember.armDeadlineMs(650);
+
+  let pendingMember!: Promise<Response>;
+  try {
+    pendingMember = fetch(
+      `${origin}/api/v1/workspaces/${w}/members/${other.actor}`,
+      {
+        method: "PUT",
+        headers: {
+          cookie: sessMember.cookie,
+          "Content-Type": "application/json",
+          "X-CMS": "1",
+          "X-Expected-Account-Id": paul.actor,
+        },
+        body: JSON.stringify({ role: "editor" }),
+      },
+    );
+    for (let i = 0; i < 150; i++) {
+      const waiting = await db.query(
+        "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        [memberRowPid],
+      );
+      if (waiting.rowCount && waiting.rowCount > 0) break;
+      if (i === 149)
+        throw new Error(
+          "Timed out waiting for membership() to block on workspace_members row lock",
+        );
+      await wait(15);
+    }
+    await wait(750);
+  } finally {
+    await memberRowLocker.query("COMMIT").catch(() => {});
+    memberRowLocker.release();
+  }
+
+  const memberRes = await pendingMember;
+  assert.equal(memberRes.status, 401);
+  assert.equal(
+    (
+      await db.query<{ role: string }>(
+        "SELECT role FROM workspace_members WHERE workspace_id = $1 AND account_id = $2",
+        [w, other.actor],
+      )
+    ).rows[0].role,
+    "viewer",
+  );
+  assert.equal(
+    (
+      await db.query<{ revision: string }>(
+        "SELECT revision FROM workspaces WHERE id = $1",
+        [w],
+      )
+    ).rows[0].revision,
+    revBeforeMember,
+  );
+
+  // Authorized retry upgrades other to editor and advances revision once.
+  await paul.call(
+    `${paul.path}/members/${other.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  assert.equal(
+    (
+      await db.query<{ role: string }>(
+        "SELECT role FROM workspace_members WHERE workspace_id = $1 AND account_id = $2",
+        [w, other.actor],
+      )
+    ).rows[0].role,
+    "editor",
+  );
+
+  // --- 4. Workspace creation passes initial credential check, blocks on uncommitted PK conflict, and rolls back when session expires before commit ---
+  const newSpaceId = randomUUID();
+  const spacePkLocker = await db.connect();
+  await spacePkLocker.query("BEGIN");
+  await spacePkLocker.query(
+    "INSERT INTO workspaces(id, owner_id, name) VALUES ($1, $2, 'Uncommitted Blocker')",
+    [newSpaceId, paul.actor],
+  );
+  const spacePkPid = (
+    await spacePkLocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+  ).rows[0].pid;
+
+  const sessSpace = await loginExpiringSession();
+  await sessSpace.armDeadlineMs(650);
+
+  let pendingSpace!: Promise<Response>;
+  try {
+    pendingSpace = fetch(`${origin}/api/v1/workspaces`, {
+      method: "POST",
+      headers: {
+        cookie: sessSpace.cookie,
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": paul.actor,
+      },
+      body: JSON.stringify({ id: newSpaceId, name: "Guarded Workspace" }),
+    });
+    for (let i = 0; i < 150; i++) {
+      const waiting = await db.query(
+        "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        [spacePkPid],
+      );
+      if (waiting.rowCount && waiting.rowCount > 0) break;
+      if (i === 149)
+        throw new Error(
+          "Timed out waiting for createSpace to block on uncommitted PK insert",
+        );
+      await wait(15);
+    }
+    await wait(750);
+  } finally {
+    await spacePkLocker.query("ROLLBACK").catch(() => {});
+    spacePkLocker.release();
+  }
+
+  const spaceRes = await pendingSpace;
+  assert.equal(spaceRes.status, 401);
+  assert.equal(
+    (await db.query("SELECT 1 FROM workspaces WHERE id = $1", [newSpaceId]))
+      .rowCount,
+    0,
+  );
+  const createdSpace = (await paul.call("/workspaces", {
+    id: newSpaceId,
+    name: "Guarded Workspace",
+  })) as { id: string; name: string };
+  assert.equal(createdSpace.id, newSpaceId);
+});
