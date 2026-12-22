@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type pg from "pg";
 import { access, requireThat, transaction, type DB } from "./db.ts";
+import { assertLiveAccountSession } from "./auth.ts";
 import { active, fileColumns } from "./read.ts";
 import {
   label,
@@ -144,10 +145,46 @@ async function insertVerifiedApiKey(
   return { ...row, workspaces, rootItemLabel };
 }
 
+export type ApiKeySessionGuard = {
+  expectedCredentialVersion: number;
+  currentSessionId?: string;
+  idleTimeoutMs?: number;
+};
+
+async function lockVerifiedAccount(
+  db: DB,
+  accountId: string,
+  sessionGuard?: ApiKeySessionGuard,
+) {
+  const account = (
+    await db.query<{ credential_version: number }>(
+      "SELECT credential_version FROM accounts WHERE id=$1 FOR UPDATE",
+      [accountId],
+    )
+  ).rows[0];
+  requireThat(
+    account &&
+      (sessionGuard === undefined ||
+        account.credential_version === sessionGuard.expectedCredentialVersion),
+    401,
+    "unauthenticated",
+  );
+  if (sessionGuard?.currentSessionId) {
+    await assertLiveAccountSession(
+      db,
+      accountId,
+      sessionGuard.currentSessionId,
+      account.credential_version,
+      sessionGuard.idleTimeoutMs,
+    );
+  }
+}
+
 export async function createApiKey(
   pool: pg.Pool,
   accountId: string,
   input: CreateApiKeyInput,
+  sessionGuard?: ApiKeySessionGuard,
 ): Promise<{ key: ApiKeySummary; token: string }> {
   const name = input.name.trim();
   const expiresAt = input.expiresAt ?? null;
@@ -168,9 +205,7 @@ export async function createApiKey(
 
   const { keyPrefix, token, tokenHash } = generateToken();
   const key = await transaction(pool, async (db) => {
-    await db.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [
-      accountId,
-    ]);
+    await lockVerifiedAccount(db, accountId, sessionGuard);
     return insertVerifiedApiKey(db, accountId, {
       name,
       scope: input.scope,
@@ -190,15 +225,16 @@ export async function rotateApiKey(
   pool: pg.Pool,
   accountId: string,
   keyId: string,
-  options: { expiresAt?: string | null } = {},
+  options: {
+    expiresAt?: string | null;
+    sessionGuard?: ApiKeySessionGuard;
+  } = {},
 ): Promise<{ key: ApiKeySummary; token: string; revokedKeyId: string }> {
   if (options.expiresAt !== undefined) validateFutureExpiry(options.expiresAt);
 
   const { keyPrefix, token, tokenHash } = generateToken();
   const key = await transaction(pool, async (db) => {
-    await db.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [
-      accountId,
-    ]);
+    await lockVerifiedAccount(db, accountId, options.sessionGuard);
     const existing = (
       await db.query<{
         id: string;

@@ -13,6 +13,12 @@ export const LOGIN_IP_GLOBAL_LIMIT = 25;
 
 export type LoginThrottleScope = "account" | "invite";
 
+export type LoginAttemptReservation = {
+  attemptId: string;
+  subjectKey: string;
+  safeIp: string;
+};
+
 export function sessionSummaryKey(sid: string) {
   return createHash("sha256").update(sid).digest("hex").slice(0, 16);
 }
@@ -68,88 +74,114 @@ function normalizeThrottleInputs(
   };
 }
 
-export async function checkLoginThrottle(
+export async function reserveLoginAttempt(
   pool: pg.Pool,
   subject: string,
   ip: string,
   scope: LoginThrottleScope = "account",
-): Promise<{ allowed: true } | { allowed: false; retryAfterSeconds: number }> {
+): Promise<
+  | { allowed: true; reservation: LoginAttemptReservation }
+  | { allowed: false; retryAfterSeconds: number }
+> {
   const { subjectKey, safeIp } = normalizeThrottleInputs(subject, ip, scope);
+  return transaction(pool, async (db) => {
+    // Acquire deterministic ascending advisory locks so concurrent admission
+    // checks across connections and service instances serialize without holding
+    // database locks during scrypt verification.
+    await db.query(
+      `SELECT pg_advisory_xact_lock(18421, k)
+       FROM (
+         SELECT DISTINCT k
+         FROM unnest(
+           CASE WHEN $1 = ''
+             THEN ARRAY[hashtext('ip:' || $2)]
+             ELSE ARRAY[hashtext('subj:' || $1), hashtext('ip:' || $2)]
+           END
+         ) AS t(k)
+         ORDER BY k
+       ) locks`,
+      [subjectKey, safeIp],
+    );
+    await db.query(
+      "DELETE FROM login_attempts WHERE attempted_at <= now() - interval '15 minutes'",
+    );
+    const row = (
+      await db.query<{
+        pair_count: number;
+        pair_oldest: string | null;
+        subject_count: number;
+        subject_oldest: string | null;
+        ip_count: number;
+        ip_oldest: string | null;
+        db_now: string;
+      }>(
+        `SELECT
+           count(*) FILTER (WHERE $1 <> '' AND subject_lower = $1 AND ip = $2)::int AS pair_count,
+           min(attempted_at) FILTER (WHERE $1 <> '' AND subject_lower = $1 AND ip = $2) AS pair_oldest,
+           count(*) FILTER (WHERE $1 <> '' AND subject_lower = $1)::int AS subject_count,
+           min(attempted_at) FILTER (WHERE $1 <> '' AND subject_lower = $1) AS subject_oldest,
+           count(*) FILTER (WHERE ip = $2)::int AS ip_count,
+           min(attempted_at) FILTER (WHERE ip = $2) AS ip_oldest,
+           now() AS db_now
+         FROM login_attempts
+         WHERE (($1 <> '' AND subject_lower = $1) OR ip = $2)
+           AND attempted_at > now() - interval '15 minutes'`,
+        [subjectKey, safeIp],
+      )
+    ).rows[0];
+
+    const nowMs = Date.parse(row.db_now);
+    const windowMs = LOGIN_THROTTLE_WINDOW_SECONDS * 1000;
+    let retrySeconds = 0;
+    const consider = (count: number, limit: number, oldest: string | null) => {
+      if (count >= limit && oldest) {
+        const remaining = Math.ceil(
+          (Date.parse(oldest) + windowMs - nowMs) / 1000,
+        );
+        retrySeconds = Math.max(retrySeconds, Math.max(1, remaining));
+      }
+    };
+    consider(row.pair_count, LOGIN_SUBJECT_IP_LIMIT, row.pair_oldest);
+    consider(row.subject_count, LOGIN_SUBJECT_GLOBAL_LIMIT, row.subject_oldest);
+    consider(row.ip_count, LOGIN_IP_GLOBAL_LIMIT, row.ip_oldest);
+
+    if (retrySeconds > 0) {
+      return { allowed: false, retryAfterSeconds: retrySeconds };
+    }
+    const inserted = (
+      await db.query<{ id: string }>(
+        "INSERT INTO login_attempts(subject_lower, ip) VALUES($1, $2) RETURNING id::text",
+        [subjectKey, safeIp],
+      )
+    ).rows[0];
+    return {
+      allowed: true,
+      reservation: { attemptId: inserted.id, subjectKey, safeIp },
+    };
+  });
+}
+
+export async function completeLoginAttempt(
+  pool: pg.Pool,
+  reservation: LoginAttemptReservation,
+  outcome: "success" | "failed" | "aborted",
+) {
+  if (outcome === "failed") return;
+  if (outcome === "aborted") {
+    await pool
+      .query("DELETE FROM login_attempts WHERE id = $1::bigint", [
+        reservation.attemptId,
+      ])
+      .catch(() => {});
+    return;
+  }
   await pool
     .query(
-      "DELETE FROM login_attempts WHERE attempted_at <= now() - interval '15 minutes'",
+      `DELETE FROM login_attempts
+       WHERE id = $1::bigint
+          OR ($2 <> '' AND subject_lower = $2 AND ip = $3 AND id < $1::bigint)`,
+      [reservation.attemptId, reservation.subjectKey, reservation.safeIp],
     )
-    .catch(() => {});
-  const row = (
-    await pool.query<{
-      pair_count: number;
-      pair_oldest: string | null;
-      subject_count: number;
-      subject_oldest: string | null;
-      ip_count: number;
-      ip_oldest: string | null;
-    }>(
-      `SELECT
-         count(*) FILTER (WHERE $1 <> '' AND subject_lower = $1 AND ip = $2)::int AS pair_count,
-         min(attempted_at) FILTER (WHERE $1 <> '' AND subject_lower = $1 AND ip = $2) AS pair_oldest,
-         count(*) FILTER (WHERE $1 <> '' AND subject_lower = $1)::int AS subject_count,
-         min(attempted_at) FILTER (WHERE $1 <> '' AND subject_lower = $1) AS subject_oldest,
-         count(*) FILTER (WHERE ip = $2)::int AS ip_count,
-         min(attempted_at) FILTER (WHERE ip = $2) AS ip_oldest
-       FROM login_attempts
-       WHERE (($1 <> '' AND subject_lower = $1) OR ip = $2)
-         AND attempted_at > now() - interval '15 minutes'`,
-      [subjectKey, safeIp],
-    )
-  ).rows[0];
-
-  const nowMs = Date.now();
-  const windowMs = LOGIN_THROTTLE_WINDOW_SECONDS * 1000;
-  let retrySeconds = 0;
-  const consider = (count: number, limit: number, oldest: string | null) => {
-    if (count >= limit && oldest) {
-      const remaining = Math.ceil(
-        (Date.parse(oldest) + windowMs - nowMs) / 1000,
-      );
-      retrySeconds = Math.max(retrySeconds, Math.max(1, remaining));
-    }
-  };
-  consider(row.pair_count, LOGIN_SUBJECT_IP_LIMIT, row.pair_oldest);
-  consider(row.subject_count, LOGIN_SUBJECT_GLOBAL_LIMIT, row.subject_oldest);
-  consider(row.ip_count, LOGIN_IP_GLOBAL_LIMIT, row.ip_oldest);
-
-  if (retrySeconds > 0) {
-    return { allowed: false, retryAfterSeconds: retrySeconds };
-  }
-  return { allowed: true };
-}
-
-export async function recordFailedLoginAttempt(
-  pool: pg.Pool,
-  subject: string,
-  ip: string,
-  scope: LoginThrottleScope = "account",
-) {
-  const { subjectKey, safeIp } = normalizeThrottleInputs(subject, ip, scope);
-  await pool.query(
-    "INSERT INTO login_attempts(subject_lower, ip) VALUES($1, $2)",
-    [subjectKey, safeIp],
-  );
-}
-
-export async function clearLoginAttemptsForPair(
-  pool: pg.Pool,
-  subject: string,
-  ip: string,
-  scope: LoginThrottleScope = "account",
-) {
-  const { subjectKey, safeIp } = normalizeThrottleInputs(subject, ip, scope);
-  if (!subjectKey) return;
-  await pool
-    .query("DELETE FROM login_attempts WHERE subject_lower = $1 AND ip = $2", [
-      subjectKey,
-      safeIp,
-    ])
     .catch(() => {});
 }
 
@@ -314,12 +346,39 @@ function isLiveAccountSessionRow(
   return true;
 }
 
+export async function assertLiveAccountSession(
+  db: Pick<pg.PoolClient, "query">,
+  accountId: string,
+  sessionId: string,
+  expectedCredentialVersion: number,
+  idleTimeoutMs?: number,
+) {
+  const row = (
+    await db.query<StoredSessionRow>(
+      "SELECT sid, sess, expire FROM session WHERE sid = $1 AND sess->>'accountId' = $2",
+      [sessionId, accountId],
+    )
+  ).rows[0];
+  requireThat(
+    row &&
+      isLiveAccountSessionRow(
+        row,
+        expectedCredentialVersion,
+        Date.now(),
+        idleTimeoutMs,
+      ),
+    401,
+    "unauthenticated",
+  );
+}
+
 // Deletes ALL existing session rows for the account (caller regenerates the
 // current browser session so even a previously copied cookie for this browser
 // is invalidated) while counting only live other sessions in revokedSessions.
 export async function changeAccountPassword(
   pool: pg.Pool,
   accountId: string,
+  expectedCredentialVersion: number,
   hashPassword: () => Promise<string>,
   options: {
     currentSessionId?: string;
@@ -332,14 +391,13 @@ export async function changeAccountPassword(
     const updated = (
       await db.query<{ credential_version: number }>(
         `UPDATE accounts
-         SET password_hash = $2, credential_version = credential_version + 1
-         WHERE id = $1
+         SET password_hash = $3, credential_version = credential_version + 1
+         WHERE id = $1 AND credential_version = $2
          RETURNING credential_version`,
-        [accountId, newHash],
+        [accountId, expectedCredentialVersion, newHash],
       )
     ).rows[0];
     requireThat(updated, 401, "unauthenticated");
-    const prevVersion = updated.credential_version - 1;
 
     await db.query(
       "UPDATE password_resets SET code_hash = NULL WHERE account_id = $1",
@@ -353,10 +411,31 @@ export async function changeAccountPassword(
         [accountId],
       )
     ).rows;
+    if (options.currentSessionId !== undefined) {
+      requireThat(
+        deleted.some(
+          (r) =>
+            r.sid === options.currentSessionId &&
+            isLiveAccountSessionRow(
+              r,
+              expectedCredentialVersion,
+              nowMs,
+              options.idleTimeoutMs,
+            ),
+        ),
+        401,
+        "unauthenticated",
+      );
+    }
     const revokedSessions = deleted.filter(
       (r) =>
         r.sid !== options.currentSessionId &&
-        isLiveAccountSessionRow(r, prevVersion, nowMs, options.idleTimeoutMs),
+        isLiveAccountSessionRow(
+          r,
+          expectedCredentialVersion,
+          nowMs,
+          options.idleTimeoutMs,
+        ),
     ).length;
     const revokedApiKeys = options.revokeApiKeys
       ? await revokeActiveKeysInTx(db, accountId)
@@ -434,6 +513,7 @@ export async function revokeAccountSession(
   currentSessionId: string | undefined,
   targetSessionKey: string,
   idleTimeoutMs?: number,
+  expectedCredentialVersion?: number,
 ) {
   requireThat(
     !currentSessionId ||
@@ -441,42 +521,60 @@ export async function revokeAccountSession(
     422,
     "cannot_revoke_current_session",
   );
-  const account = (
-    await pool.query<{ credential_version: number }>(
-      "SELECT credential_version FROM accounts WHERE id = $1",
-      [accountId],
-    )
-  ).rows[0];
-  requireThat(account, 401, "unauthenticated");
-  const rows = (
-    await pool.query<StoredSessionRow>(
-      "SELECT sid, sess, expire FROM session WHERE sess->>'accountId' = $1 AND expire > now()",
-      [accountId],
-    )
-  ).rows;
-  const nowMs = Date.now();
-  const match = rows.find(
-    (r) =>
-      sessionSummaryKey(r.sid) === targetSessionKey &&
-      isLiveAccountSessionRow(
-        r,
+  return transaction(pool, async (db) => {
+    const account = (
+      await db.query<{ credential_version: number }>(
+        "SELECT credential_version FROM accounts WHERE id = $1 FOR SHARE",
+        [accountId],
+      )
+    ).rows[0];
+    requireThat(
+      account &&
+        (expectedCredentialVersion === undefined ||
+          account.credential_version === expectedCredentialVersion),
+      401,
+      "unauthenticated",
+    );
+    if (currentSessionId) {
+      await assertLiveAccountSession(
+        db,
+        accountId,
+        currentSessionId,
         account.credential_version,
-        nowMs,
         idleTimeoutMs,
-      ),
-  );
-  requireThat(match, 404, "unavailable");
-  const deleted = await pool.query(
-    "DELETE FROM session WHERE sid = $1 AND sess->>'accountId' = $2",
-    [match.sid, accountId],
-  );
-  return { revoked: (deleted.rowCount ?? 0) > 0 };
+      );
+    }
+    const rows = (
+      await db.query<StoredSessionRow>(
+        "SELECT sid, sess, expire FROM session WHERE sess->>'accountId' = $1 AND expire > now()",
+        [accountId],
+      )
+    ).rows;
+    const nowMs = Date.now();
+    const match = rows.find(
+      (r) =>
+        sessionSummaryKey(r.sid) === targetSessionKey &&
+        isLiveAccountSessionRow(
+          r,
+          account.credential_version,
+          nowMs,
+          idleTimeoutMs,
+        ),
+    );
+    requireThat(match, 404, "unavailable");
+    const deleted = await db.query(
+      "DELETE FROM session WHERE sid = $1 AND sess->>'accountId' = $2",
+      [match.sid, accountId],
+    );
+    return { revoked: (deleted.rowCount ?? 0) > 0 };
+  });
 }
 
 export async function revokeOtherAccountSessions(
   pool: pg.Pool,
   accountId: string,
   currentSessionId: string,
+  expectedCredentialVersion: number,
   idleTimeoutMs?: number,
 ) {
   return transaction(pool, async (db) => {
@@ -484,13 +582,12 @@ export async function revokeOtherAccountSessions(
       await db.query<{ credential_version: number }>(
         `UPDATE accounts
          SET credential_version = credential_version + 1
-         WHERE id = $1
+         WHERE id = $1 AND credential_version = $2
          RETURNING credential_version`,
-        [accountId],
+        [accountId, expectedCredentialVersion],
       )
     ).rows[0];
     requireThat(updated, 401, "unauthenticated");
-    const prevVersion = updated.credential_version - 1;
 
     const nowMs = Date.now();
     const deleted = (
@@ -499,10 +596,29 @@ export async function revokeOtherAccountSessions(
         [accountId],
       )
     ).rows;
+    requireThat(
+      deleted.some(
+        (r) =>
+          r.sid === currentSessionId &&
+          isLiveAccountSessionRow(
+            r,
+            expectedCredentialVersion,
+            nowMs,
+            idleTimeoutMs,
+          ),
+      ),
+      401,
+      "unauthenticated",
+    );
     const revokedCount = deleted.filter(
       (r) =>
         r.sid !== currentSessionId &&
-        isLiveAccountSessionRow(r, prevVersion, nowMs, idleTimeoutMs),
+        isLiveAccountSessionRow(
+          r,
+          expectedCredentialVersion,
+          nowMs,
+          idleTimeoutMs,
+        ),
     ).length;
     return {
       credentialVersion: updated.credential_version,

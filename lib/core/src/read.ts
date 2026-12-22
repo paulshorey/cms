@@ -36,8 +36,9 @@ export async function subtreeIds(
   w: string,
   rootItemId: string,
   includeArchived = false,
+  rootVerified = false,
 ): Promise<Set<string>> {
-  await active(db, w, rootItemId);
+  if (!rootVerified) await active(db, w, rootItemId);
   const rows = (
     await db.query<{ id: string }>(
       includeArchived
@@ -65,8 +66,9 @@ export async function isInSubtree(
   itemId: string,
   rootItemId: string,
   allowArchivedDescendant = false,
+  rootVerified = false,
 ): Promise<boolean> {
-  await active(db, w, rootItemId);
+  if (!rootVerified) await active(db, w, rootItemId);
   if (itemId === rootItemId) return true;
   const hit = await db.query(
     allowArchivedDescendant
@@ -93,10 +95,18 @@ export async function assertInSubtree(
   itemId: string,
   rootItemId?: string | null,
   allowArchivedDescendant = false,
+  rootVerified = false,
 ) {
   if (!rootItemId) return;
   requireThat(
-    await isInSubtree(db, w, itemId, rootItemId, allowArchivedDescendant),
+    await isInSubtree(
+      db,
+      w,
+      itemId,
+      rootItemId,
+      allowArchivedDescendant,
+      rootVerified,
+    ),
     404,
     "unavailable",
   );
@@ -144,6 +154,7 @@ export async function snapshotFor(
   db: DB,
   space: Space,
   root?: Item,
+  keyRootItemId?: string | null,
 ): Promise<Snapshot> {
   const w = space.id;
   if (root) {
@@ -183,7 +194,12 @@ export async function snapshotFor(
       (id) => names.get(id),
       root.parentId,
     );
-    return { ...space, items: [...tree.visible.values()], links, attachments };
+    const visibleItems = keyRootItemId
+      ? [...tree.visible.values()].map((i) =>
+          i.id === keyRootItemId ? { ...i, parentId: null } : i,
+        )
+      : [...tree.visible.values()];
+    return { ...space, items: visibleItems, links, attachments };
   }
   const items = (
     await db.query<Item>(
@@ -213,7 +229,7 @@ export async function snapshot(
     rootId,
     keyRootItemId,
   );
-  return snapshotFor(db, space, root);
+  return snapshotFor(db, space, root, keyRootItemId);
 }
 
 export async function detail(
@@ -249,10 +265,6 @@ export async function detail(
       )
     ).rows[0];
     requireThat(item);
-    const activeRows = (
-      await db.query<{ id: string }>("SELECT id FROM active_ids($1)", [w])
-    ).rows;
-    const activeSet = new Set(activeRows.map((r) => r.id));
     const links = (
       await db.query<Link>(
         `SELECT source_id "sourceId",target_id "targetId"
@@ -274,11 +286,22 @@ export async function detail(
       )
     ).rows;
     const hiddenByAncestor =
-      item.parentId !== null && !activeSet.has(item.parentId);
+      item.parentId !== null &&
+      !(
+        await db.query("SELECT 1 FROM active_ids($1) WHERE id = $2", [
+          w,
+          item.parentId,
+        ])
+      ).rowCount;
     const canUnarchive =
       item.archived && !hiddenByAncestor && item.id !== rootItemId;
+    const scopedParentId =
+      allowedIds && item.parentId && !allowedIds.has(item.parentId)
+        ? null
+        : item.parentId;
     return {
       ...item,
+      parentId: scopedParentId,
       attachments,
       outgoing: links.filter((l) => l.sourceId === id).map((l) => l.targetId),
       backlinks: links.filter((l) => l.targetId === id).map((l) => l.sourceId),
@@ -294,8 +317,13 @@ export async function detail(
         (l) => allowedIds.has(l.sourceId) && allowedIds.has(l.targetId),
       )
     : links;
+  const scopedParentId =
+    allowedIds && item.parentId && !allowedIds.has(item.parentId)
+      ? null
+      : item.parentId;
   return {
     ...item,
+    parentId: scopedParentId,
     attachments,
     outgoing: filteredLinks
       .filter((l) => l.sourceId === id)
@@ -316,27 +344,27 @@ export async function archivedSnapshot(
   const allowedIds = rootItemId
     ? await subtreeIds(db, w, rootItemId, true)
     : null;
-  const activeRows = (
-    await db.query<{ id: string }>("SELECT id FROM active_ids($1)", [w])
-  ).rows;
-  const activeSet = new Set(activeRows.map((r) => r.id));
+  const allowedList = allowedIds ? [...allowedIds] : null;
 
   const rawItems = (
     await db.query<Item>(
-      `SELECT ${visibleColumns}
+      `WITH vis AS MATERIALIZED (SELECT id FROM active_ids($1))
+       SELECT ${visibleColumns}
        FROM items i
        WHERE i.workspace_id = $1
-         AND NOT EXISTS (SELECT 1 FROM active_ids($1) v WHERE v.id = i.id)
+         AND ($2::uuid[] IS NULL OR i.id = ANY($2::uuid[]))
+         AND NOT EXISTS (SELECT 1 FROM vis v WHERE v.id = i.id)
        ORDER BY i.sort_date, i.sort_key, i.id`,
-      [w],
+      [w, allowedList],
     )
-  ).rows.filter((i) => !allowedIds || allowedIds.has(i.id));
+  ).rows;
 
+  const nonActiveIds = new Set(rawItems.map((i) => i.id));
   const byId = new Map<string, ArchivedItem>();
   const children = new Map<string | null, ArchivedItem[]>();
   for (const item of rawItems) {
     const hiddenByAncestor =
-      item.parentId !== null && !activeSet.has(item.parentId);
+      item.parentId !== null && nonActiveIds.has(item.parentId);
     const enriched: ArchivedItem = {
       ...item,
       hiddenByAncestor,
@@ -416,7 +444,10 @@ export async function history(
   version?: string,
   rootItemId?: string | null,
 ) {
-  await assertInSubtree(db, w, id, rootItemId, false);
+  const allowedIds = rootItemId
+    ? await subtreeIds(db, w, rootItemId, true)
+    : null;
+  if (allowedIds) requireThat(allowedIds.has(id), 404, "unavailable");
   await active(db, w, id);
   const cols =
     'r.version,r.actor_id "actorId",r.api_key_id "apiKeyId",k.name "apiKeyName",r.recorded_at "recordedAt",r.action';
@@ -424,13 +455,50 @@ export async function history(
     "FROM item_revisions r LEFT JOIN api_keys k ON k.id=r.api_key_id";
   if (version) {
     const row = (
-      await db.query(
+      await db.query<{
+        version: string;
+        actorId: string;
+        apiKeyId: string | null;
+        apiKeyName: string | null;
+        recordedAt: string;
+        action: string;
+        state: Record<string, unknown>;
+        change: Record<string, unknown>;
+      }>(
         `SELECT ${cols}, r.state,r.change ${from} WHERE r.workspace_id=$1 AND r.item_id=$2 AND r.version=$3`,
         [w, id, version],
       )
     ).rows[0];
     requireThat(row);
-    return row;
+    if (!allowedIds) return row;
+
+    const rawState = row.state ?? {};
+    const scopedParentId =
+      id !== rootItemId &&
+      typeof rawState.parentId === "string" &&
+      allowedIds.has(rawState.parentId)
+        ? rawState.parentId
+        : null;
+    const scopedChange: Record<string, unknown> = { ...(row.change ?? {}) };
+    if ("previousParent" in scopedChange) {
+      scopedChange.previousParent =
+        typeof scopedChange.previousParent === "string" &&
+        allowedIds.has(scopedChange.previousParent)
+          ? scopedChange.previousParent
+          : null;
+    }
+    if ("targetId" in scopedChange) {
+      scopedChange.targetId =
+        typeof scopedChange.targetId === "string" &&
+        allowedIds.has(scopedChange.targetId)
+          ? scopedChange.targetId
+          : null;
+    }
+    return {
+      ...row,
+      state: { ...rawState, parentId: scopedParentId },
+      change: scopedChange,
+    };
   }
   return (
     await db.query(

@@ -1,13 +1,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { setTimeout as wait } from "node:timers/promises";
 import { fixture } from "./fixture.ts";
 import {
+  Fault,
   LOGIN_IP_GLOBAL_LIMIT,
   LOGIN_SUBJECT_GLOBAL_LIMIT,
   LOGIN_SUBJECT_IP_LIMIT,
+  changeAccountPassword,
+  completeLoginAttempt,
+  createApiKey,
+  reserveLoginAttempt,
+  resetPasswordWithCode,
+  revokeOtherAccountSessions,
+  rotateApiKey,
+  sessionSummaryKey,
 } from "@cms/core";
+import { application } from "../server/app.ts";
+import { hash, verifyAccountPassword } from "../server/config.ts";
 import type { SmsConfig } from "../server/sms.ts";
 
 const sampleSmsConfig: SmsConfig = {
@@ -1102,4 +1114,834 @@ test("subtree-scoped API keys, atomic POST W/commands/batch, and archived-item d
     ).status,
     404,
   );
+});
+
+test("review regressions: concurrent session revocation, credential-version races, multi-instance login throttling, scoped history redaction, batch rollback current state, legacy reset hashes, and rotation recovery", async (t) => {
+  // 1. Concurrent metadata-refreshing request cannot resurrect an individually revoked session.
+  {
+    const { origin, db, password } = await fixture(t);
+    const loginSession = async (ua: string) => {
+      const res = await fetch(origin + "/api/v1/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CMS": "1",
+          "User-Agent": ua,
+        },
+        body: JSON.stringify({ username: "paul", password }),
+      });
+      assert.equal(res.status, 200);
+      const cookie = res.headers.get("set-cookie")!.split(";")[0];
+      const { accountId } = (await res.json()) as { accountId: string };
+      return { cookie, accountId };
+    };
+
+    const owner = await loginSession("Mozilla/5.0 Owner Mac");
+    const target = await loginSession("Mozilla/5.0 Revoked Laptop");
+    const me = await (
+      await fetch(origin + "/api/v1/me", { headers: { cookie: owner.cookie } })
+    ).json();
+    const w = me.workspaces[0].id as string;
+
+    const listed = (await (
+      await fetch(origin + "/api/v1/sessions", {
+        headers: {
+          cookie: owner.cookie,
+          "X-Expected-Account-Id": owner.accountId,
+        },
+      })
+    ).json()) as { id: string; current: boolean }[];
+    const targetSummary = listed.find((s) => !s.current)!;
+    assert.ok(targetSummary);
+
+    const sids = (
+      await db.query<{ sid: string }>(
+        "SELECT sid FROM session WHERE sess->>'accountId' = $1",
+        [owner.accountId],
+      )
+    ).rows;
+    const targetSid = sids.find(
+      (r) => sessionSummaryKey(r.sid) === targetSummary.id,
+    )!.sid;
+
+    // Backdate target's lastSeenAt past 5-minute touch threshold so its next request mutates req.session.
+    const oldSeen = new Date(Date.now() - 10 * 60_000).toISOString();
+    await db.query(
+      "UPDATE session SET sess = jsonb_set(sess::jsonb, '{lastSeenAt}', to_jsonb($2::text))::json WHERE sid = $1",
+      [targetSid, oldSeen],
+    );
+
+    const locker = await db.connect();
+    try {
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE", [
+        w,
+      ]);
+
+      const inflight = fetch(`${origin}/api/v1/workspaces/${w}/commands`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          cookie: target.cookie,
+          "X-CMS": "1",
+          "X-Expected-Account-Id": target.accountId,
+        },
+        body: JSON.stringify({
+          op: "create",
+          mutationId: randomUUID(),
+          itemId: randomUUID(),
+          baseVersion: "0",
+          data: { parentId: null, body: "In-flight write" },
+        }),
+      });
+
+      for (let i = 0; i < 100; i++) {
+        const waiting = await db.query(
+          "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        );
+        if (waiting.rowCount) break;
+        await wait(10);
+      }
+
+      const delRes = await fetch(
+        `${origin}/api/v1/sessions/${targetSummary.id}`,
+        {
+          method: "DELETE",
+          headers: {
+            cookie: owner.cookie,
+            "X-CMS": "1",
+            "X-Expected-Account-Id": owner.accountId,
+          },
+        },
+      );
+      assert.equal(delRes.status, 200);
+      assert.equal((await delRes.json()).revoked, true);
+
+      await locker.query("ROLLBACK");
+      const finished = await inflight;
+      assert.equal(finished.status, 200);
+    } finally {
+      await locker.query("ROLLBACK").catch(() => {});
+      locker.release();
+    }
+
+    assert.equal(
+      (await db.query("SELECT 1 FROM session WHERE sid = $1", [targetSid]))
+        .rowCount,
+      0,
+    );
+    assert.equal(
+      (
+        await fetch(origin + "/api/v1/me", {
+          headers: { cookie: target.cookie },
+        })
+      ).status,
+      401,
+    );
+  }
+
+  // 2. Credential-version & live-session races between password verification and transaction execution.
+  {
+    const messages: string[] = [];
+    const { origin, db, password, drainPasswordResets } = await fixture(t, {
+      passwordReset: {
+        readConfig: () => sampleSmsConfig,
+        send: async (m) => {
+          messages.push(m);
+        },
+      },
+    });
+    const loginPaul = async (pass: string) => {
+      const r = await fetch(origin + "/api/v1/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CMS": "1" },
+        body: JSON.stringify({ username: "paul", password: pass }),
+      });
+      assert.equal(r.status, 200);
+      const cookie = r.headers.get("set-cookie")!.split(";")[0];
+      const { accountId } = (await r.json()) as { accountId: string };
+      return { cookie, accountId };
+    };
+
+    const s0 = await loginPaul(password);
+    const verifiedBeforeReset = await verifyAccountPassword(
+      db,
+      s0.accountId,
+      password,
+    );
+    assert.equal(verifiedBeforeReset?.credentialVersion, 0);
+
+    const initialKey = await createApiKey(
+      db,
+      s0.accountId,
+      { name: "Pre-reset Key", scope: "read", allWorkspaces: true },
+      { expectedCredentialVersion: 0 },
+    );
+
+    // Owner completes password reset with revokeApiKeys=true before stale operations commit.
+    const reqReset = await (
+      await fetch(origin + "/api/v1/password-reset/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CMS": "1" },
+        body: JSON.stringify({ username: "paul" }),
+      })
+    ).json();
+    await drainPasswordResets();
+    const code = /^Code: ([0-9a-f]{32})$/m.exec(messages[0])![1];
+    const recoveredPass = "authoritative-reset-pass-1";
+    const didReset = await resetPasswordWithCode(
+      db,
+      reqReset.requestId,
+      code,
+      () => hash(recoveredPass),
+      { revokeApiKeys: true },
+    );
+    assert.equal(didReset, true);
+
+    await assert.rejects(
+      () =>
+        createApiKey(
+          db,
+          s0.accountId,
+          { name: "Stale Key Mint", scope: "write", allWorkspaces: true },
+          { expectedCredentialVersion: 0 },
+        ),
+      (e: unknown) => e instanceof Fault && e.status === 401,
+    );
+    await assert.rejects(
+      () =>
+        rotateApiKey(db, s0.accountId, initialKey.key.id, {
+          sessionGuard: { expectedCredentialVersion: 0 },
+        }),
+      (e: unknown) => e instanceof Fault && e.status === 401,
+    );
+    await assert.rejects(
+      () =>
+        changeAccountPassword(db, s0.accountId, 0, () =>
+          hash("attacker-overwrite-pass"),
+        ),
+      (e: unknown) => e instanceof Fault && e.status === 401,
+    );
+    await assert.rejects(
+      () => revokeOtherAccountSessions(db, s0.accountId, "stale-sid", 0),
+      (e: unknown) => e instanceof Fault && e.status === 401,
+    );
+
+    // Authoritative reset password, revoked keys, and zero surviving sessions remain intact.
+    assert.ok(await verifyAccountPassword(db, s0.accountId, recoveredPass));
+    assert.equal(
+      await verifyAccountPassword(db, s0.accountId, "attacker-overwrite-pass"),
+      undefined,
+    );
+    assert.equal(
+      (
+        await db.query(
+          "SELECT 1 FROM api_keys WHERE account_id = $1 AND revoked_at IS NULL",
+          [s0.accountId],
+        )
+      ).rowCount,
+      0,
+    );
+    assert.equal(
+      (
+        await db.query("SELECT 1 FROM session WHERE sess->>'accountId' = $1", [
+          s0.accountId,
+        ])
+      ).rowCount,
+      0,
+    );
+
+    // Also verify individual session deletion blocks stale operations even when credential_version matches.
+    const sA = await loginPaul(recoveredPass);
+    const sB = await loginPaul(recoveredPass);
+    const sids = (
+      await db.query<{ sid: string }>(
+        "SELECT sid FROM session WHERE sess->>'accountId' = $1",
+        [sA.accountId],
+      )
+    ).rows;
+    const listedSessions = (await (
+      await fetch(origin + "/api/v1/sessions", {
+        headers: { cookie: sA.cookie, "X-Expected-Account-Id": sA.accountId },
+      })
+    ).json()) as { id: string; current: boolean }[];
+    const sBKey = listedSessions.find((s) => !s.current)!.id;
+    const sBSid = sids.find((r) => sessionSummaryKey(r.sid) === sBKey)!.sid;
+
+    const delB = await fetch(`${origin}/api/v1/sessions/${sBKey}`, {
+      method: "DELETE",
+      headers: {
+        cookie: sA.cookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": sA.accountId,
+      },
+    });
+    assert.equal(delB.status, 200);
+
+    await assert.rejects(
+      () =>
+        createApiKey(
+          db,
+          sA.accountId,
+          { name: "Revoked Session Key", scope: "read", allWorkspaces: true },
+          { expectedCredentialVersion: 1, currentSessionId: sBSid },
+        ),
+      (e: unknown) => e instanceof Fault && e.status === 401,
+    );
+    await assert.rejects(
+      () =>
+        changeAccountPassword(
+          db,
+          sA.accountId,
+          1,
+          () => hash("revoked-session-pass"),
+          { currentSessionId: sBSid },
+        ),
+      (e: unknown) => e instanceof Fault && e.status === 401,
+    );
+    await assert.rejects(
+      () => revokeOtherAccountSessions(db, sA.accountId, sBSid, 1),
+      (e: unknown) => e instanceof Fault && e.status === 401,
+    );
+  }
+
+  // 3. Concurrent multi-instance PostgreSQL login throttle across two independent servers sharing one DB.
+  {
+    const {
+      origin: origin1,
+      db,
+      files,
+      password,
+    } = await fixture(t, {
+      secure: true,
+      trustProxyHops: 1,
+    });
+    const app2 = application({
+      pool: db,
+      secret: randomUUID(),
+      storage: files,
+      limit: 1024 * 32,
+      secure: true,
+      trustProxyHops: 1,
+    });
+    const server2 = app2.listen(0, "127.0.0.1");
+    await once(server2, "listening");
+    const addr2 = server2.address();
+    assert(addr2 && typeof addr2 === "object");
+    const origin2 = "http://127.0.0.1:" + addr2.port;
+
+    try {
+      const origins = [origin1, origin2];
+      const attemptLogin = async (
+        idx: number,
+        username: string,
+        pass: string,
+        ip: string,
+      ) => {
+        const res = await fetch(origins[idx % 2] + "/api/v1/login", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CMS": "1",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-For": ip,
+          },
+          body: JSON.stringify({ username, password: pass }),
+        });
+        return res.status;
+      };
+
+      // Pair boundary (5): 12 concurrent failures for paul from one IP across two servers.
+      const pairStatuses = await Promise.all(
+        Array.from({ length: 12 }, (_, i) =>
+          attemptLogin(i, "paul", "wrong-pass", "198.51.100.10"),
+        ),
+      );
+      assert.equal(
+        pairStatuses.filter((s) => s === 401).length,
+        LOGIN_SUBJECT_IP_LIMIT,
+      );
+      assert.equal(
+        pairStatuses.filter((s) => s === 429).length,
+        12 - LOGIN_SUBJECT_IP_LIMIT,
+      );
+
+      // Account-global boundary (20): 28 concurrent failures for editor from 28 distinct IPs across two servers.
+      const subjectStatuses = await Promise.all(
+        Array.from({ length: 28 }, (_, i) =>
+          attemptLogin(i, "editor", "wrong-pass", `192.0.2.${i + 1}`),
+        ),
+      );
+      assert.equal(
+        subjectStatuses.filter((s) => s === 401).length,
+        LOGIN_SUBJECT_GLOBAL_LIMIT,
+      );
+      assert.equal(
+        subjectStatuses.filter((s) => s === 429).length,
+        28 - LOGIN_SUBJECT_GLOBAL_LIMIT,
+      );
+
+      // IP-global boundary (25): 32 concurrent failures (16 per instance, below 20/min local limiter) from one IP.
+      const ipStatuses = await Promise.all(
+        Array.from({ length: 32 }, (_, i) =>
+          attemptLogin(i, `spray_target_${i}`, "wrong-pass", "198.51.100.200"),
+        ),
+      );
+      assert.equal(
+        ipStatuses.filter((s) => s === 401).length,
+        LOGIN_IP_GLOBAL_LIMIT,
+      );
+      assert.equal(
+        ipStatuses.filter((s) => s === 429).length,
+        32 - LOGIN_IP_GLOBAL_LIMIT,
+      );
+
+      // Reservation release preserves failures that arrived AFTER the successful login started.
+      const earlyFail = await reserveLoginAttempt(db, "viewer", "203.0.113.77");
+      assert.equal(earlyFail.allowed, true);
+      await completeLoginAttempt(db, earlyFail.reservation, "failed");
+
+      const validStart = await reserveLoginAttempt(
+        db,
+        "viewer",
+        "203.0.113.77",
+      );
+      assert.equal(validStart.allowed, true);
+
+      const laterFail = await reserveLoginAttempt(db, "viewer", "203.0.113.77");
+      assert.equal(laterFail.allowed, true);
+      await completeLoginAttempt(db, laterFail.reservation, "failed");
+
+      await completeLoginAttempt(db, validStart.reservation, "success");
+      const remainingViewer = await db.query(
+        "SELECT id::text FROM login_attempts WHERE subject_lower = 'acct:viewer' AND ip = '203.0.113.77'",
+      );
+      assert.deepEqual(
+        remainingViewer.rows.map((r) => r.id),
+        [laterFail.reservation.attemptId],
+      );
+
+      // Cooldown expiry (>15 min) restores login admission on paul's throttled pair.
+      await db.query(
+        "UPDATE login_attempts SET attempted_at = now() - interval '16 minutes' WHERE subject_lower = 'acct:paul' AND ip = '198.51.100.10'",
+      );
+      assert.equal(
+        await attemptLogin(0, "paul", password, "198.51.100.10"),
+        200,
+      );
+    } finally {
+      app2.locals.transferWorker?.stop();
+      server2.close();
+      server2.closeAllConnections();
+      await app2.locals.transferWorker?.idle();
+      await app2.locals.drainPasswordResets?.();
+    }
+  }
+
+  // 4. Subtree-scoped history redaction, nested root parent masking, failed batch post-rollback current state, legacy reset hashes, and rotation recovery.
+  {
+    const { origin, db, client, password } = await fixture(t);
+    const paul = await client("paul");
+    const w = paul.w;
+
+    const privAncestor = randomUUID(),
+      nestedPub = randomUUID(),
+      pubSibling = randomUUID(),
+      otherPriv = randomUUID(),
+      migratedItem = randomUUID();
+
+    await paul.call(`${paul.path}/commands/batch`, {
+      batchId: randomUUID(),
+      commands: [
+        {
+          op: "create",
+          mutationId: randomUUID(),
+          itemId: privAncestor,
+          baseVersion: "0",
+          data: { parentId: null, body: "Private Company Root" },
+        },
+        {
+          op: "create",
+          mutationId: randomUUID(),
+          itemId: nestedPub,
+          baseVersion: "0",
+          data: { parentId: privAncestor, body: "Shared Knowledge Base" },
+        },
+        {
+          op: "create",
+          mutationId: randomUUID(),
+          itemId: pubSibling,
+          baseVersion: "0",
+          data: { parentId: nestedPub, body: "Public Glossary" },
+        },
+        {
+          op: "create",
+          mutationId: randomUUID(),
+          itemId: otherPriv,
+          baseVersion: "0",
+          data: { parentId: null, body: "Private Incubator" },
+        },
+        {
+          op: "create",
+          mutationId: randomUUID(),
+          itemId: migratedItem,
+          baseVersion: "0",
+          data: {
+            parentId: otherPriv,
+            body: "Pre-publication draft v1",
+            targetId: otherPriv,
+          },
+        },
+      ],
+    });
+
+    // v2: edit text while still in private branch; v3: move into nestedPub; v4: link to pubSibling; v5: link to privAncestor
+    await paul.call(`${paul.path}/commands`, {
+      op: "setText",
+      mutationId: randomUUID(),
+      itemId: migratedItem,
+      baseVersion: "1",
+      data: { body: "Ready for publication v2" },
+    });
+    await paul.call(`${paul.path}/commands`, {
+      op: "move",
+      mutationId: randomUUID(),
+      itemId: migratedItem,
+      baseVersion: "2",
+      data: { parentId: nestedPub },
+    });
+    await paul.call(`${paul.path}/commands`, {
+      op: "setLink",
+      mutationId: randomUUID(),
+      itemId: migratedItem,
+      baseVersion: "3",
+      data: { targetId: pubSibling, present: true },
+    });
+    await paul.call(`${paul.path}/commands`, {
+      op: "setLink",
+      mutationId: randomUUID(),
+      itemId: migratedItem,
+      baseVersion: "4",
+      data: { targetId: privAncestor, present: true },
+    });
+
+    const nestedKey = await paul.call(
+      "/api-keys",
+      {
+        name: "Nested KB Agent",
+        scope: "write",
+        allWorkspaces: false,
+        workspaceIds: [w],
+        rootItemId: nestedPub,
+        expiresInDays: 14,
+        currentPassword: password,
+      },
+      201,
+    );
+
+    const callKey = async (
+      token: string,
+      path: string,
+      body?: unknown,
+      method = body ? "POST" : "GET",
+    ) => {
+      const res = await fetch(origin + "/api/v1" + path, {
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(body ? { "Content-Type": "application/json" } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      return { status: res.status, body: await res.json() };
+    };
+
+    // Nested rootItemId masks its outside parentId (privAncestor) in both snapshot and detail.
+    const snap = await callKey(nestedKey.token, `${paul.path}/snapshot`);
+    assert.equal(snap.status, 200);
+    const snapRoot = snap.body.items.find(
+      (i: { id: string }) => i.id === nestedPub,
+    );
+    assert.equal(snapRoot.parentId, null);
+    const rootDetail = await callKey(
+      nestedKey.token,
+      `${paul.path}/items/${nestedPub}`,
+    );
+    assert.equal(rootDetail.body.parentId, null);
+
+    // Live detail on migratedItem exposes only internal link (pubSibling), never otherPriv or privAncestor.
+    const liveMigrated = await callKey(
+      nestedKey.token,
+      `${paul.path}/items/${migratedItem}`,
+    );
+    assert.equal(liveMigrated.status, 200);
+    assert.equal(liveMigrated.body.parentId, nestedPub);
+    assert.deepEqual(liveMigrated.body.outgoing, [pubSibling]);
+
+    // History timeline retains prior text revisions per policy while redacting outside UUIDs across all versions!
+    const histList = await callKey(
+      nestedKey.token,
+      `${paul.path}/items/${migratedItem}/history`,
+    );
+    assert.equal(histList.status, 200);
+    assert.equal(histList.body.length, 5);
+    assert.equal(histList.body[4].preview, "Pre-publication draft v1");
+
+    const v1 = await callKey(
+      nestedKey.token,
+      `${paul.path}/items/${migratedItem}/history/1`,
+    );
+    assert.equal(v1.body.state.parentId, null);
+    assert.equal(v1.body.change.targetId, null);
+
+    const v2 = await callKey(
+      nestedKey.token,
+      `${paul.path}/items/${migratedItem}/history/2`,
+    );
+    assert.equal(v2.body.state.parentId, null);
+
+    const v3 = await callKey(
+      nestedKey.token,
+      `${paul.path}/items/${migratedItem}/history/3`,
+    );
+    assert.equal(v3.body.state.parentId, nestedPub);
+    assert.equal(v3.body.change.previousParent, null);
+
+    const v4 = await callKey(
+      nestedKey.token,
+      `${paul.path}/items/${migratedItem}/history/4`,
+    );
+    assert.equal(v4.body.change.targetId, pubSibling);
+
+    const v5 = await callKey(
+      nestedKey.token,
+      `${paul.path}/items/${migratedItem}/history/5`,
+    );
+    assert.equal(v5.body.change.targetId, null);
+
+    // Owner session still sees full unredacted history references.
+    const ownerV3 = await paul.call(
+      `${paul.path}/items/${migratedItem}/history/3`,
+    );
+    assert.equal(ownerV3.change.previousParent, otherPriv);
+
+    // 5. Failed batch returns committed post-rollback current state (not uncommitted earlier batch edits) + commandIndex & mutationId.
+    const revBeforeFail = (
+      await callKey(nestedKey.token, `${paul.path}/snapshot`)
+    ).body.revision;
+    const failBatchId = randomUUID(),
+      failM0 = randomUUID(),
+      failM1 = randomUUID();
+    const sameItemFail = await callKey(
+      nestedKey.token,
+      `${paul.path}/commands/batch`,
+      {
+        batchId: failBatchId,
+        commands: [
+          {
+            op: "setText",
+            mutationId: failM0,
+            itemId: pubSibling,
+            baseVersion: "1",
+            data: { body: "Uncommitted glossary v2" },
+          },
+          {
+            op: "setText",
+            mutationId: failM1,
+            itemId: pubSibling,
+            baseVersion: "1", // stale relative to Command 0!
+            data: { body: "Conflicting glossary edit" },
+          },
+        ],
+      },
+    );
+    assert.equal(sameItemFail.status, 409);
+    assert.equal(sameItemFail.body.code, "stale_version");
+    assert.equal(sameItemFail.body.commandIndex, 1);
+    assert.equal(sameItemFail.body.mutationId, failM1);
+    assert.equal(sameItemFail.body.current.version, "1");
+    assert.equal(sameItemFail.body.current.body, "Public Glossary");
+
+    const freshSibling = await callKey(
+      nestedKey.token,
+      `${paul.path}/items/${pubSibling}`,
+    );
+    assert.deepEqual(sameItemFail.body.current, freshSibling.body);
+    assert.equal(
+      (
+        await db.query(
+          "SELECT 1 FROM mutation_receipts WHERE mutation_id = ANY($1::uuid[])",
+          [[failBatchId, failM0, failM1]],
+        )
+      ).rowCount,
+      0,
+    );
+    assert.equal(
+      (await callKey(nestedKey.token, `${paul.path}/snapshot`)).body.revision,
+      revBeforeFail,
+    );
+
+    // If an item was created in Command 0 and fails stale_version in Command 1, current is omitted after rollback.
+    const ephemeralId = randomUUID();
+    const createdFail = await callKey(
+      nestedKey.token,
+      `${paul.path}/commands/batch`,
+      {
+        batchId: randomUUID(),
+        commands: [
+          {
+            op: "create",
+            mutationId: randomUUID(),
+            itemId: ephemeralId,
+            baseVersion: "0",
+            data: { parentId: nestedPub, body: "Ephemeral" },
+          },
+          {
+            op: "setText",
+            mutationId: randomUUID(),
+            itemId: ephemeralId,
+            baseVersion: "9",
+            data: { body: "Stale on ephemeral" },
+          },
+        ],
+      },
+    );
+    assert.equal(createdFail.status, 409);
+    assert.equal(createdFail.body.commandIndex, 1);
+    assert.equal(createdFail.body.current, undefined);
+
+    // Corrected batch chaining v1 -> v2 -> v3 commits once, and retry returns identical receipt.
+    const fixedPayload = {
+      batchId: failBatchId,
+      commands: [
+        {
+          op: "setText",
+          mutationId: failM0,
+          itemId: pubSibling,
+          baseVersion: "1",
+          data: { body: "Glossary v2" },
+        },
+        {
+          op: "setText",
+          mutationId: failM1,
+          itemId: pubSibling,
+          baseVersion: "2",
+          data: { body: "Glossary v3" },
+        },
+      ],
+    };
+    const fixedCommit = await callKey(
+      nestedKey.token,
+      `${paul.path}/commands/batch`,
+      fixedPayload,
+    );
+    assert.equal(fixedCommit.status, 200);
+    assert.equal(
+      BigInt(fixedCommit.body.workspaceRevision),
+      BigInt(revBeforeFail) + 1n,
+    );
+    const fixedRetry = await callKey(
+      nestedKey.token,
+      `${paul.path}/commands/batch`,
+      fixedPayload,
+    );
+    assert.equal(fixedRetry.status, 200);
+    assert.deepEqual(fixedRetry.body, fixedCommit.body);
+
+    // 6. Legacy pre-007 command receipt hash compatibility for setSort with reset array.
+    await paul.call(`${paul.path}/commands`, {
+      op: "setSort",
+      mutationId: randomUUID(),
+      itemId: pubSibling,
+      baseVersion: "3",
+      data: { mode: "name" },
+    });
+    const sortMutId = randomUUID();
+    const sortCommand = {
+      op: "setSort" as const,
+      mutationId: sortMutId,
+      itemId: nestedPub,
+      baseVersion: "1",
+      data: {
+        mode: "created" as const,
+        reset: [{ id: pubSibling, version: "4" }],
+      },
+    };
+    const sortAck = await paul.call(`${paul.path}/commands`, sortCommand);
+    const legacyObjCanonical = (v: unknown): string =>
+      v && typeof v === "object"
+        ? "{" +
+          Object.entries(v)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(
+              ([k, val]) => JSON.stringify(k) + ":" + legacyObjCanonical(val),
+            )
+            .join(",") +
+          "}"
+        : JSON.stringify(v);
+    const legacyHash = createHash("sha256")
+      .update(legacyObjCanonical({ w, ...sortCommand }))
+      .digest("hex");
+    await db.query(
+      "UPDATE mutation_receipts SET request_hash = $2 WHERE mutation_id = $1",
+      [sortMutId, legacyHash],
+    );
+    const legacyReplay = await paul.call(`${paul.path}/commands`, sortCommand);
+    assert.deepEqual(legacyReplay, sortAck);
+    assert.equal(
+      (
+        await paul.call(
+          `${paul.path}/commands`,
+          { ...sortCommand, data: { mode: "modified", reset: [] } },
+          409,
+        )
+      ).code,
+      "mutation_reused",
+    );
+
+    // 7. Key rotation renews TTL on an expired key and supports recovery after a lost rotation response.
+    await db.query(
+      `UPDATE api_keys
+       SET created_at = now() - interval '20 days',
+           expires_at = now() - interval '6 days'
+       WHERE id = $1`,
+      [nestedKey.key.id],
+    );
+    assert.equal((await callKey(nestedKey.token, "/me")).status, 401);
+
+    const firstRotate = await paul.call(
+      `/api-keys/${nestedKey.key.id}/rotate`,
+      { currentPassword: password },
+      201,
+    );
+    const renewedDurationDays =
+      (Date.parse(firstRotate.key.expiresAt) - Date.now()) / 86_400_000;
+    assert.ok(renewedDurationDays > 13.5 && renewedDurationDays <= 14.1);
+    assert.equal((await callKey(firstRotate.token, "/me")).status, 200);
+
+    // Simulate lost rotation response: retrying the old keyId gives 409 key_already_revoked,
+    // while GET /api-keys lists the active replacement key which can be rotated cleanly.
+    const retryOld = await paul.call(
+      `/api-keys/${nestedKey.key.id}/rotate`,
+      { currentPassword: password },
+      409,
+    );
+    assert.equal(retryOld.code, "key_already_revoked");
+    const keysAfterLoss = (await paul.call("/api-keys")) as {
+      id: string;
+      name: string;
+      revokedAt: string | null;
+    }[];
+    const replacementSummary = keysAfterLoss.find(
+      (k) => k.name === "Nested KB Agent" && k.revokedAt === null,
+    )!;
+    assert.equal(replacementSummary.id, firstRotate.key.id);
+    const recoveredRotate = await paul.call(
+      `/api-keys/${replacementSummary.id}/rotate`,
+      { currentPassword: password },
+      201,
+    );
+    assert.equal((await callKey(firstRotate.token, "/me")).status, 401);
+    assert.equal((await callKey(recoveredRotate.token, "/me")).status, 200);
+  }
 });

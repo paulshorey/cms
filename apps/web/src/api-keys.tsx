@@ -70,7 +70,7 @@ function keyError(error: unknown) {
     if (error.code === "invalid_root_scope")
       return "Subtree scoping requires selecting exactly one workspace.";
     if (error.code === "key_already_revoked")
-      return "That API key has already been revoked.";
+      return "That API key was already rotated or revoked. Check Active keys below—if a replacement key was created before an interrupted response, rotate that new key to get a fresh token.";
     if (error.code === "invalid_name")
       return "Enter a key name up to 100 characters.";
     if (error.code === "forbidden")
@@ -105,12 +105,15 @@ export function ApiKeysModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  async function refresh() {
+  async function refresh(clearError = true) {
     try {
       setKeys(await request<ApiKeySummary[]>("/api-keys", me.accountId));
-      setError("");
+      if (clearError) setError("");
     } catch {
-      setError("Couldn’t load API keys. Check your connection and try again.");
+      if (clearError)
+        setError(
+          "Couldn’t load API keys. Check your connection and try again.",
+        );
     }
   }
 
@@ -226,7 +229,14 @@ export function ApiKeysModal({
       setRotatePassword("");
       await refresh();
     } catch (e) {
-      setError(keyError(e));
+      await refresh(false);
+      if (e instanceof HttpError) {
+        setError(keyError(e));
+      } else {
+        setError(
+          "Connection interrupted during key rotation. Active keys were refreshed—if the previous key moved to Revoked and a new replacement key appeared, rotate that replacement key to get a fresh token.",
+        );
+      }
     } finally {
       setBusy(false);
     }

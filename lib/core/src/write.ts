@@ -9,6 +9,7 @@ import {
   detail,
   fileColumns,
   itemColumns,
+  subtreeIds,
 } from "./read.ts";
 import {
   applyFields,
@@ -31,6 +32,22 @@ function canonical(value: unknown): string {
       Object.entries(value)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([key, v]) => JSON.stringify(key) + ":" + canonical(v))
+        .join(",") +
+      "}"
+    );
+  return JSON.stringify(value);
+}
+
+// Pre-007 single-command receipts serialized arrays (such as setSort and
+// setRootSort data.reset) via Object.entries; accept that digest on retries
+// so queued offline mutations across upgrades never fail with mutation_reused.
+function legacyCanonical(value: unknown): string {
+  if (value && typeof value === "object")
+    return (
+      "{" +
+      Object.entries(value)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, v]) => JSON.stringify(key) + ":" + legacyCanonical(v))
         .join(",") +
       "}"
     );
@@ -127,22 +144,23 @@ async function enforceSubtreeCommand(
   w: string,
   c: RequestCommand,
   rootItemId: string,
+  rootVerified = false,
 ) {
-  await active(db, w, rootItemId);
+  if (!rootVerified) await active(db, w, rootItemId);
   if (c.op === "setRootSort") throw new Fault(403, "insufficient_scope");
   const creating =
     c.op === "create" || (c.op === "upload" && c.baseVersion === "0");
   if (creating) {
     const parentId = c.data.parentId ?? null;
     requireThat(parentId !== null, 403, "insufficient_scope");
-    await assertInSubtree(db, w, parentId, rootItemId, false);
+    await assertInSubtree(db, w, parentId, rootItemId, false, true);
     if (c.op === "create" && c.data.targetId)
-      await assertInSubtree(db, w, c.data.targetId, rootItemId, false);
+      await assertInSubtree(db, w, c.data.targetId, rootItemId, false, true);
     return;
   }
 
   const allowArchived = c.op === "setArchived" && !c.data.archived;
-  await assertInSubtree(db, w, c.itemId, rootItemId, allowArchived);
+  await assertInSubtree(db, w, c.itemId, rootItemId, allowArchived, true);
 
   if (c.itemId === rootItemId) {
     requireThat(
@@ -153,15 +171,18 @@ async function enforceSubtreeCommand(
   }
   if (c.op === "move") {
     requireThat(c.data.parentId !== null, 403, "insufficient_scope");
-    await assertInSubtree(db, w, c.data.parentId, rootItemId, false);
+    await assertInSubtree(db, w, c.data.parentId, rootItemId, false, true);
   }
   if ((c.op === "setLink" || c.op === "resolveLink") && c.data.targetId) {
-    await assertInSubtree(db, w, c.data.targetId, rootItemId, false);
+    await assertInSubtree(db, w, c.data.targetId, rootItemId, false, true);
   }
   if (c.op === "setSort" && c.data.reset?.length) {
-    for (const entry of c.data.reset) {
-      await assertInSubtree(db, w, entry.id, rootItemId, false);
-    }
+    const allowed = await subtreeIds(db, w, rootItemId, false, true);
+    requireThat(
+      c.data.reset.every((entry) => allowed.has(entry.id)),
+      404,
+      "unavailable",
+    );
   }
 }
 
@@ -174,15 +195,22 @@ async function applyCommand(
     objectKey?: string;
     apiKeyId?: string;
     rootItemId?: string | null;
+    rootVerified?: boolean;
     deferRevisionAndReceipt?: boolean;
   } = {},
 ): Promise<Ack> {
   const w = space.id;
   const { itemId: id, mutationId, baseVersion } = c;
-  const { objectKey, apiKeyId, rootItemId, deferRevisionAndReceipt } = options;
+  const {
+    objectKey,
+    apiKeyId,
+    rootItemId,
+    rootVerified,
+    deferRevisionAndReceipt,
+  } = options;
 
   if (rootItemId) {
-    await enforceSubtreeCommand(db, w, c, rootItemId);
+    await enforceSubtreeCommand(db, w, c, rootItemId, rootVerified);
   }
 
   if (c.op === "setRootSort") {
@@ -249,7 +277,8 @@ async function applyCommand(
       requireThat(prev);
     } else prev = await active(db, w, id);
     if (prev.version !== baseVersion) {
-      if (prev.archived) throw new Fault(409, "stale_version", { itemId: id });
+      if (prev.archived || deferRevisionAndReceipt)
+        throw new Fault(409, "stale_version", { itemId: id });
       throw new Fault(409, "stale_version", {
         itemId: id,
         current: await detail(db, w, id, { rootItemId }),
@@ -442,9 +471,8 @@ export function mutate(
   rootItemId?: string | null,
 ): Promise<Ack> {
   const { mutationId } = c;
-  const hash = createHash("sha256")
-    .update(canonical({ w, ...c }))
-    .digest("hex");
+  const payload = { w, ...c };
+  const hash = createHash("sha256").update(canonical(payload)).digest("hex");
   return transaction(pool, async (db) => {
     const space = await access(db, actor, w, "editor", true);
     const receipt = (
@@ -454,7 +482,11 @@ export function mutate(
       )
     ).rows[0];
     if (receipt) {
-      requireThat(receipt.request_hash === hash, 409, "mutation_reused");
+      const matches =
+        receipt.request_hash === hash ||
+        receipt.request_hash ===
+          createHash("sha256").update(legacyCanonical(payload)).digest("hex");
+      requireThat(matches, 409, "mutation_reused");
       if (rootItemId) {
         const saved = receipt.result as Ack;
         requireThat(saved.itemId !== w, 403, "insufficient_scope");
@@ -475,7 +507,7 @@ export function mutate(
   });
 }
 
-export function mutateBatch(
+export async function mutateBatch(
   pool: pg.Pool,
   actor: string,
   w: string,
@@ -492,88 +524,146 @@ export function mutateBatch(
     )
     .digest("hex");
 
-  return transaction(pool, async (db) => {
-    const space = await access(db, actor, w, "editor", true);
-    const existingBatch = (
-      await db.query(
-        "SELECT request_hash,result FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=$3",
-        [w, actor, batch.batchId],
-      )
-    ).rows[0];
-    if (existingBatch) {
-      requireThat(
-        existingBatch.request_hash === batchHash,
-        409,
-        "mutation_reused",
+  let staleFailure:
+    { commandIndex: number; mutationId: string; itemId: string } | undefined;
+
+  try {
+    return await transaction(pool, async (db) => {
+      staleFailure = undefined;
+      const space = await access(db, actor, w, "editor", true);
+      const existingBatch = (
+        await db.query(
+          "SELECT request_hash,result FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=$3",
+          [w, actor, batch.batchId],
+        )
+      ).rows[0];
+      if (existingBatch) {
+        requireThat(
+          existingBatch.request_hash === batchHash,
+          409,
+          "mutation_reused",
+        );
+        if (options.rootItemId) {
+          await active(db, w, options.rootItemId);
+          const saved = existingBatch.result as BatchAck;
+          for (const r of saved.results) {
+            requireThat(r.itemId !== w, 403, "insufficient_scope");
+            await assertInSubtree(
+              db,
+              w,
+              r.itemId,
+              options.rootItemId,
+              true,
+              true,
+            );
+          }
+        }
+        return existingBatch.result as BatchAck;
+      }
+
+      const innerIds = batch.commands.map((c) => c.mutationId);
+      const colliding = await db.query(
+        "SELECT 1 FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=ANY($3::uuid[]) LIMIT 1",
+        [w, actor, innerIds],
       );
-      if (options.rootItemId) {
-        await active(db, w, options.rootItemId);
-        const saved = existingBatch.result as BatchAck;
-        for (const r of saved.results) {
-          requireThat(r.itemId !== w, 403, "insufficient_scope");
-          await assertInSubtree(db, w, r.itemId, options.rootItemId, true);
+      requireThat(!colliding.rowCount, 409, "mutation_reused");
+
+      if (options.rootItemId) await active(db, w, options.rootItemId);
+
+      const results: Ack[] = [];
+      let anyChanged = false;
+      for (const [index, cmd] of batch.commands.entries()) {
+        try {
+          const ack = await applyCommand(db, space, actor, cmd, {
+            apiKeyId: options.apiKeyId,
+            rootItemId: options.rootItemId,
+            rootVerified: Boolean(options.rootItemId),
+            deferRevisionAndReceipt: true,
+          });
+          if (ack.changed) anyChanged = true;
+          results.push(ack);
+        } catch (err) {
+          if (err instanceof Fault) {
+            if (err.code === "stale_version" && cmd.op !== "setRootSort") {
+              staleFailure = {
+                commandIndex: index,
+                mutationId: cmd.mutationId,
+                itemId: cmd.itemId,
+              };
+            }
+            throw new Fault(err.status, err.code, {
+              ...err.details,
+              commandIndex: index,
+              mutationId: cmd.mutationId,
+            });
+          }
+          throw err;
         }
       }
-      return existingBatch.result as BatchAck;
-    }
 
-    const innerIds = batch.commands.map((c) => c.mutationId);
-    const colliding = await db.query(
-      "SELECT 1 FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=ANY($3::uuid[]) LIMIT 1",
-      [w, actor, innerIds],
-    );
-    requireThat(!colliding.rowCount, 409, "mutation_reused");
+      await db.query("SET CONSTRAINTS ALL IMMEDIATE");
 
-    const results: Ack[] = [];
-    let anyChanged = false;
-    for (const cmd of batch.commands) {
-      const ack = await applyCommand(db, space, actor, cmd, {
-        apiKeyId: options.apiKeyId,
-        rootItemId: options.rootItemId,
-        deferRevisionAndReceipt: true,
-      });
-      if (ack.changed) anyChanged = true;
-      results.push(ack);
-    }
+      let finalRevision = space.revision;
+      if (anyChanged) {
+        finalRevision = (
+          await db.query(
+            "UPDATE workspaces SET revision=revision+1 WHERE id=$1 RETURNING revision",
+            [w],
+          )
+        ).rows[0].revision;
+        space.revision = finalRevision;
+      }
 
-    await db.query("SET CONSTRAINTS ALL IMMEDIATE");
+      const finalizedResults = results.map((r) => ({
+        ...r,
+        workspaceRevision: finalRevision,
+      }));
 
-    let finalRevision = space.revision;
-    if (anyChanged) {
-      finalRevision = (
+      for (const [idx, cmd] of batch.commands.entries()) {
+        const cmdHash = createHash("sha256")
+          .update(canonical({ w, ...cmd }))
+          .digest("hex");
         await db.query(
-          "UPDATE workspaces SET revision=revision+1 WHERE id=$1 RETURNING revision",
-          [w],
-        )
-      ).rows[0].revision;
-      space.revision = finalRevision;
-    }
+          "INSERT INTO mutation_receipts(workspace_id,actor_id,mutation_id,request_hash,result) VALUES($1,$2,$3,$4,$5)",
+          [w, actor, cmd.mutationId, cmdHash, finalizedResults[idx]],
+        );
+      }
 
-    const finalizedResults = results.map((r) => ({
-      ...r,
-      workspaceRevision: finalRevision,
-    }));
-
-    for (const [idx, cmd] of batch.commands.entries()) {
-      const cmdHash = createHash("sha256")
-        .update(canonical({ w, ...cmd }))
-        .digest("hex");
+      const batchAck: BatchAck = {
+        batchId: batch.batchId,
+        workspaceRevision: finalRevision,
+        changed: anyChanged,
+        results: finalizedResults,
+      };
       await db.query(
         "INSERT INTO mutation_receipts(workspace_id,actor_id,mutation_id,request_hash,result) VALUES($1,$2,$3,$4,$5)",
-        [w, actor, cmd.mutationId, cmdHash, finalizedResults[idx]],
+        [w, actor, batch.batchId, batchHash, batchAck],
       );
+      return batchAck;
+    });
+  } catch (err) {
+    if (err instanceof Fault && err.code === "stale_version" && staleFailure) {
+      const failure = staleFailure;
+      const committedCurrent = await transaction(
+        pool,
+        async (db) => {
+          await access(db, actor, w, "editor");
+          return detail(db, w, failure.itemId, {
+            rootItemId: options.rootItemId,
+          });
+        },
+        true,
+      ).catch((readErr) => {
+        if (readErr instanceof Fault) return undefined;
+        throw readErr;
+      });
+      throw new Fault(409, "stale_version", {
+        itemId: failure.itemId,
+        commandIndex: failure.commandIndex,
+        mutationId: failure.mutationId,
+        ...(committedCurrent ? { current: committedCurrent } : {}),
+      });
     }
-
-    const batchAck: BatchAck = {
-      batchId: batch.batchId,
-      workspaceRevision: finalRevision,
-      changed: anyChanged,
-      results: finalizedResults,
-    };
-    await db.query(
-      "INSERT INTO mutation_receipts(workspace_id,actor_id,mutation_id,request_hash,result) VALUES($1,$2,$3,$4,$5)",
-      [w, actor, batch.batchId, batchHash, batchAck],
-    );
-    return batchAck;
-  });
+    throw err;
+  }
 }
