@@ -13,6 +13,14 @@ function isKeyActive(key: ApiKeySummary) {
 
 function keyError(error: unknown) {
   if (error instanceof HttpError) {
+    if (error.status === 401)
+      return "Your session expired. Sign in again to manage API keys.";
+    if (error.status === 429)
+      return "Too many requests. Wait a moment and try again.";
+    if (error.code === "wrong_account")
+      return "This tab’s account changed. Reload and try again.";
+    if (error.code === "unavailable")
+      return "That API key or workspace is no longer available.";
     if (error.code === "api_key_limit")
       return "You can have at most 25 active API keys. Revoke an unused key first.";
     if (error.code === "workspaces_required")
@@ -42,6 +50,7 @@ export function ApiKeysModal({
   const [expiresInDays, setExpiresInDays] = useState("90");
   const [created, setCreated] = useState<CreatedKey>();
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -95,6 +104,7 @@ export function ApiKeysModal({
       });
       setCreated(result);
       setCopied(false);
+      setCopyError(false);
       setName("");
       await refresh();
     } catch (e) {
@@ -188,8 +198,10 @@ export function ApiKeysModal({
                 try {
                   await navigator.clipboard.writeText(created.token);
                   setCopied(true);
+                  setCopyError(false);
                 } catch {
                   setCopied(false);
+                  setCopyError(true);
                 }
               }}
             >
@@ -199,6 +211,9 @@ export function ApiKeysModal({
               Done
             </button>
           </div>
+          {copyError && (
+            <small role="alert">Select and copy the key manually.</small>
+          )}
           <pre className="key-snippet">
             {`curl -H "Authorization: Bearer ${created.token}" \\\n  "${exampleUrl}"`}
           </pre>

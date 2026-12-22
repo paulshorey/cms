@@ -58,6 +58,10 @@ test("API keys UI creates a scoped key, attributes agent edits in History, and r
   const token = await dialog.getByLabel("API key for Blog Agent").inputValue();
   assert.match(token, /^cms_k1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
   await dialog.getByText(/Authorization: Bearer/).waitFor();
+  assert.equal(
+    await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    true,
+  );
 
   // Use the real Bearer token from outside the browser (like an AI agent) to add content.
   const itemId = randomUUID();

@@ -29,11 +29,12 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
     "PUT",
   );
 
-  // Seed an item + attachment in Website and an item in Personal.
+  // Seed an item + attachment in Website and an item + attachment in Personal.
   const webRoot = randomUUID();
+  const webRootMutation = randomUUID();
   await paul.call(`/workspaces/${websiteId}/commands`, {
     op: "create",
-    mutationId: randomUUID(),
+    mutationId: webRootMutation,
     itemId: webRoot,
     baseVersion: "0",
     data: { parentId: null, body: "Homepage" },
@@ -49,13 +50,23 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
   const fileId = uploaded.attachment.id as string;
 
   const personalItem = randomUUID();
+  const personalMutation = randomUUID();
   await paul.call(paul.path + "/commands", {
     op: "create",
-    mutationId: randomUUID(),
+    mutationId: personalMutation,
     itemId: personalItem,
     baseVersion: "0",
     data: { parentId: null, body: "Private tax note" },
   });
+  const personalForm = new FormData();
+  personalForm.set("mutationId", randomUUID());
+  personalForm.set("baseVersion", "1");
+  personalForm.set("file", new Blob(["Private file"]), "tax.txt");
+  const personalUploaded = await paul.call(
+    `${paul.path}/items/${personalItem}/attachments`,
+    personalForm,
+  );
+  const personalFileId = personalUploaded.attachment.id as string;
 
   // Helper for pure Bearer requests (no cookie, no X-CMS, no X-Expected-Account-Id).
   async function bearer(
@@ -215,32 +226,106 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
   assert.equal(dlRes.status, 200);
   assert.equal(dlRes.body, "Site asset");
 
-  // Read-only key CANNOT read history, receipts, write commands, upload files, or access Personal
+  // Read-only key CANNOT read history, history/:version, receipts, write commands, upload files, or access Personal
+  const readHist = await bearer(
+    readCreated.token,
+    `/workspaces/${websiteId}/items/${webRoot}/history`,
+  );
+  assert.equal(readHist.status, 403);
+  assert.equal(readHist.body.code, "insufficient_scope");
+  const readHistVer = await bearer(
+    readCreated.token,
+    `/workspaces/${websiteId}/items/${webRoot}/history/1`,
+  );
+  assert.equal(readHistVer.status, 403);
+  assert.equal(readHistVer.body.code, "insufficient_scope");
+  const readReceipt = await bearer(
+    readCreated.token,
+    `/workspaces/${websiteId}/receipts/${webRootMutation}`,
+  );
+  assert.equal(readReceipt.status, 403);
+  assert.equal(readReceipt.body.code, "insufficient_scope");
+  const readCmd = await bearer(
+    readCreated.token,
+    `/workspaces/${websiteId}/commands`,
+    {
+      body: {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: randomUUID(),
+        baseVersion: "0",
+        data: { parentId: null, body: "Blocked" },
+      },
+    },
+  );
+  assert.equal(readCmd.status, 403);
+  assert.equal(readCmd.body.code, "insufficient_scope");
+  const readUploadForm = new FormData();
+  readUploadForm.set("mutationId", randomUUID());
+  readUploadForm.set("baseVersion", "2");
+  readUploadForm.set("file", new Blob(["Blocked upload"]), "blocked.txt");
+  const readUpload = await bearer(
+    readCreated.token,
+    `/workspaces/${websiteId}/items/${webRoot}/attachments`,
+    { body: readUploadForm },
+  );
+  assert.equal(readUpload.status, 403);
+  assert.equal(readUpload.body.code, "insufficient_scope");
+
+  // Out-of-allowlist workspace (Personal) is 404 across snapshot, items, attachments, receipts, commands, and uploads
+  assert.equal(
+    (await bearer(readCreated.token, paul.path + "/snapshot")).status,
+    404,
+  );
+  assert.equal(
+    (await bearer(readCreated.token, `${paul.path}/items/${personalItem}`))
+      .status,
+    404,
+  );
   assert.equal(
     (
       await bearer(
         readCreated.token,
-        `/workspaces/${websiteId}/items/${webRoot}/history`,
+        `${paul.path}/items/${personalItem}/attachments/${personalFileId}`,
       )
-    ).body.code,
-    "insufficient_scope",
+    ).status,
+    404,
   );
   assert.equal(
     (
-      await bearer(readCreated.token, `/workspaces/${websiteId}/commands`, {
+      await bearer(
+        readCreated.token,
+        `${paul.path}/receipts/${personalMutation}`,
+      )
+    ).status,
+    404,
+  );
+  assert.equal(
+    (
+      await bearer(readCreated.token, paul.path + "/commands", {
         body: {
           op: "create",
           mutationId: randomUUID(),
           itemId: randomUUID(),
           baseVersion: "0",
-          data: { parentId: null, body: "Blocked" },
+          data: { parentId: null, body: "Out of scope" },
         },
       })
     ).status,
-    403,
+    404,
   );
+  const outUploadForm = new FormData();
+  outUploadForm.set("mutationId", randomUUID());
+  outUploadForm.set("baseVersion", "2");
+  outUploadForm.set("file", new Blob(["Out of scope"]), "out.txt");
   assert.equal(
-    (await bearer(readCreated.token, paul.path + "/snapshot")).status,
+    (
+      await bearer(
+        readCreated.token,
+        `${paul.path}/items/${personalItem}/attachments`,
+        { body: outUploadForm },
+      )
+    ).status,
     404,
   );
 
@@ -281,17 +366,50 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
   });
   assert.equal(basicWithCookie.status, 401);
 
-  // Public cookie-only routes still enforce CSRF even if an Authorization: Bearer header is sent
-  const csrfBypassAttempt = await fetch(origin + "/api/v1/login", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${readCreated.token}`,
-    },
-    body: JSON.stringify({ username: "paul", password: "x" }),
-  });
-  assert.equal(csrfBypassAttempt.status, 403);
-  assert.equal((await csrfBypassAttempt.json()).code, "csrf");
+  // Public cookie-only routes still enforce CSRF even if Authorization: Bearer is sent,
+  // including trailing slashes and uppercase variants.
+  for (const path of [
+    "/login",
+    "/login/",
+    "/LOGIN",
+    "/password-reset/request/",
+  ]) {
+    const csrfBypassAttempt = await fetch(origin + "/api/v1" + path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${readCreated.token}`,
+      },
+      body: JSON.stringify({ username: "paul", password: "x" }),
+    });
+    assert.equal(csrfBypassAttempt.status, 403, `POST ${path} expected 403`);
+    assert.equal((await csrfBypassAttempt.json()).code, "csrf", `POST ${path}`);
+  }
+
+  // Non-GET authenticated requests with malformed Authorization headers return 401 invalid_token (not 403 csrf)
+  for (const authHeader of ["Basic dXNlcjpwYXNz", "Bearer", ""]) {
+    const malformedWrite = await fetch(
+      origin + `/api/v1/workspaces/${websiteId}/commands`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authHeader,
+        },
+        body: JSON.stringify({}),
+      },
+    );
+    assert.equal(
+      malformedWrite.status,
+      401,
+      `auth=${JSON.stringify(authHeader)}`,
+    );
+    assert.equal(
+      (await malformedWrite.json()).code,
+      "invalid_token",
+      `auth=${JSON.stringify(authHeader)}`,
+    );
+  }
 
   // Create write key scoped to Website — works WITHOUT X-CMS or cookies and attributes revisions!
   const writeCreated = await paul.call(
@@ -335,7 +453,7 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
   assert.equal(agentUpload.status, 200);
   assert.equal(agentUpload.body.attachment.originalName, "agent.txt");
 
-  // History records apiKeyId and apiKeyName
+  // History list and single-version detail both record apiKeyId and apiKeyName
   const hist = await bearer(
     writeCreated.token,
     `/workspaces/${websiteId}/items/${agentItemId}/history`,
@@ -344,6 +462,13 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
   assert.equal(hist.body.length, 2);
   assert.equal(hist.body[0].apiKeyId, writeCreated.key.id);
   assert.equal(hist.body[0].apiKeyName, "Claude Agent");
+  const histDetail = await bearer(
+    writeCreated.token,
+    `/workspaces/${websiteId}/items/${agentItemId}/history/1`,
+  );
+  assert.equal(histDetail.status, 200);
+  assert.equal(histDetail.body.apiKeyId, writeCreated.key.id);
+  assert.equal(histDetail.body.apiKeyName, "Claude Agent");
 
   // Write key CANNOT call session-only admin/key/workspace/transfer/guest routes
   for (const [method, path, body] of [
@@ -371,9 +496,60 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
     assert.equal(res.body.code, "session_required", `${method} ${path}`);
   }
 
-  // Write key cannot access Personal workspace
+  // Write key cannot access Personal workspace across reads, writes, receipts, or uploads
   assert.equal(
     (await bearer(writeCreated.token, paul.path + "/snapshot")).status,
+    404,
+  );
+  assert.equal(
+    (await bearer(writeCreated.token, `${paul.path}/items/${personalItem}`))
+      .status,
+    404,
+  );
+  assert.equal(
+    (
+      await bearer(
+        writeCreated.token,
+        `${paul.path}/items/${personalItem}/attachments/${personalFileId}`,
+      )
+    ).status,
+    404,
+  );
+  assert.equal(
+    (
+      await bearer(
+        writeCreated.token,
+        `${paul.path}/receipts/${personalMutation}`,
+      )
+    ).status,
+    404,
+  );
+  assert.equal(
+    (
+      await bearer(writeCreated.token, paul.path + "/commands", {
+        body: {
+          op: "create",
+          mutationId: randomUUID(),
+          itemId: randomUUID(),
+          baseVersion: "0",
+          data: { parentId: null, body: "Blocked write outside allowlist" },
+        },
+      })
+    ).status,
+    404,
+  );
+  const blockedWriteUpload = new FormData();
+  blockedWriteUpload.set("mutationId", randomUUID());
+  blockedWriteUpload.set("baseVersion", "2");
+  blockedWriteUpload.set("file", new Blob(["No"]), "no.txt");
+  assert.equal(
+    (
+      await bearer(
+        writeCreated.token,
+        `${paul.path}/items/${personalItem}/attachments`,
+        { body: blockedWriteUpload },
+      )
+    ).status,
     404,
   );
 
@@ -498,7 +674,8 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
     postZ = randomUUID(),
     postA = randomUUID(),
     otherRoot = randomUUID(),
-    grandchild = randomUUID();
+    grandchildZ = randomUUID(),
+    grandchildB = randomUUID();
 
   // Create Blog branch (sorted by name) and an unrelated root with a cross-branch link.
   await paul.call(paul.path + "/commands", {
@@ -529,12 +706,20 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
     baseVersion: "0",
     data: { parentId: blogId, body: "Alpha post" },
   });
+  // Create two children under postA (which has childSort=null and inherits "name" from blogId)
   await paul.call(paul.path + "/commands", {
     op: "create",
     mutationId: randomUUID(),
-    itemId: grandchild,
+    itemId: grandchildZ,
     baseVersion: "0",
-    data: { parentId: postA, body: "Comment", targetId: postZ },
+    data: { parentId: postA, body: "Zeta comment", targetId: postZ },
+  });
+  await paul.call(paul.path + "/commands", {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: grandchildB,
+    baseVersion: "0",
+    data: { parentId: postA, body: "Beta comment" },
   });
   await paul.call(paul.path + "/commands", {
     op: "create",
@@ -563,13 +748,16 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
     201,
   );
 
-  // Full snapshot ETag + 304 Not Modified
+  // Full snapshot ETag + Vary + 304 Not Modified
   const full1 = await fetch(origin + "/api/v1" + paul.path + "/snapshot", {
     headers: { Authorization: `Bearer ${token}` },
   });
   assert.equal(full1.status, 200);
   const fullEtag = full1.headers.get("etag")!;
   assert.ok(fullEtag);
+  const vary = (full1.headers.get("vary") ?? "").toLowerCase();
+  assert.match(vary, /\bauthorization\b/);
+  assert.match(vary, /\bcookie\b/);
   const full304 = await fetch(origin + "/api/v1" + paul.path + "/snapshot", {
     headers: {
       Authorization: `Bearer ${token}`,
@@ -580,7 +768,23 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
   assert.equal(await full304.text(), "");
   assert.equal(full304.headers.get("etag"), fullEtag);
 
-  // Subtree snapshot ?root=blogId returns only Blog + descendants in sorted name order (Alpha before Zebra)
+  // 35 concurrent valid Bearer requests from one IP never trip the 30/min invalid-Bearer cap
+  const burst = await Promise.all(
+    Array.from({ length: 35 }, () =>
+      fetch(origin + "/api/v1" + paul.path + "/snapshot", {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "If-None-Match": fullEtag,
+        },
+      }),
+    ),
+  );
+  assert.equal(
+    burst.every((r) => r.status === 304),
+    true,
+  );
+
+  // Subtree snapshot ?root=blogId returns only Blog + descendants in sorted name order
   const sub1 = await fetch(
     origin + "/api/v1" + paul.path + "/snapshot?root=" + blogId,
     { headers: { Authorization: `Bearer ${token}` } },
@@ -591,10 +795,23 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
   const subData = await sub1.json();
   assert.deepEqual(
     subData.items.map((i: { body: string }) => i.body),
-    ["Blog", "Alpha post", "Comment", "Zebra post"],
+    ["Blog", "Alpha post", "Beta comment", "Zeta comment", "Zebra post"],
   );
-  // Only internal subtree links survive (Comment -> Zebra post), not outside links
-  assert.deepEqual(subData.links, [{ sourceId: grandchild, targetId: postZ }]);
+  // Only internal subtree links survive (Zeta comment -> Zebra post), not outside links
+  assert.deepEqual(subData.links, [{ sourceId: grandchildZ, targetId: postZ }]);
+
+  // Nested subtree ?root=postA (childSort=null) still inherits "name" sort from ancestor blogId
+  const nestedSub = await fetch(
+    origin + "/api/v1" + paul.path + "/snapshot?root=" + postA,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+  assert.equal(nestedSub.status, 200);
+  const nestedData = await nestedSub.json();
+  assert.deepEqual(
+    nestedData.items.map((i: { body: string }) => i.body),
+    ["Alpha post", "Beta comment", "Zeta comment"],
+  );
+  assert.deepEqual(nestedData.links, []);
 
   const sub304 = await fetch(
     origin + "/api/v1" + paul.path + "/snapshot?root=" + blogId,
@@ -668,8 +885,17 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
     200,
   );
 
-  // Re-authenticate as other and verify active key cap (25) + revoke-all
+  // Re-authenticate as other and verify active key cap (25) + revoke-all preserves already-expired keys
   const other = await client("other");
+  const expiredCreated = await other.call(
+    "/api-keys",
+    { name: "Already Expired", scope: "read", allWorkspaces: true },
+    201,
+  );
+  await db.query(
+    "UPDATE api_keys SET expires_at = now() - interval '1 second' WHERE id=$1",
+    [expiredCreated.key.id],
+  );
   for (let i = 0; i < MAX_ACTIVE_API_KEYS; i++) {
     await other.call(
       "/api-keys",
@@ -689,6 +915,12 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
   );
   const revokedAll = await other.call("/api-keys/revoke-all", {});
   assert.equal(revokedAll.revokedCount, MAX_ACTIVE_API_KEYS);
+  const expiredRow = (
+    await db.query("SELECT revoked_at FROM api_keys WHERE id=$1", [
+      expiredCreated.key.id,
+    ])
+  ).rows[0];
+  assert.equal(expiredRow.revoked_at, null);
   // Cap is freed after revoke-all
   await other.call(
     "/api-keys",
@@ -696,7 +928,7 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
     201,
   );
 
-  // Invalid Bearer rate limit triggers 429 after 30 failures
+  // Invalid Bearer rate limit triggers 429 with Retry-After after 30 failures
   for (let i = 0; i < 30; i++) {
     const fail = await fetch(origin + "/api/v1/me", {
       headers: { Authorization: "Bearer cms_k1_deadbeef_" + "a".repeat(43) },
@@ -707,11 +939,12 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
     headers: { Authorization: "Bearer cms_k1_deadbeef_" + "a".repeat(43) },
   });
   assert.equal(throttled.status, 429);
+  assert.ok(Number(throttled.headers.get("retry-after")) >= 1);
   assert.equal((await throttled.json()).code, "rate_limited");
   assert.equal(
     (
       await db.query(
-        "SELECT count(*)::int n FROM api_keys WHERE account_id=$1 AND revoked_at IS NULL",
+        "SELECT count(*)::int n FROM api_keys WHERE account_id=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
         [other.actor],
       )
     ).rows[0].n,

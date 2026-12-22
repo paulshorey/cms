@@ -181,7 +181,9 @@ export async function revokeApiKey(
 
 export async function revokeAllApiKeys(pool: pg.Pool, accountId: string) {
   const result = await pool.query(
-    "UPDATE api_keys SET revoked_at=now() WHERE account_id=$1 AND revoked_at IS NULL",
+    `UPDATE api_keys SET revoked_at=now()
+     WHERE account_id=$1 AND revoked_at IS NULL
+       AND (expires_at IS NULL OR expires_at > now())`,
     [accountId],
   );
   return { revokedCount: result.rowCount ?? 0 };
@@ -198,11 +200,11 @@ export async function authenticateApiKey(
       accountId: string;
       scope: ApiKeyScope;
       allWorkspaces: boolean;
-      lastUsedAt: string | null;
+      needsTouch: boolean;
       workspaceIds: string[];
     }>(
       `SELECT k.id, k.account_id "accountId", k.scope, k.all_workspaces "allWorkspaces",
-         k.last_used_at "lastUsedAt",
+         (k.last_used_at IS NULL OR k.last_used_at < now() - interval '5 minutes') "needsTouch",
          ARRAY(SELECT workspace_id FROM api_key_workspaces WHERE api_key_id = k.id ORDER BY workspace_id) "workspaceIds"
        FROM api_keys k
        WHERE k.token_hash = $1
@@ -213,10 +215,7 @@ export async function authenticateApiKey(
   ).rows[0];
   if (!row) return undefined;
 
-  if (
-    !row.lastUsedAt ||
-    Date.now() - Date.parse(row.lastUsedAt) >= 5 * 60 * 1000
-  ) {
+  if (row.needsTouch) {
     await pool
       .query(
         `UPDATE api_keys SET last_used_at = now()

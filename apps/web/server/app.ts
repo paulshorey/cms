@@ -37,7 +37,7 @@ import {
   resetPasswordWithCode,
   revokeAllApiKeys,
   revokeApiKey,
-  snapshot,
+  snapshotFor,
   snapshotMeta,
   spaces,
   transaction,
@@ -113,12 +113,8 @@ function effectiveKeyRole(role: Role, scope: ApiKeyScope): Role {
   if (scope === "read") return "viewer";
   return role === "owner" ? "editor" : role;
 }
-const cookieOnlyPublicPaths = new Set([
-  "/login",
-  "/register",
-  "/password-reset/request",
-  "/password-reset/complete",
-]);
+const invalidBearerWindowMs = 60_000;
+const invalidBearerLimit = 30;
 export function application({
   pool,
   storage,
@@ -166,6 +162,73 @@ export function application({
     res.json({ ok: true, commit: process.env.RAILWAY_GIT_COMMIT_SHA });
   });
   app.use("/api/v1", api);
+  const invalidBearerHits = new Map<
+    string,
+    { count: number; resetAt: number }
+  >();
+  function invalidBearerKey(req: Request) {
+    return req.ip || req.socket.remoteAddress || "unknown";
+  }
+  function checkInvalidBearerLimit(req: Request, res: Response) {
+    const now = Date.now();
+    const key = invalidBearerKey(req);
+    const entry = invalidBearerHits.get(key);
+    if (!entry) return;
+    if (entry.resetAt <= now) {
+      invalidBearerHits.delete(key);
+      return;
+    }
+    if (entry.count >= invalidBearerLimit) {
+      res.set(
+        "Retry-After",
+        String(Math.max(1, Math.ceil((entry.resetAt - now) / 1000))),
+      );
+      throw new Fault(429, "rate_limited");
+    }
+  }
+  function recordInvalidBearer(req: Request) {
+    const now = Date.now();
+    if (invalidBearerHits.size >= 1024) {
+      for (const [k, entry] of invalidBearerHits)
+        if (entry.resetAt <= now) invalidBearerHits.delete(k);
+      while (invalidBearerHits.size >= 4096) {
+        const oldest = invalidBearerHits.keys().next().value;
+        if (oldest === undefined) break;
+        invalidBearerHits.delete(oldest);
+      }
+    }
+    const key = invalidBearerKey(req);
+    const entry = invalidBearerHits.get(key);
+    if (!entry || entry.resetAt <= now) {
+      invalidBearerHits.set(key, {
+        count: 1,
+        resetAt: now + invalidBearerWindowMs,
+      });
+      return;
+    }
+    entry.count++;
+  }
+  function requireCsrf(req: Request) {
+    if (["HEAD", "GET"].includes(req.method)) return;
+    const host = req.get("host");
+    const scheme =
+      secure ||
+      (privateHost && host && isTailscaleHostHeader(host, privateHost))
+        ? "https"
+        : "http";
+    requireThat(
+      req.get("X-CMS") === "1" &&
+        (!req.get("origin") ||
+          (!!host && req.get("origin") === scheme + "://" + host)),
+      403,
+      "csrf",
+    );
+  }
+  const csrfGuard: express.RequestHandler = (req, _res, next) => {
+    requireCsrf(req);
+    next();
+  };
+  const jsonBody = express.json({ limit: "2mb" });
   api.use((req, res, next) => {
     const start = performance.now();
     res.on("finish", () =>
@@ -182,29 +245,12 @@ export function application({
       ),
     );
     // Custom header forces a preflight for cookie-authenticated writes.
-    // Bearer API keys are not attached automatically by browsers and bypass cookie CSRF
-    // on non-public routes (auth middleware enforces strict Bearer validation with no fallback).
-    if (!["HEAD", "GET"].includes(req.method)) {
-      const hasBearer = /^Bearer\s/i.test(req.get("authorization") ?? "");
-      if (!hasBearer || cookieOnlyPublicPaths.has(req.path)) {
-        const host = req.get("host");
-        const scheme =
-          secure ||
-          (privateHost && host && isTailscaleHostHeader(host, privateHost))
-            ? "https"
-            : "http";
-        requireThat(
-          req.get("X-CMS") === "1" &&
-            (!req.get("origin") ||
-              (!!host && req.get("origin") === scheme + "://" + host)),
-          403,
-          "csrf",
-        );
-      }
-    }
+    // Requests carrying Authorization authenticate exclusively via Bearer on
+    // authenticated routes (no cookie fallback); public cookie routes still
+    // enforce csrfGuard directly before parsing JSON or hitting rate limits.
+    if (req.get("authorization") === undefined) requireCsrf(req);
     next();
   });
-  api.use(express.json({ limit: "2mb" }));
   api.use(
     session({
       name,
@@ -226,6 +272,8 @@ export function application({
   );
   api.post(
     "/login",
+    csrfGuard,
+    jsonBody,
     rateLimit({
       windowMs: 60_000,
       limit: 20,
@@ -262,6 +310,8 @@ export function application({
   );
   api.post(
     "/register",
+    csrfGuard,
+    jsonBody,
     rateLimit({
       windowMs: 60_000,
       limit: 20,
@@ -301,6 +351,8 @@ export function application({
   );
   api.post(
     "/password-reset/request",
+    csrfGuard,
+    jsonBody,
     rateLimit({
       windowMs: 60_000,
       limit: 20,
@@ -365,6 +417,8 @@ export function application({
   );
   api.post(
     "/password-reset/complete",
+    csrfGuard,
+    jsonBody,
     rateLimit({
       windowMs: 60_000,
       limit: 20,
@@ -398,24 +452,18 @@ export function application({
       res.json({ ok: true });
     },
   );
-  api.use(
-    rateLimit({
-      windowMs: 60_000,
-      limit: 30,
-      skip: (req) => !req.get("authorization"),
-      requestWasSuccessful: (_req, res) => res.statusCode !== 401,
-      skipSuccessfulRequests: true,
-      message: { code: "rate_limited" },
-    }),
-  );
   api.use(async (req, res, next) => {
     const authorization = req.get("authorization");
     if (authorization !== undefined) {
+      checkInvalidBearerLimit(req, res);
       const match = /^Bearer\s+(\S+)$/i.exec(authorization.trim());
       const apiKey = match
         ? await authenticateApiKey(pool, match[1])
         : undefined;
-      requireThat(apiKey, 401, "invalid_token");
+      if (!apiKey) {
+        recordInvalidBearer(req);
+        throw new Fault(401, "invalid_token");
+      }
       if (req.get("X-Expected-Account-Id"))
         requireThat(
           apiKey.accountId === req.get("X-Expected-Account-Id"),
@@ -468,6 +516,7 @@ export function application({
       message: { code: "rate_limited" },
     }),
   );
+  api.use(jsonBody);
   function requireSession(res: Response) {
     requireThat(res.locals.authMode === "session", 403, "session_required");
   }
@@ -607,37 +656,9 @@ export function application({
       true,
     );
   }
-  api.get(W + "/snapshot", async (req, res) => {
-    const w = String(req.params.w);
-    requireWorkspaceKeyAccess(res, w, "viewer");
-    const { root } = z.strictObject({ root: uuid.optional() }).parse(req.query);
-    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
-    const ifNoneMatch = req.get("if-none-match");
-    const result = await transaction(
-      pool,
-      async (db) => {
-        const { space } = await snapshotMeta(db, res.locals.actor, w, root);
-        const role = apiKey
-          ? effectiveKeyRole(space.role, apiKey.scope)
-          : space.role;
-        const etag = `"w:${w}:r:${space.revision}:${role}${root ? ":" + root : ""}"`;
-        if (matchesIfNoneMatch(ifNoneMatch, etag))
-          return { etag, notModified: true as const };
-        const data = await snapshot(db, res.locals.actor, w, root);
-        return {
-          etag,
-          notModified: false as const,
-          data: apiKey ? { ...data, role } : data,
-        };
-      },
-      true,
-    );
-    res.set("ETag", result.etag);
-    if (result.notModified) {
-      res.status(304).end();
-      return;
-    }
-    res.json(result.data);
+  api.use(W + "/members", (_req, res, next) => {
+    requireSession(res);
+    next();
   });
   api.get(W + "/members", async (req, res) => {
     requireSession(res);
@@ -677,6 +698,55 @@ export function application({
   };
   api.put(W + "/members/:member", member);
   api.delete(W + "/members/:member", member);
+  // Central defense-in-depth workspace allowlist and write-method scope gate
+  // for all non-member workspace routes (runs before multer on uploads).
+  api.use(W, (req, res, next) => {
+    requireWorkspaceKeyAccess(
+      res,
+      String(req.params.w),
+      ["GET", "HEAD"].includes(req.method) ? "viewer" : "editor",
+    );
+    next();
+  });
+  api.get(W + "/snapshot", async (req, res) => {
+    const w = String(req.params.w);
+    requireWorkspaceKeyAccess(res, w, "viewer");
+    const { root } = z.strictObject({ root: uuid.optional() }).parse(req.query);
+    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+    const ifNoneMatch = req.get("if-none-match");
+    const result = await transaction(
+      pool,
+      async (db) => {
+        const { space, root: rootItem } = await snapshotMeta(
+          db,
+          res.locals.actor,
+          w,
+          root,
+        );
+        const role = apiKey
+          ? effectiveKeyRole(space.role, apiKey.scope)
+          : space.role;
+        const etag = `"w:${w}:r:${space.revision}:${role}${root ? ":" + root : ""}"`;
+        if (matchesIfNoneMatch(ifNoneMatch, etag))
+          return { etag, notModified: true as const };
+        const data = await snapshotFor(db, space, rootItem);
+        return {
+          etag,
+          notModified: false as const,
+          data: apiKey ? { ...data, role } : data,
+        };
+      },
+      true,
+    );
+    res.set("ETag", result.etag);
+    res.vary("Authorization");
+    res.vary("Cookie");
+    if (result.notModified) {
+      res.status(304).end();
+      return;
+    }
+    res.json(result.data);
+  });
   api.get(I, async (req, res) => {
     res.json(await read(req, res, "viewer", detail));
   });

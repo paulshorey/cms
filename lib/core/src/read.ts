@@ -2,7 +2,7 @@ import { sortedTree } from "./order.ts";
 import { modeFor } from "./ordering.ts";
 import type { DB } from "./db.ts";
 import { access, requireThat } from "./db.ts";
-import type { Item, FileInfo, Detail, Link, Snapshot } from "./model.ts";
+import type { Item, FileInfo, Detail, Link, Snapshot, Space } from "./model.ts";
 
 export const itemColumns = `i.id,i.body,i.parent_id "parentId",i.version,i.archived,i.sort_key "sortKey",i.sort_date "sortDate",i.child_sort "childSort",i.number_value "numberValue",i.date_value "dateValue",i.task_status "taskStatus",i.completed_at "completedAt",i.due_on "dueOn",i.created_by "createdBy",i.updated_by "updatedBy",i.created_at "createdAt",i.updated_at "updatedAt",i.source_created_at "sourceCreatedAt",i.source_updated_at "sourceUpdatedAt"`;
 export const fileColumns = `a.id,a.item_id "itemId",a.byte_size "byteSize",a.created_at "createdAt",a.created_by "createdBy",a.media_type "mediaType",a.original_name "originalName"`;
@@ -48,13 +48,12 @@ export async function snapshotMeta(
   const root = rootId ? await active(db, w, rootId) : undefined;
   return { space, root };
 }
-export async function snapshot(
+export async function snapshotFor(
   db: DB,
-  actor: string,
-  w: string,
-  rootId?: string,
+  space: Space,
+  root?: Item,
 ): Promise<Snapshot> {
-  const { space, root } = await snapshotMeta(db, actor, w, rootId);
+  const w = space.id;
   if (root) {
     const items = (
       await db.query<Item>(
@@ -106,6 +105,15 @@ export async function snapshot(
     if (!names.has(file.itemId)) names.set(file.itemId, file.originalName);
   const tree = sortedTree({ ...space, items }, (id) => names.get(id));
   return { ...space, items: [...tree.visible.values()], ...edges };
+}
+export async function snapshot(
+  db: DB,
+  actor: string,
+  w: string,
+  rootId?: string,
+): Promise<Snapshot> {
+  const { space, root } = await snapshotMeta(db, actor, w, rootId);
+  return snapshotFor(db, space, root);
 }
 export async function detail(db: DB, w: string, id: string): Promise<Detail> {
   const item = await active(db, w, id);
