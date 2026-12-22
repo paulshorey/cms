@@ -422,7 +422,9 @@ export function Auth({
           {resetComplete ? (
             <div>
               <p role="status">
-                Password updated. You can now sign in with your new password.
+                Password updated. Active browser sessions have been signed
+                out—you can now sign in with your new password. Existing API
+                keys remain active; review or revoke them in API keys if needed.
               </p>
               <div className="actions">
                 <button

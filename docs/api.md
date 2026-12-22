@@ -1,26 +1,30 @@
 # HTTP API v1
 
-All paths start with `/api/v1`. Use same-origin requests, JSON and the HTTP-only session cookie. Writes require `X-CMS: 1` and a matching Origin when sent. After authentication include `X-Expected-Account-Id` on every write and retry. The session defines the actor. Calendar dates are YYYY-MM-DD. Timestamps are ISO UTC. Versions, revision counters, sort keys, byte sizes and signed decimal values travel as strings.
+All paths start with `/api/v1`. Human browser sessions use same-origin JSON requests, the HTTP-only session cookie, `X-CMS: 1` (with matching Origin when sent), and `X-Expected-Account-Id` on writes and retries. Automated clients (AI agents and website backend scripts) authenticate with `Authorization: Bearer <token>` using a scoped API key (`cms_k1_...`) without cookies, `X-CMS: 1`, or `X-Expected-Account-Id` (though `X-Expected-Account-Id` is still checked if supplied). Never mix both: any request carrying an `Authorization` header is verified exclusively as a Bearer key with no cookie fallback. The session or API key defines the actor. Calendar dates are YYYY-MM-DD. Timestamps are ISO UTC. Versions, revision counters, sort keys, byte sizes and signed decimal values travel as strings.
 
-| Request                               | Result or body                                                                                 |
-| ------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| POST /register                        | username, password (8–1,024 chars), optional captureAttempt; creates Personal workspace, 201   |
-| POST /login                           | username (case-insensitive) and password, optional captureAttempt; returns accountId           |
-| POST /password-reset/request          | username; returns public requestId and texts a 30-min code to the configured operator if valid |
-| POST /password-reset/complete         | requestId, 32-hex code, new password (8–1,024 chars); updates password and revokes sessions    |
-| GET /me                               | accountId, username, captureAttempt and workspaces with name, role and revision                |
-| POST /logout                          | empty JSON object, destroys session                                                            |
-| POST /workspaces                      | id and name. An exact owner retry is safe                                                      |
-| GET W/members                         | Owner and grants, owner only                                                                   |
-| PUT or DELETE W/members/{accountId}   | Owner sets role to editor or viewer, or revokes a grant                                        |
-| GET W/snapshot                        | Complete active items, links and attachment metadata at one revision                           |
-| GET W/items/{id}                      | Active item with outgoing IDs, backlinks and files                                             |
-| POST W/commands                       | One command and a compact version receipt                                                      |
-| GET W/receipts/{mutationId}           | Same authorized editor and workspace only                                                      |
-| GET W/items/{id}/history              | Descending pages of 25, optional beforeVersion                                                 |
-| GET W/items/{id}/history/{version}    | Recorded state and action details                                                              |
-| POST W/items/{id}/attachments         | One multipart file, mutationId, baseVersion, plus parentId on file-first creation              |
-| GET W/items/{id}/attachments/{fileId} | Private authenticated download of that exact active file                                       |
+| Request                               | Result or body                                                                                              |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| POST /register                        | username, password (8–1,024 chars), optional captureAttempt; creates Personal workspace, 201                |
+| POST /login                           | username (case-insensitive) and password, optional captureAttempt; returns accountId                        |
+| POST /password-reset/request          | username; returns public requestId and texts a 30-min code to the configured operator if valid              |
+| POST /password-reset/complete         | requestId, 32-hex code, new password (8–1,024 chars); updates password and revokes browser sessions         |
+| GET /me                               | accountId, username, authMode (`session` or `api_key`), captureAttempt/scope, and accessible workspaces     |
+| POST /logout                          | empty JSON object, destroys browser session (session-only)                                                  |
+| GET /api-keys                         | list API keys for this account (metadata and prefix only; session-only)                                     |
+| POST /api-keys                        | name, scope (`read`/`write`), allWorkspaces, workspaceIds, optional expiresInDays; returns key + token once |
+| DELETE /api-keys/{keyId}              | soft-revoke one owned API key (session-only)                                                                |
+| POST /api-keys/revoke-all             | soft-revoke all active API keys for this account (session-only)                                             |
+| POST /workspaces                      | id and name. An exact owner retry is safe (session-only)                                                    |
+| GET W/members                         | Owner and grants, owner only (session-only)                                                                 |
+| PUT or DELETE W/members/{accountId}   | Owner sets role to editor or viewer, or revokes a grant (session-only)                                      |
+| GET W/snapshot                        | Complete active items, links and files (optional `?root={itemId}` subtree; supports `ETag` / `304`)         |
+| GET W/items/{id}                      | Active item with outgoing IDs, backlinks and files                                                          |
+| POST W/commands                       | One command and a compact version receipt                                                                   |
+| GET W/receipts/{mutationId}           | Same authorized editor and workspace only                                                                   |
+| GET W/items/{id}/history              | Descending pages of 25, optional beforeVersion; includes `apiKeyId` and `apiKeyName` when edited by a key   |
+| GET W/items/{id}/history/{version}    | Recorded state, action details and optional key attribution                                                 |
+| POST W/items/{id}/attachments         | One multipart file, mutationId, baseVersion, plus parentId on file-first creation                           |
+| GET W/items/{id}/attachments/{fileId} | Private authenticated download of that exact active file                                                    |
 
 W means `/workspaces/{workspaceId}`. Viewers can read active data and download files. Editors can change content and inspect all revisions of active items, including earlier text. Ownership alone controls membership. A workspace grant covers future items too.
 
@@ -51,7 +55,17 @@ Generate fresh UUIDs locally. Retry a lost response with the identical command, 
 
 An open or done task counts as content. Setting a deadline creates an open task if necessary. Removing task status clears both task dates. A decimal has up to 200 digits on each side of the point. Outgoing links count even while an archived target is hidden. A child, inbound link or empty body alone never qualifies. The database verifies this rule on commit. A new file-only item uses baseVersion 0 and multipart parentId equal to a UUID or `root`. Later uploads omit parentId. Default limit 25 MiB. Supported formats are JPEG, PNG, GIF, WebP, AVIF, PDF and UTF-8 TXT, Markdown or CSV. Downloads are attachments. There is no public object route.
 
-Errors include a stable code. Authentication failure is 401, insufficient role or wrong account 403, unavailable resources 404, stale version, mutation reuse or `username_taken` 409, oversized upload 413, unsupported file 415, invalid input, cycles, `invalid_username`, `invalid_password`, `invalid_reset_code` or missing content 422, and `recovery_unavailable` 503 when SMS recovery is unconfigured. Honor 429 Retry-After. A stale edit includes current authorized state when visible. Compare it against the latest draft. Issue a fresh command against the displayed version only after an explicit choice.
+Errors include a stable code. Authentication failure is 401 (`unauthenticated`, `invalid_login`, `invalid_token`), insufficient role, scope, session requirement or wrong account 403 (`forbidden`, `insufficient_scope`, `session_required`, `wrong_account`), unavailable resources 404, stale version, mutation reuse or `username_taken` 409, oversized upload 413, unsupported file 415, invalid input, cycles, `invalid_username`, `invalid_password`, `invalid_reset_code`, `invalid_name`, `workspaces_required`, `api_key_limit` or missing content 422, and `recovery_unavailable` 503 when SMS recovery is unconfigured. Honor 429 Retry-After. A stale edit includes current authorized state when visible. Compare it against the latest draft. Issue a fresh command against the displayed version only after an explicit choice.
+
+## API keys and conditional snapshots
+
+Create API keys from a human browser session (`POST /api/v1/api-keys`, up to 25 active keys per account). Each key has a `scope` (`read` or `write`), optional expiry, and either `allWorkspaces: true` or an explicit list of `workspaceIds` the account can currently access (at least `editor` for `write` keys). Effective workspace access is always the intersection of the account's live workspace membership role, the key's scope, and its workspace allowlist.
+
+- `read` keys can read `/me`, `W/snapshot` (full or `?root={itemId}`), `W/items/{id}`, and `W/items/{id}/attachments/{fileId}` inside their allowed workspaces. They receive `403 insufficient_scope` on writes, history, and receipts.
+- `write` keys can additionally submit `W/commands`, upload attachments, and read item history and receipts inside allowed writable workspaces.
+- API keys never have owner or account-administration capabilities: `/api-keys*`, `/workspaces` creation, `W/members*`, `/transfers/*`, `/guest/*`, and `/logout` all return `403 session_required`.
+- Per-key rate limits allow 300 reads/min and 60 writes/min; invalid Bearer attempts are throttled at 30/min per IP.
+- `GET W/snapshot` emits an `ETag` bound to workspace ID, revision, effective role, and optional `root` item ID. Sending `If-None-Match` returns `304 Not Modified` without reading the tree when unchanged (archived or inaccessible roots still return `404`). Pass `?root={itemId}` to fetch only an active item and its descendants in exact inherited sort order, with links filtered to endpoints inside that subtree.
 
 ## Sorting commands
 

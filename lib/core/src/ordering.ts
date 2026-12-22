@@ -86,6 +86,7 @@ export async function clearOverrides(
   w: string,
   actor: string,
   c: PolicyEdit,
+  apiKeyId?: string,
 ) {
   const reviewed = c.data.reset;
   if (!reviewed) return false;
@@ -113,12 +114,12 @@ export async function clearOverrides(
     `WITH cleared AS (
  UPDATE items SET child_sort=NULL,version=version+1,updated_by=$2,updated_at=clock_timestamp()
  WHERE workspace_id=$1 AND id=ANY($4::uuid[]) RETURNING *)
- INSERT INTO item_revisions(workspace_id,item_id,version,actor_id,mutation_id,action,state,change)
- SELECT $1,id,version,$2,$3,'setSort',jsonb_build_object('body',body,'parentId',parent_id,
+ INSERT INTO item_revisions(workspace_id,item_id,version,actor_id,api_key_id,mutation_id,action,state,change)
+ SELECT $1,id,version,$2,$5,$3,'setSort',jsonb_build_object('body',body,'parentId',parent_id,
  'sortKey',sort_key::text,'sortDate',sort_date::text,'childSort',NULL,'archived',archived,
  'numberValue',number_value::text,'dateValue',date_value,'taskStatus',task_status,'dueOn',due_on,'completedAt',completed_at),
  '{"inherited":true}' FROM cleared`,
-    [w, actor, c.mutationId, overrides.map((x) => x.id)],
+    [w, actor, c.mutationId, overrides.map((x) => x.id), apiKeyId ?? null],
   );
   return true;
 }
