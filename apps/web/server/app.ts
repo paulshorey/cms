@@ -34,6 +34,7 @@ import {
   findAccountByIdForLogin,
   history,
   isCurrentCredentialVersion,
+  isSessionLifetimeExpired,
   listAccountSessions,
   listApiKeys,
   membership,
@@ -858,20 +859,15 @@ export function application({
     const lastSeenMs = req.session.lastSeenAt
       ? Date.parse(req.session.lastSeenAt)
       : undefined;
-    const createdMs = req.session.createdAt
-      ? Date.parse(req.session.createdAt)
-      : undefined;
-    const idleExpired =
-      lastSeenMs !== undefined &&
-      !Number.isNaN(lastSeenMs) &&
-      nowMs - lastSeenMs > sessionIdleTimeoutMs;
-    const ageExpired =
-      createdMs !== undefined &&
-      !Number.isNaN(createdMs) &&
-      nowMs - createdMs > sessionMaxAgeMs;
-    if (idleExpired || ageExpired) {
+    if (
+      isSessionLifetimeExpired(req.session, nowMs, {
+        idleTimeoutMs: sessionIdleTimeoutMs,
+        maxAgeMs: sessionMaxAgeMs,
+      })
+    ) {
+      // Remove the stale server-side session without emitting a cookie-clearing
+      // header that could erase a concurrently rotated or newly signed-in cookie.
       await new Promise<void>((ok) => req.session.destroy(() => ok()));
-      res.clearCookie(name, { secure, httpOnly: true, sameSite: "strict" });
       throw new Fault(401, "unauthenticated");
     }
 
@@ -886,7 +882,6 @@ export function application({
       ))
     ) {
       await new Promise<void>((ok) => req.session.destroy(() => ok()));
-      res.clearCookie(name, { secure, httpOnly: true, sameSite: "strict" });
       throw new Fault(401, "unauthenticated");
     }
     if (req.method !== "GET" || req.get("X-Expected-Account-Id"))
@@ -1188,11 +1183,12 @@ export function application({
     res.status(201).json(created);
   });
 
-  api.post("/api-keys/revoke-all", async (_req, res) => {
+  api.post("/api-keys/revoke-all", async (req, res) => {
     requireSession(res);
+    const guard = sessionGuardFor(req, res);
     res.json({
       ok: true,
-      ...(await revokeAllApiKeys(pool, res.locals.actor)),
+      ...(await revokeAllApiKeys(pool, res.locals.actor, guard)),
     });
   });
 
@@ -1229,9 +1225,15 @@ export function application({
 
   api.delete("/api-keys/:keyId", async (req, res) => {
     requireSession(res);
+    const guard = sessionGuardFor(req, res);
     res.json({
       ok: true,
-      ...(await revokeApiKey(pool, res.locals.actor, String(req.params.keyId))),
+      ...(await revokeApiKey(
+        pool,
+        res.locals.actor,
+        String(req.params.keyId),
+        guard,
+      )),
     });
   });
 

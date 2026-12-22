@@ -3403,3 +3403,516 @@ test("snapshot ETag distinguishes unrestricted ?root= representations from subtr
   assert.equal(replayed.status, 200);
   assert.deepEqual(replayed.body, committed.body);
 });
+
+test("revoke-all serializes cleanly with concurrent key rotation and creation, delayed 401 responses never clear rotated or fresh login cookies, and no-op batches preserve revision while persisting receipts", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const w = paul.w;
+
+  const bearerMe = (token: string) =>
+    fetch(origin + "/api/v1/me", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+  // --- Part 1: Concurrent revoke-all vs. key rotation & key creation across separate DB connections ---
+  const keyA = await paul.call(
+    "/api-keys",
+    {
+      name: "Rotatable Key A",
+      scope: "read",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      currentPassword: password,
+    },
+    201,
+  );
+
+  const waitForLockWaiters = async (minWaiters: number) => {
+    for (let i = 0; i < 150; i++) {
+      const waiting = await db.query<{ n: number }>(
+        "SELECT count(*)::int n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+      );
+      if ((waiting.rows[0]?.n ?? 0) >= minWaiters) return;
+      await wait(10);
+    }
+    assert.fail(`Timed out waiting for ${minWaiters} lock waiter(s)`);
+  };
+
+  // 1a. Hold rotation open AFTER it locks accounts + keyA, marks keyA revoked, and inserts replacementB
+  // (blocked on FOR KEY SHARE of workspaces during INSERT INTO api_key_workspaces), then start revoke-all!
+  const wsGate = await db.connect();
+  try {
+    await wsGate.query("BEGIN");
+    await wsGate.query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE", [
+      w,
+    ]);
+
+    const rotPromise = paul.call(
+      `/api-keys/${keyA.key.id}/rotate`,
+      { currentPassword: password },
+      201,
+    );
+    await waitForLockWaiters(1);
+
+    // Start revoke-all concurrently while rotation is uncommitted; it must wait on the account lock.
+    const revAllPromise = paul.call("/api-keys/revoke-all", {});
+    await waitForLockWaiters(2);
+
+    // Release workspace FK lock so rotation commits first, followed immediately by revoke-all.
+    await wsGate.query("ROLLBACK");
+    const [rotResult, revAllResult] = await Promise.all([
+      rotPromise,
+      revAllPromise,
+    ]);
+    assert.equal(revAllResult.revokedCount, 1);
+
+    // Replacement token B MUST be revoked and zero active keys may remain!
+    assert.equal((await bearerMe(keyA.token)).status, 401);
+    assert.equal((await bearerMe(rotResult.token)).status, 401);
+    const activeLeft = (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int n FROM api_keys WHERE account_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
+        [paul.actor],
+      )
+    ).rows[0].n;
+    assert.equal(activeLeft, 0);
+  } finally {
+    await wsGate.query("ROLLBACK").catch(() => {});
+    wsGate.release();
+  }
+
+  // 1b. Reverse ordering: hold revoke-all open AFTER it locks accounts (blocked on a row lock on sibling keyD),
+  // start rotation on keyC, then release -> revoke-all commits first and rotation rejects with 409 key_already_revoked!
+  const keyC = await paul.call(
+    "/api-keys",
+    {
+      name: "Target Key C",
+      scope: "read",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      currentPassword: password,
+    },
+    201,
+  );
+  const keyD = await paul.call(
+    "/api-keys",
+    {
+      name: "Sibling Key D",
+      scope: "read",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      currentPassword: password,
+    },
+    201,
+  );
+
+  const keyGate = await db.connect();
+  try {
+    await keyGate.query("BEGIN");
+    await keyGate.query("SELECT id FROM api_keys WHERE id = $1 FOR UPDATE", [
+      keyD.key.id,
+    ]);
+
+    const revFirstPromise = paul.call("/api-keys/revoke-all", {});
+    await waitForLockWaiters(1);
+
+    const rotSecondPromise = paul.call(
+      `/api-keys/${keyC.key.id}/rotate`,
+      { currentPassword: password },
+      409,
+    );
+    await waitForLockWaiters(2);
+
+    await keyGate.query("ROLLBACK");
+    const [revFirst, rotSecond] = await Promise.all([
+      revFirstPromise,
+      rotSecondPromise,
+    ]);
+    assert.equal(revFirst.revokedCount, 2);
+    assert.equal(rotSecond.code, "key_already_revoked");
+    assert.equal((await bearerMe(keyC.token)).status, 401);
+    assert.equal((await bearerMe(keyD.token)).status, 401);
+  } finally {
+    await keyGate.query("ROLLBACK").catch(() => {});
+    keyGate.release();
+  }
+
+  // 1c. Concurrent createApiKey open when revoke-all starts -> revoke-all waits and revokes the newly created key!
+  const createGate = await db.connect();
+  try {
+    await createGate.query("BEGIN");
+    await createGate.query(
+      "SELECT id FROM workspaces WHERE id = $1 FOR UPDATE",
+      [w],
+    );
+
+    const createPromise = paul.call(
+      "/api-keys",
+      {
+        name: "Concurrent Created Key",
+        scope: "read",
+        allWorkspaces: false,
+        workspaceIds: [w],
+        currentPassword: password,
+      },
+      201,
+    );
+    await waitForLockWaiters(1);
+
+    const revDuringCreatePromise = paul.call("/api-keys/revoke-all", {});
+    await waitForLockWaiters(2);
+
+    await createGate.query("ROLLBACK");
+    const [createdRes, revRes] = await Promise.all([
+      createPromise,
+      revDuringCreatePromise,
+    ]);
+    assert.equal(revRes.revokedCount, 1);
+    assert.equal((await bearerMe(createdRes.token)).status, 401);
+  } finally {
+    await createGate.query("ROLLBACK").catch(() => {});
+    createGate.release();
+  }
+
+  // --- Part 2: Delayed passive 401 after loading old session into memory MUST NOT erase rotated or newly logged-in browser cookies ---
+  const loginBrowser = async (username: string, pass: string) => {
+    const res = await fetch(origin + "/api/v1/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({ username, password: pass }),
+    });
+    assert.equal(res.status, 200);
+    const cookie = res.headers.get("set-cookie")!.split(";")[0];
+    const { accountId } = (await res.json()) as { accountId: string };
+    return { cookie, accountId };
+  };
+
+  let jar = await loginBrowser("other", password);
+  let browserCookie = jar.cookie;
+  const otherId = jar.accountId;
+
+  const applySetCookieHeader = (res: Response) => {
+    const raw = res.headers.get("set-cookie");
+    if (!raw) return;
+    const [pair] = raw.split(";");
+    const eq = pair.indexOf("=");
+    const val = eq >= 0 ? pair.slice(eq + 1) : "";
+    browserCookie = val ? pair : "";
+  };
+
+  const exerciseDelayed401Race = async (
+    rotateCall: (cookie: string) => Promise<Response>,
+  ) => {
+    const staleCookie = browserCookie;
+    let releasePausedCheck!: () => void;
+    let markPaused!: () => void;
+    const pausedPromise = new Promise<void>((resolve) => {
+      markPaused = resolve;
+    });
+    const gatePromise = new Promise<void>((resolve) => {
+      releasePausedCheck = resolve;
+    });
+
+    const origQuery = db.query.bind(db);
+    let intercepted = false;
+    (db as unknown as { query: typeof db.query }).query = (async (
+      ...args: Parameters<typeof db.query>
+    ) => {
+      const sql = typeof args[0] === "string" ? args[0] : "";
+      if (
+        !intercepted &&
+        sql.includes(
+          "SELECT 1 FROM accounts WHERE id=$1 AND credential_version=$2 AND session_version=$3",
+        )
+      ) {
+        intercepted = true;
+        markPaused();
+        await gatePromise;
+      }
+      return (origQuery as (...a: unknown[]) => unknown)(...args);
+    }) as typeof db.query;
+
+    try {
+      // Background request loads stale session into req.session, then pauses right before checking versions.
+      const backgroundReq = fetch(origin + "/api/v1/me", {
+        headers: { cookie: staleCookie },
+      });
+      await pausedPromise;
+      // Restore db.query immediately so rotation and subsequent checks run unintercepted.
+      (db as unknown as { query: typeof db.query }).query = origQuery;
+
+      const rotRes = await rotateCall(staleCookie);
+      assert.equal(rotRes.status, 200);
+      applySetCookieHeader(rotRes);
+      const replacementCookie = browserCookie;
+      assert.ok(replacementCookie);
+      assert.notEqual(replacementCookie, staleCookie);
+
+      // Resume older request -> fails version check with 401 and arrives LAST at the browser.
+      releasePausedCheck();
+      const delayed401 = await backgroundReq;
+      assert.equal(delayed401.status, 401);
+      assert.equal(delayed401.headers.get("set-cookie"), null);
+      applySetCookieHeader(delayed401);
+      assert.equal(browserCookie, replacementCookie);
+
+      // Replacement cookie stays authenticated; original cookie remains unusable.
+      assert.equal(
+        (
+          await fetch(origin + "/api/v1/me", {
+            headers: { cookie: browserCookie },
+          })
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await fetch(origin + "/api/v1/me", {
+            headers: { cookie: staleCookie },
+          })
+        ).status,
+        401,
+      );
+    } finally {
+      (db as unknown as { query: typeof db.query }).query = origQuery;
+      releasePausedCheck();
+    }
+  };
+
+  // Exercise delayed-401 arrival race for both revoke-others and password change!
+  await exerciseDelayed401Race((cookie) =>
+    fetch(origin + "/api/v1/sessions/revoke-others", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": otherId,
+      },
+      body: "{}",
+    }),
+  );
+
+  const nextOtherPass = "other-rotated-pass-2027!";
+  await exerciseDelayed401Race((cookie) =>
+    fetch(origin + "/api/v1/account/password", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": otherId,
+      },
+      body: JSON.stringify({
+        currentPassword: password,
+        newPassword: nextOtherPass,
+      }),
+    }),
+  );
+
+  // Idle-expired passive 401 also omits Set-Cookie, whereas explicit POST /logout clears the cookie.
+  const expiredJar = await loginBrowser("other", nextOtherPass);
+  await db.query(
+    "UPDATE session SET sess = jsonb_set(sess::jsonb, '{lastSeenAt}', to_jsonb($1::text))::json WHERE sess->>'accountId' = $2 AND sid <> ''",
+    [new Date(Date.now() - 20 * 86_400_000).toISOString(), otherId],
+  );
+  const passiveExpiredRes = await fetch(origin + "/api/v1/me", {
+    headers: { cookie: expiredJar.cookie },
+  });
+  assert.equal(passiveExpiredRes.status, 401);
+  assert.equal(passiveExpiredRes.headers.get("set-cookie"), null);
+
+  const freshJar = await loginBrowser("other", nextOtherPass);
+  browserCookie = freshJar.cookie;
+  applySetCookieHeader(passiveExpiredRes);
+  assert.equal(browserCookie, freshJar.cookie);
+
+  const logoutRes = await fetch(origin + "/api/v1/logout", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      cookie: browserCookie,
+      "X-CMS": "1",
+      "X-Expected-Account-Id": otherId,
+    },
+    body: "{}",
+  });
+  assert.equal(logoutRes.status, 200);
+  assert.ok(logoutRes.headers.get("set-cookie"));
+  applySetCookieHeader(logoutRes);
+  assert.equal(browserCookie, "");
+
+  // --- Part 3: No-op, mixed, replayed, reused, and failed-then-retried batch revision & receipt contract ---
+  const item1 = randomUUID(),
+    item2 = randomUUID();
+  const seedBatch = await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: item1,
+        baseVersion: "0",
+        data: { parentId: null, body: "Same text 1" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: item2,
+        baseVersion: "0",
+        data: { parentId: null, body: "Same text 2" },
+      },
+    ],
+  });
+  const baseRevision = String(seedBatch.workspaceRevision);
+
+  // 3a. Fresh batch containing only unchanged commands -> changed: false, unchanged revision, receipts persisted.
+  const noopBatchId = randomUUID(),
+    noopMut1 = randomUUID(),
+    noopMut2 = randomUUID();
+  const noopPayload = {
+    batchId: noopBatchId,
+    commands: [
+      {
+        op: "setText",
+        mutationId: noopMut1,
+        itemId: item1,
+        baseVersion: "1",
+        data: { body: "Same text 1" },
+      },
+      {
+        op: "setText",
+        mutationId: noopMut2,
+        itemId: item2,
+        baseVersion: "1",
+        data: { body: "Same text 2" },
+      },
+    ],
+  };
+  const noopAck = await paul.call(`${paul.path}/commands/batch`, noopPayload);
+  assert.equal(noopAck.changed, false);
+  assert.equal(noopAck.workspaceRevision, baseRevision);
+  assert.equal(
+    noopAck.results.every((r: { changed: boolean }) => r.changed === false),
+    true,
+  );
+  assert.deepEqual(
+    await paul.call(`${paul.path}/receipts/${noopBatchId}`),
+    noopAck,
+  );
+  assert.deepEqual(
+    await paul.call(`${paul.path}/receipts/${noopMut1}`),
+    noopAck.results[0],
+  );
+
+  // 3b. Exact replay of unchanged batch -> original response and unchanged revision.
+  const noopReplay = await paul.call(
+    `${paul.path}/commands/batch`,
+    noopPayload,
+  );
+  assert.deepEqual(noopReplay, noopAck);
+  assert.equal(
+    (await paul.call(`${paul.path}/snapshot`)).revision,
+    baseRevision,
+  );
+
+  // 3c. Reuse of batchId with different commands -> 409 mutation_reused.
+  const reusedErr = await paul.call(
+    `${paul.path}/commands/batch`,
+    {
+      batchId: noopBatchId,
+      commands: [
+        {
+          op: "setText",
+          mutationId: noopMut1,
+          itemId: item1,
+          baseVersion: "1",
+          data: { body: "Different text" },
+        },
+      ],
+    },
+    409,
+  );
+  assert.equal(reusedErr.code, "mutation_reused");
+
+  // 3d. Mixed changed and unchanged commands -> changed: true and exactly one revision increment.
+  const mixedAck = await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "setText",
+        mutationId: randomUUID(),
+        itemId: item1,
+        baseVersion: "1",
+        data: { body: "Same text 1" },
+      },
+      {
+        op: "setText",
+        mutationId: randomUUID(),
+        itemId: item2,
+        baseVersion: "1",
+        data: { body: "Changed text 2" },
+      },
+    ],
+  });
+  assert.equal(mixedAck.changed, true);
+  assert.equal(mixedAck.results[0].changed, false);
+  assert.equal(mixedAck.results[1].changed, true);
+  assert.equal(BigInt(mixedAck.workspaceRevision), BigInt(baseRevision) + 1n);
+
+  // 3e. Failed batch followed by a corrected retry reusing the uncommitted batchId and mutationIds -> 1 commit, no residual effects.
+  const retryBatchId = randomUUID(),
+    retryMut1 = randomUUID(),
+    retryMut2 = randomUUID();
+  const failedAttempt = await paul.call(
+    `${paul.path}/commands/batch`,
+    {
+      batchId: retryBatchId,
+      commands: [
+        {
+          op: "setText",
+          mutationId: retryMut1,
+          itemId: item1,
+          baseVersion: "1",
+          data: { body: "Tentative item1 edit" },
+        },
+        {
+          op: "setText",
+          mutationId: retryMut2,
+          itemId: item2,
+          baseVersion: "1",
+          data: { body: "Stale baseVersion on item2" },
+        },
+      ],
+    },
+    409,
+  );
+  assert.equal(failedAttempt.code, "stale_version");
+  assert.equal(failedAttempt.commandIndex, 1);
+  assert.equal((await paul.call(`${paul.path}/items/${item1}`)).version, "1");
+
+  const succeededRetry = await paul.call(`${paul.path}/commands/batch`, {
+    batchId: retryBatchId,
+    commands: [
+      {
+        op: "setText",
+        mutationId: retryMut1,
+        itemId: item1,
+        baseVersion: "1",
+        data: { body: "Committed item1 edit" },
+      },
+      {
+        op: "setText",
+        mutationId: retryMut2,
+        itemId: item2,
+        baseVersion: "2",
+        data: { body: "Committed item2 edit" },
+      },
+    ],
+  });
+  assert.equal(succeededRetry.changed, true);
+  assert.equal(
+    BigInt(succeededRetry.workspaceRevision),
+    BigInt(mixedAck.workspaceRevision) + 1n,
+  );
+});

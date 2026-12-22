@@ -86,21 +86,54 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   await load(p2);
 
   // Switch p to Website workspace and open API keys modal at 390px width.
+  // First simulate a transient 503 on GET /workspaces/:w/snapshot to verify fail-closed subtree discovery.
+  let failSubtreeSnapOnce = true;
+  await p.route(`**/api/v1/workspaces/${websiteId}/snapshot`, async (route) => {
+    if (failSubtreeSnapOnce) {
+      failSubtreeSnapOnce = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
   await p.getByLabel("Workspace", { exact: true }).selectOption(websiteId);
   await load(p);
+  failSubtreeSnapOnce = true;
   await click(p, "API keys");
 
   const dialog = p.getByRole("dialog", { name: "API keys" });
   await dialog.getByRole("heading", { name: "Create API key" }).waitFor();
+  await dialog
+    .getByText(/Couldn’t load workspace items for subtree scoping/)
+    .waitFor();
   assert.equal(
     await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
     true,
   );
 
-  // Wrong current password rejected before minting a key
+  // Attempting to create without retrying or checking explicit full-workspace confirmation is blocked.
   await dialog.getByLabel("Key name").fill("Blog Agent");
   await dialog.getByLabel("Permission").selectOption("write");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog
+    .getByText(/Retry loading items or confirm entire-workspace access\./)
+    .waitFor();
+
+  // Retry loading items recovers the subtree options and clears the error box.
+  await p.unroute(`**/api/v1/workspaces/${websiteId}/snapshot`);
+  await dialog
+    .getByRole("button", { name: "Retry loading items", exact: true })
+    .click();
   await dialog.getByLabel("Subtree scope").selectOption(blogBranchId);
+
+  // Wrong current password rejected before minting a key
   await dialog.getByLabel("Expiration").selectOption("30");
   await dialog.getByLabel("Current password").fill("wrong-password");
   await dialog
@@ -178,8 +211,8 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
     200,
   );
 
-  // Interrupted rotation recovery: let server commit rotation (revoking rotatedToken and issuing
-  // an unseen replacement), drop the rotation HTTP response, and fail the immediate GET /api-keys refresh.
+  // Interrupted rotation recovery (synthetic 502 gateway error after server commits rotation,
+  // revoking rotatedToken and issuing an unseen replacement, plus failed immediate GET /api-keys refresh).
   let lostReplacementToken = "";
   let failNextKeyList = true;
   await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
@@ -187,7 +220,11 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
     assert.equal(committed.status(), 201);
     lostReplacementToken = ((await committed.json()) as { token: string })
       .token;
-    await route.abort("connectionreset");
+    await route.fulfill({
+      status: 502,
+      contentType: "text/plain",
+      body: "Bad Gateway",
+    });
   });
   await p.route("**/api/v1/api-keys", async (route) => {
     if (failNextKeyList && route.request().method() === "GET") {

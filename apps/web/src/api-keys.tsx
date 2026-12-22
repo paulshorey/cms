@@ -99,6 +99,8 @@ export function ApiKeysModal({
     "idle" | "loading" | "ready" | "error"
   >("idle");
   const [subtreeNonce, setSubtreeNonce] = useState(0);
+  const [confirmFullOnSubtreeError, setConfirmFullOnSubtreeError] =
+    useState(false);
   const [expiresInDays, setExpiresInDays] = useState("90");
   const [currentPassword, setCurrentPassword] = useState("");
   const [rotatingId, setRotatingId] = useState<string>();
@@ -160,6 +162,7 @@ export function ApiKeysModal({
       : undefined;
 
   useEffect(() => {
+    setConfirmFullOnSubtreeError(false);
     if (!singleWorkspaceId) {
       setSubtreeOptions([]);
       setSubtreeState("idle");
@@ -185,7 +188,6 @@ export function ApiKeysModal({
         if (active) {
           setSubtreeOptions([]);
           setSubtreeState("error");
-          setRootItemId("");
         }
       });
     return () => {
@@ -211,6 +213,22 @@ export function ApiKeysModal({
       setError("Choose at least one workspace or allow all workspaces.");
       return;
     }
+    if (singleWorkspaceId && subtreeState === "loading") {
+      setError(
+        "Wait for workspace items to finish loading before creating a single-workspace key.",
+      );
+      return;
+    }
+    if (
+      singleWorkspaceId &&
+      subtreeState === "error" &&
+      !confirmFullOnSubtreeError
+    ) {
+      setError(
+        "Workspace items couldn’t be loaded. Retry loading items or confirm entire-workspace access.",
+      );
+      return;
+    }
     if (!currentPassword) {
       setError("Confirm your current password to create an API key.");
       return;
@@ -223,7 +241,10 @@ export function ApiKeysModal({
         scope,
         allWorkspaces,
         workspaceIds: allWorkspaces ? [] : effectiveSelected,
-        rootItemId: singleWorkspaceId && rootItemId ? rootItemId : null,
+        rootItemId:
+          singleWorkspaceId && subtreeState === "ready" && rootItemId
+            ? rootItemId
+            : null,
         expiresInDays: expiresInDays ? Number(expiresInDays) : null,
         currentPassword,
       });
@@ -232,6 +253,7 @@ export function ApiKeysModal({
       setCopyError(false);
       setName("");
       setRootItemId("");
+      setConfirmFullOnSubtreeError(false);
       setCurrentPassword("");
       await refresh();
     } catch (e) {
@@ -263,18 +285,14 @@ export function ApiKeysModal({
       setRotatePassword("");
       await refresh();
     } catch (e) {
-      const definitePreCommitReject =
-        e instanceof HttpError &&
-        ((e.status === 401 && e.code === "invalid_current_password") ||
-          e.status === 429 ||
-          e.status === 422);
+      const definitePreCommitReject = e instanceof HttpError && e.status < 500;
       if (!definitePreCommitReject && created?.key.id === key.id) {
         setCreated(undefined);
         setCopied(false);
         setCopyError(false);
       }
       const refreshed = await refresh(false);
-      if (e instanceof HttpError) {
+      if (definitePreCommitReject) {
         setError(
           keyError(e) +
             (refreshed
@@ -490,17 +508,29 @@ export function ApiKeysModal({
               </select>
             </label>
             {subtreeState === "error" && (
-              <small role="alert">
-                Couldn’t load workspace items for subtree scoping—creating a key
-                now grants access to the entire selected workspace.{" "}
-                <button
-                  type="button"
-                  className="quiet"
-                  onClick={() => setSubtreeNonce((n) => n + 1)}
-                >
-                  Retry loading items
-                </button>
-              </small>
+              <div className="subtree-error" role="alert">
+                <small>
+                  Couldn’t load workspace items for subtree scoping.{" "}
+                  <button
+                    type="button"
+                    className="quiet"
+                    onClick={() => setSubtreeNonce((n) => n + 1)}
+                  >
+                    Retry loading items
+                  </button>
+                </small>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={confirmFullOnSubtreeError}
+                    onChange={(e) =>
+                      setConfirmFullOnSubtreeError(e.target.checked)
+                    }
+                  />
+                  Grant access to the entire workspace without subtree
+                  restriction
+                </label>
+              </div>
             )}
           </>
         )}

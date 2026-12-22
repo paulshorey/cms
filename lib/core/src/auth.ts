@@ -257,7 +257,10 @@ export async function reservePasswordReset(
   });
 }
 
-async function revokeActiveKeysInTx(db: pg.PoolClient, accountId: string) {
+export async function revokeActiveKeysInTx(
+  db: Pick<pg.PoolClient, "query">,
+  accountId: string,
+) {
   const res = await db.query(
     `UPDATE api_keys SET revoked_at = now()
      WHERE account_id = $1 AND revoked_at IS NULL
@@ -334,6 +337,27 @@ export type SessionLifetimePolicy = {
   maxAgeMs?: number;
 };
 
+export function isSessionLifetimeExpired(
+  sess: { createdAt?: string; lastSeenAt?: string } | undefined,
+  nowMs: number,
+  policy: SessionLifetimePolicy = {},
+) {
+  if (
+    policy.idleTimeoutMs !== undefined &&
+    typeof sess?.lastSeenAt === "string"
+  ) {
+    const seenMs = Date.parse(sess.lastSeenAt);
+    if (!Number.isNaN(seenMs) && nowMs - seenMs > policy.idleTimeoutMs)
+      return true;
+  }
+  if (policy.maxAgeMs !== undefined && typeof sess?.createdAt === "string") {
+    const createdMs = Date.parse(sess.createdAt);
+    if (!Number.isNaN(createdMs) && nowMs - createdMs > policy.maxAgeMs)
+      return true;
+  }
+  return false;
+}
+
 function isLiveAccountSessionRow(
   row: StoredSessionRow,
   expectedCredentialVersion: number,
@@ -354,22 +378,7 @@ function isLiveAccountSessionRow(
   const sessRevokeVersion =
     typeof row.sess?.sessionVersion === "number" ? row.sess.sessionVersion : 0;
   if (sessRevokeVersion !== expectedSessionVersion) return false;
-  if (
-    policy.idleTimeoutMs !== undefined &&
-    typeof row.sess?.lastSeenAt === "string"
-  ) {
-    const seenMs = Date.parse(row.sess.lastSeenAt);
-    if (!Number.isNaN(seenMs) && nowMs - seenMs > policy.idleTimeoutMs)
-      return false;
-  }
-  if (
-    policy.maxAgeMs !== undefined &&
-    typeof row.sess?.createdAt === "string"
-  ) {
-    const createdMs = Date.parse(row.sess.createdAt);
-    if (!Number.isNaN(createdMs) && nowMs - createdMs > policy.maxAgeMs)
-      return false;
-  }
+  if (isSessionLifetimeExpired(row.sess, nowMs, policy)) return false;
   return true;
 }
 

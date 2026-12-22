@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type pg from "pg";
 import { access, requireThat, transaction, type DB } from "./db.ts";
-import { assertLiveAccountSession } from "./auth.ts";
+import { assertLiveAccountSession, revokeActiveKeysInTx } from "./auth.ts";
 import { active, fileColumns } from "./read.ts";
 import {
   label,
@@ -397,8 +397,10 @@ export async function revokeApiKey(
   pool: pg.Pool,
   accountId: string,
   keyId: string,
+  sessionGuard?: ApiKeySessionGuard,
 ) {
   return transaction(pool, async (db) => {
+    await lockVerifiedAccount(db, accountId, sessionGuard);
     const existing = (
       await db.query<{ revoked_at: string | null }>(
         "SELECT revoked_at FROM api_keys WHERE id=$1 AND account_id=$2 FOR UPDATE",
@@ -416,14 +418,16 @@ export async function revokeApiKey(
   });
 }
 
-export async function revokeAllApiKeys(pool: pg.Pool, accountId: string) {
-  const result = await pool.query(
-    `UPDATE api_keys SET revoked_at=now()
-     WHERE account_id=$1 AND revoked_at IS NULL
-       AND (expires_at IS NULL OR expires_at > now())`,
-    [accountId],
-  );
-  return { revokedCount: result.rowCount ?? 0 };
+export async function revokeAllApiKeys(
+  pool: pg.Pool,
+  accountId: string,
+  sessionGuard?: ApiKeySessionGuard,
+) {
+  return transaction(pool, async (db) => {
+    await lockVerifiedAccount(db, accountId, sessionGuard);
+    const revokedCount = await revokeActiveKeysInTx(db, accountId);
+    return { revokedCount };
+  });
 }
 
 export async function authenticateApiKey(
