@@ -1019,6 +1019,59 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
     201,
   );
 
+  // Editor downgraded to viewer cannot rotate a workspace write key (returns 409 scope_unavailable without revoking the key), then succeeds once restored to editor!
+  const editor = await client("editor");
+  await other.call(
+    `${other.path}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  const editorWriteKey = await editor.call(
+    "/api-keys",
+    {
+      name: "Editor Scoped Write Key",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [other.w],
+      currentPassword: password,
+    },
+    201,
+  );
+  await other.call(
+    `${other.path}/members/${editor.actor}`,
+    { role: "viewer" },
+    200,
+    "PUT",
+  );
+  const downgradedRotateErr = await editor.call(
+    `/api-keys/${editorWriteKey.key.id}/rotate`,
+    { currentPassword: password },
+    409,
+  );
+  assert.equal(downgradedRotateErr.code, "scope_unavailable");
+  assert.equal(
+    (
+      await db.query<{ revoked_at: string | null }>(
+        "SELECT revoked_at FROM api_keys WHERE id = $1",
+        [editorWriteKey.key.id],
+      )
+    ).rows[0].revoked_at,
+    null,
+  );
+  await other.call(
+    `${other.path}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  const restoredRotated = await editor.call(
+    `/api-keys/${editorWriteKey.key.id}/rotate`,
+    { currentPassword: password },
+    201,
+  );
+  assert.equal(restoredRotated.revokedKeyId, editorWriteKey.key.id);
+
   // Invalid Bearer rate limit triggers 429 with Retry-After after 30 failures
   for (let i = 0; i < 30; i++) {
     const fail = await fetch(origin + "/api/v1/me", {

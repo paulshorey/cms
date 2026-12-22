@@ -176,12 +176,32 @@ export function ApiKeysModal({
   const [busy, setBusy] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [sessionLost, setSessionLost] = useState(false);
+  const [accountChanged, setAccountChanged] = useState(false);
   const [error, setError] = useState("");
 
   function clearCreatedBanner() {
     setCreated(undefined);
     setCopied(false);
     setCopyError(false);
+  }
+
+  function confirmDiscardUncopiedToken(
+    action: "close" | "dismiss" | "replace",
+    replacingKeyId?: string,
+  ): boolean {
+    if (!created || copied) return true;
+    if (replacingKeyId && created.key.id === replacingKeyId) return true;
+    const knownInactive = keys?.some(
+      (k) => k.id === created.key.id && !isKeyActive(k),
+    );
+    if (knownInactive) return true;
+    const message =
+      action === "close"
+        ? `Close without copying the API key for "${created.key.name}"? You won’t be able to view this token again.`
+        : action === "dismiss"
+          ? `Dismiss the uncopied API key for "${created.key.name}"? You won’t be able to view this token again.`
+          : `Continue without copying the API key for "${created.key.name}"? Completing this action will replace its one-time token display, and you won’t be able to view it again.`;
+    return confirm(message);
   }
 
   function markKeysUnverified() {
@@ -192,18 +212,22 @@ export function ApiKeysModal({
 
   async function handleDefiniteKeyReject(e: HttpError) {
     setError(keyError(e));
-    const outcome = await keyList.recoverAfterDefiniteReject(e, () =>
-      refresh(false),
+    const outcome = await keyList.recoverAfterDefiniteReject(
+      e,
+      async () => (await refresh(false)) === "ok",
     );
     if (outcome === "session_invalid") {
       clearCreatedBanner();
       setRotatingId(undefined);
       setRotatePassword("");
       setSessionLost(e.status === 401);
+      setAccountChanged(e.code === "wrong_account");
     }
   }
 
-  async function refresh(clearError = true): Promise<boolean> {
+  async function refresh(
+    clearError = true,
+  ): Promise<"ok" | "auth_failed" | "failed" | "stale"> {
     const res = await keyList.runRefresh(() =>
       request<ApiKeySummary[]>("/api-keys", me.accountId),
     );
@@ -213,17 +237,21 @@ export function ApiKeysModal({
           markKeysUnverified();
           clearCreatedBanner();
           setSessionLost(res.error.status === 401);
+          setAccountChanged(res.error.code === "wrong_account");
           if (clearError) setError(keyError(res.error));
-        } else if (clearError) {
+          return "auth_failed";
+        }
+        if (clearError) {
           setError(
             "Couldn’t load API keys. Check your connection and try again.",
           );
         }
       }
-      return false;
+      return res.stale ? "stale" : "failed";
     }
     const loaded = res.items;
     setSessionLost(false);
+    setAccountChanged(false);
     setCreated((prev) =>
       prev && loaded.some((k) => k.id === prev.key.id && isKeyActive(k))
         ? prev
@@ -235,7 +263,7 @@ export function ApiKeysModal({
         : undefined,
     );
     if (clearError) setError("");
-    return true;
+    return "ok";
   }
 
   async function reloadKeys() {
@@ -366,6 +394,9 @@ export function ApiKeysModal({
       setError("Confirm your current password to create an API key.");
       return;
     }
+    if (!confirmDiscardUncopiedToken("replace")) {
+      return;
+    }
     const submittedPassword = currentPassword;
     setCurrentPassword("");
     keyList.invalidateRefreshes();
@@ -401,8 +432,12 @@ export function ApiKeysModal({
         result.key,
         ...(prev ?? []).filter((k) => k.id !== result.key.id),
       ]);
-      const refreshed = await refresh(false);
-      if (!refreshed) {
+      const refreshOutcome = await refresh(false);
+      if (refreshOutcome === "auth_failed") {
+        setError(
+          `API key "${result.key.name}" (${result.key.keyPrefix}…) was created and remains active, but your session ended or changed accounts before verification finished, so its one-time token was cleared. Sign back in to the issuing account and rotate or revoke that key.`,
+        );
+      } else if (refreshOutcome === "failed") {
         setError(
           "API key created—copy it above now. The full key list couldn’t be reloaded; click Reload keys once your connection returns to verify all keys.",
         );
@@ -411,8 +446,12 @@ export function ApiKeysModal({
       if (isDefinitePreCommitReject(e)) {
         await handleDefiniteKeyReject(e);
       } else {
-        const refreshed = await refresh(false);
-        if (!refreshed) {
+        const refreshOutcome = await refresh(false);
+        if (refreshOutcome === "auth_failed") {
+          setError(
+            "The key-creation response was interrupted and your session ended or changed accounts before verification finished. Sign back in to the issuing account—if the new key was created, rotate or revoke it before trying again.",
+          );
+        } else if (refreshOutcome !== "ok") {
           markKeysUnverified();
           setError(
             "The key-creation response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys—if the new key was created, rotate or revoke it before trying again.",
@@ -433,6 +472,9 @@ export function ApiKeysModal({
     if (busy) return;
     if (!rotatePassword) {
       setError("Confirm your current password to rotate this API key.");
+      return;
+    }
+    if (!confirmDiscardUncopiedToken("replace", key.id)) {
       return;
     }
     const submittedPassword = rotatePassword;
@@ -462,8 +504,12 @@ export function ApiKeysModal({
               : k,
           ),
       ]);
-      const refreshed = await refresh(false);
-      if (!refreshed) {
+      const refreshOutcome = await refresh(false);
+      if (refreshOutcome === "auth_failed") {
+        setError(
+          `API key "${result.key.name}" (${result.key.keyPrefix}…) was rotated and the replacement remains active, but your session ended or changed accounts before verification finished, so its one-time token was cleared. Sign back in to the issuing account and rotate or revoke that replacement key.`,
+        );
+      } else if (refreshOutcome === "failed") {
         setError(
           "API key rotated—copy the replacement key above now. The full key list couldn’t be reloaded; click Reload keys once your connection returns to verify all keys.",
         );
@@ -499,8 +545,14 @@ export function ApiKeysModal({
             ),
           );
         }
-        const refreshed = await refresh(false);
-        if (!refreshed) {
+        const refreshOutcome = await refresh(false);
+        if (refreshOutcome === "auth_failed") {
+          setError(
+            confirmedKeyRevoked
+              ? "That API key was already rotated or revoked, and your session ended or changed accounts before active keys could be reloaded. Sign back in to the issuing account and rotate or revoke any active replacement."
+              : "The rotation response was interrupted and your session ended or changed accounts before active keys could be reloaded. Sign back in to the issuing account—if this key moved to Revoked, rotate its active replacement to get a fresh token.",
+          );
+        } else if (refreshOutcome !== "ok") {
           markKeysUnverified();
           setError(
             confirmedKeyRevoked
@@ -555,8 +607,12 @@ export function ApiKeysModal({
           k.id === key.id && !k.revokedAt ? { ...k, revokedAt: nowIso } : k,
         ),
       );
-      const refreshed = await refresh(false);
-      if (!refreshed) {
+      const refreshOutcome = await refresh(false);
+      if (refreshOutcome === "auth_failed") {
+        setError(
+          "API key revoked, but your session ended or changed accounts before remaining keys could be reloaded. Sign back in to review active keys.",
+        );
+      } else if (refreshOutcome === "failed") {
         setError(
           "API key revoked, but the full key list couldn’t be reloaded. Click Reload keys once your connection returns to verify remaining keys.",
         );
@@ -573,8 +629,12 @@ export function ApiKeysModal({
       if (definitePreCommitReject) {
         await handleDefiniteKeyReject(e);
       } else {
-        const refreshed = await refresh(false);
-        if (!refreshed) {
+        const refreshOutcome = await refresh(false);
+        if (refreshOutcome === "auth_failed") {
+          setError(
+            "The revocation response was interrupted and your session ended or changed accounts before active keys could be reloaded. Sign back in to verify which keys remain active.",
+          );
+        } else if (refreshOutcome !== "ok") {
           markKeysUnverified();
           setError(
             "The revocation response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys to verify which keys remain active.",
@@ -615,8 +675,12 @@ export function ApiKeysModal({
       keyList.setItems((prev) =>
         prev?.map((k) => (isKeyActive(k) ? { ...k, revokedAt: nowIso } : k)),
       );
-      const refreshed = await refresh(false);
-      if (!refreshed) {
+      const refreshOutcome = await refresh(false);
+      if (refreshOutcome === "auth_failed") {
+        setError(
+          "All active API keys were revoked, but your session ended or changed accounts before the key list could be reloaded. Sign back in to confirm.",
+        );
+      } else if (refreshOutcome === "failed") {
         setError(
           "All active API keys were revoked, but the key list couldn’t be reloaded. Click Reload keys once your connection returns to confirm.",
         );
@@ -626,8 +690,12 @@ export function ApiKeysModal({
         await handleDefiniteKeyReject(e);
       } else {
         clearCreatedBanner();
-        const refreshed = await refresh(false);
-        if (!refreshed) {
+        const refreshOutcome = await refresh(false);
+        if (refreshOutcome === "auth_failed") {
+          setError(
+            "The revoke-all response was interrupted and your session ended or changed accounts before active keys could be reloaded. Sign back in to verify that no active keys remain.",
+          );
+        } else if (refreshOutcome !== "ok") {
           markKeysUnverified();
           setError(
             "The revoke-all response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys to verify that no active keys remain.",
@@ -714,13 +782,7 @@ export function ApiKeysModal({
 
   function requestClose() {
     if (busy) return;
-    if (
-      created &&
-      !copied &&
-      !confirm(
-        "Close without copying this new API key? You won’t be able to view this token again.",
-      )
-    ) {
+    if (!confirmDiscardUncopiedToken("close")) {
       return;
     }
     close();
@@ -766,7 +828,13 @@ export function ApiKeysModal({
             >
               {copied ? "Copied" : "Copy key"}
             </button>
-            <button type="button" onClick={() => clearCreatedBanner()}>
+            <button
+              type="button"
+              onClick={() => {
+                if (!confirmDiscardUncopiedToken("dismiss")) return;
+                clearCreatedBanner();
+              }}
+            >
               Done
             </button>
           </div>
@@ -1005,6 +1073,11 @@ export function ApiKeysModal({
         keysState === "error" ? (
           sessionLost ? (
             <p>Active API keys aren’t available until you sign in again.</p>
+          ) : accountChanged ? (
+            <p>
+              This tab’s account changed. Reload or sign back in to the issuing
+              account to view API keys.
+            </p>
           ) : (
             <p>
               Active API keys couldn’t be verified. Use Reload keys to check

@@ -396,6 +396,7 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
 
   // Expire the active key and verify it can be rotated directly from "Revoked or expired keys"
   // while genuinely revoked entries expose no Rotate button!
+  p.once("dialog", (d) => void d.accept());
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await db.query(
     "UPDATE api_keys SET expires_at = now() - interval '1 minute' WHERE account_id = $1 AND revoked_at IS NULL",
@@ -434,6 +435,7 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   );
 
   // Acknowledge the one-time token banner, close modal, sync Website, inspect item History, and confirm attribution.
+  p.once("dialog", (d) => void d.accept());
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await click(p, "Sync");
@@ -614,6 +616,17 @@ test("API keys & Account UI preserve freshly minted plaintext tokens against out
 
   await dialog.getByLabel("Key name").fill("Second OutOfOrder Key");
   await dialog.getByLabel("Current password").fill(password);
+  // Creating a second key while First OutOfOrder Key's token is uncopied prompts first; cancelling preserves token1 without POSTing!
+  p.once("dialog", (d) => void d.dismiss());
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  assert.equal(
+    await dialog.getByLabel("API key for First OutOfOrder Key").inputValue(),
+    token1,
+    "cancelling uncopied-token replacement prompt must preserve the first key's plaintext token",
+  );
+  p.once("dialog", (d) => void d.accept());
   await dialog
     .getByRole("button", { name: "Create API key", exact: true })
     .click();
@@ -631,6 +644,9 @@ test("API keys & Account UI preserve freshly minted plaintext tokens against out
     "stale manual Reload keys response must not overwrite newer key list or plaintext token",
   );
   await dialog.getByText("Second OutOfOrder Key", { exact: true }).waitFor();
+  await dialog
+    .getByLabel("API key for Second OutOfOrder Key")
+    .dispatchEvent("copy");
   await p.unroute("**/api/v1/api-keys");
 
   // --- 3. Confirmation password consumption on unavailable subtree (404) & api_key_limit (422) & already-revoked rotation (409) ---
@@ -742,6 +758,7 @@ test("API keys & Account UI preserve freshly minted plaintext tokens against out
     .getByRole("button", { name: "Confirm rotate", exact: true })
     .click();
   await dialog.getByText(/Copy this API key now/).waitFor();
+  p.once("dialog", (d) => void d.accept());
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
 
@@ -2505,7 +2522,14 @@ test("API keys and Account & security modals block Close and Escape dismissal wh
   await keyDialog.getByText("Active keys (1)").waitFor();
   await keyDialog.getByText("Revoked or expired keys (1)").waitFor();
 
-  // Acknowledge token via Done -> Close succeeds without prompt!
+  // Dismissing Done confirm keeps the uncopied token banner intact; accepting Done clears it so Close needs no further prompt!
+  p.once("dialog", (d) => void d.dismiss());
+  await keyDialog.getByRole("button", { name: "Done", exact: true }).click();
+  assert.equal(
+    await keyDialog.getByLabel("API key for InFlight Guarded Key").inputValue(),
+    rotatedToken,
+  );
+  p.once("dialog", (d) => void d.accept());
   await keyDialog.getByRole("button", { name: "Done", exact: true }).click();
   await closeKeyBtn.click();
   await keyDialog.waitFor({ state: "hidden" });
@@ -2626,4 +2650,243 @@ test("API keys and Account & security modals block Close and Escape dismissal wh
   await accDialog.getByText("Active sessions (1)").waitFor();
   await closeAccBtn.click();
   await accDialog.waitFor({ state: "hidden" });
+});
+
+test("uncopied plaintext tokens require confirmation before replacement by unrelated rotation or second creation, and post-issuance 401 refresh clears plaintext with accurate Sign in again recovery", async (t) => {
+  const { origin, client, password } = await fixture(t);
+  await client("paul");
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  await click(p, "API keys");
+  const dialog = p.getByRole("dialog", { name: "API keys" });
+  await dialog.getByText("No active API keys.").waitFor();
+
+  // --- 1. Create Key A & copy it, then create Key B (uncopied) and attempt to rotate unrelated Key A ---
+  await dialog.getByLabel("Key name").fill("Key Alpha");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByLabel("API key for Key Alpha").waitFor();
+  // Mark Key Alpha copied via onCopy so creating Key Beta does not need a discard prompt.
+  await dialog.getByLabel("API key for Key Alpha").dispatchEvent("copy");
+
+  await dialog.getByLabel("Key name").fill("Key Beta");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByLabel("API key for Key Beta").waitFor();
+  const betaToken = await dialog
+    .getByLabel("API key for Key Beta")
+    .inputValue();
+
+  // Open Rotate on unrelated Key Alpha (the second active key row, since newest Key Beta is first) while Key Beta is uncopied!
+  await dialog
+    .getByRole("button", { name: "Rotate", exact: true })
+    .nth(1)
+    .click();
+  await dialog
+    .getByLabel("Confirm password to rotate Key Alpha")
+    .fill(password);
+  // Cancelling the discard prompt keeps Key Beta's uncopied token banner without rotating Key Alpha!
+  p.once("dialog", (d) => void d.dismiss());
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  assert.equal(
+    await dialog.getByLabel("API key for Key Beta").inputValue(),
+    betaToken,
+  );
+  await dialog.getByText("Active keys (2)").waitFor();
+  assert.equal(
+    await dialog.getByText(/Revoked or expired keys/).count(),
+    0,
+    "cancelling unrelated key rotation must not send POST /rotate",
+  );
+
+  // Accepting the discard prompt when rotating unrelated Key Alpha encounters an interrupted 502 + failed 503 refresh
+  // marks inventory unverified while preserving Key Beta's uncopied token until Reload keys verifies state!
+  let failUnrelatedRotateOnce = true;
+  let failUnrelatedRefreshOnce = true;
+  await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    if (failUnrelatedRotateOnce) {
+      failUnrelatedRotateOnce = false;
+      await route.fulfill({
+        status: 502,
+        contentType: "text/plain",
+        body: "Bad Gateway",
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failUnrelatedRefreshOnce && route.request().method() === "GET") {
+      failUnrelatedRefreshOnce = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  p.once("dialog", (d) => void d.accept());
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /The rotation response was interrupted and active keys couldn’t be reloaded/i,
+    )
+    .waitFor();
+  assert.equal(
+    await dialog.getByLabel("API key for Key Beta").inputValue(),
+    betaToken,
+    "interrupted rotation of unrelated Key Alpha must not erase Key Beta's still-active token",
+  );
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog.getByText("Active keys (2)").waitFor();
+
+  // Confirming unrelated Key Alpha rotation when healthy replaces Key Beta's token with Key Alpha's replacement!
+  await dialog
+    .getByRole("button", { name: "Rotate", exact: true })
+    .nth(1)
+    .click();
+  await dialog
+    .getByLabel("Confirm password to rotate Key Alpha")
+    .fill(password);
+  p.once("dialog", (d) => void d.accept());
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog.getByLabel("API key for Key Alpha").waitFor();
+  await dialog.getByLabel("API key for Key Alpha").dispatchEvent("copy");
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+
+  // --- 2. Successful key creation followed by 401 on post-creation GET /api-keys ->
+  // clears plaintext banner, avoids "copy it above now", directs Sign in again + rotate/revoke, and recovers after re-login! ---
+  let failPostCreateAuth = true;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failPostCreateAuth && route.request().method() === "GET") {
+      failPostCreateAuth = false;
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await dialog.getByLabel("Key name").fill("Session Lost Create Key");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+
+  const createAlert = dialog.locator('[role="alert"]');
+  await createAlert
+    .filter({
+      hasText:
+        /API key "Session Lost Create Key" .* was created and remains active, but your session ended/i,
+    })
+    .waitFor();
+  assert.doesNotMatch(
+    await createAlert.innerText(),
+    /copy it above now/i,
+    "must never instruct user to copy a token banner that was cleared on 401",
+  );
+  assert.equal(await dialog.getByText(/Copy this API key now/).count(), 0);
+  await dialog
+    .getByText("Active API keys aren’t available until you sign in again.")
+    .waitFor();
+  await p.unroute("**/api/v1/api-keys");
+
+  await dialog
+    .getByRole("button", { name: "Sign in again", exact: true })
+    .click();
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  // Reopen API keys -> verify "Session Lost Create Key" is active in recovered inventory, then test post-rotation 401 recovery too!
+  await click(p, "API keys");
+  await dialog.getByText("Active keys (3)").waitFor();
+  await dialog.getByText("Session Lost Create Key", { exact: true }).waitFor();
+
+  let failPostRotateAuth = true;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failPostRotateAuth && route.request().method() === "GET") {
+      failPostRotateAuth = false;
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await dialog
+    .getByRole("button", { name: "Rotate", exact: true })
+    .first()
+    .click();
+  await dialog
+    .getByLabel("Confirm password to rotate Session Lost Create Key")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+
+  await dialog
+    .locator('[role="alert"]')
+    .filter({
+      hasText:
+        /API key "Session Lost Create Key" .* was rotated and the replacement remains active, but your session ended/i,
+    })
+    .waitFor();
+  assert.doesNotMatch(
+    await dialog.locator('[role="alert"]').innerText(),
+    /copy the replacement key above now/i,
+  );
+  assert.equal(await dialog.getByText(/Copy this API key now/).count(), 0);
+  await p.unroute("**/api/v1/api-keys");
+
+  await dialog
+    .getByRole("button", { name: "Sign in again", exact: true })
+    .click();
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  await click(p, "API keys");
+  await dialog.getByText("Active keys (3)").waitFor();
+  await dialog.getByText("Revoked or expired keys (2)").waitFor();
 });

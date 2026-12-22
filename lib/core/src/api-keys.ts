@@ -394,8 +394,8 @@ export async function rotateApiKey(
     } catch (err) {
       if (
         err instanceof Fault &&
-        err.status === 404 &&
-        err.code === "unavailable"
+        ((err.status === 404 && err.code === "unavailable") ||
+          (err.status === 403 && err.code === "forbidden"))
       ) {
         throw new Fault(409, "scope_unavailable");
       }

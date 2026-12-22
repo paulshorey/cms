@@ -532,6 +532,7 @@ export function mutate(
       "INSERT INTO mutation_receipts(workspace_id,actor_id,mutation_id,request_hash,result) VALUES($1,$2,$3,$4,$5)",
       [w, actor, mutationId, hash, result],
     );
+    await assertLiveWriteCredential(db, actor, w, credentialGuard, false);
     return result;
   });
 }
@@ -730,6 +731,13 @@ export async function mutateBatch(
          SELECT $1, $2, u.mutation_id, u.request_hash, u.result
          FROM unnest($3::uuid[], $4::text[], $5::jsonb[]) AS u(mutation_id, request_hash, result)`,
         [w, actor, receiptIds, receiptHashes, receiptPayloads],
+      );
+      await assertLiveWriteCredential(
+        db,
+        actor,
+        w,
+        options.credentialGuard,
+        false,
       );
       return batchAck;
     });

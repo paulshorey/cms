@@ -465,6 +465,13 @@ export function commitBatch(
       "UPDATE transfer_jobs SET status='complete',document=NULL,plan=NULL,request='{}' WHERE actor=$1 AND id=$2",
       [actor, id],
     );
+    await assertLiveWriteCredential(
+      db,
+      actor,
+      undefined,
+      credentialGuard,
+      false,
+    );
     return result;
   });
 }
@@ -527,4 +534,5 @@ export async function archiveCopy(
     "UPDATE transfer_receipts SET undone_at=now() WHERE actor=$1 AND operation=$2",
     [actor, operation],
   );
+  await assertLiveWriteCredential(db, actor, w, credentialGuard, false);
 }

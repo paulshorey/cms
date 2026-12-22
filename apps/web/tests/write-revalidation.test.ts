@@ -1254,3 +1254,371 @@ test("portable transfer commits, new-workspace imports, guest merges, and transf
     null,
   );
 });
+
+async function holdItemWriteLock(pool: pg.Pool, itemId: string) {
+  const locker = await pool.connect();
+  await locker.query("BEGIN");
+  await locker.query("SELECT id FROM items WHERE id = $1 FOR NO KEY UPDATE", [
+    itemId,
+  ]);
+  const pidRow = await locker.query<{ pid: number }>(
+    "SELECT pg_backend_pid() AS pid",
+  );
+  const holderPid = pidRow.rows[0].pid;
+
+  async function waitForBlockedWriter() {
+    for (let i = 0; i < 150; i++) {
+      const waiting = await pool.query(
+        "SELECT 1 FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0 AND $1 = ANY(pg_blocking_pids(pid))",
+        [holderPid],
+      );
+      if (waiting.rowCount && waiting.rowCount > 0) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error("Timed out waiting for writer to block on item row lock");
+  }
+
+  let released = false;
+  async function release() {
+    if (released) return;
+    released = true;
+    await locker.query("COMMIT").catch(() => {});
+    locker.release();
+  }
+
+  return { waitForBlockedWriter, release };
+}
+
+test("credentials that pass initial workspace-lock authorization but expire against clock_timestamp() during batch or guest-transfer execution roll back completely and succeed once on replacement retry", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const w = paul.w;
+
+  const itemA = randomUUID();
+  const itemB = randomUUID();
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: itemA,
+        baseVersion: "0",
+        data: { parentId: null, body: "Item A initial" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: itemB,
+        baseVersion: "0",
+        data: { parentId: null, body: "Item B initial" },
+      },
+    ],
+  });
+
+  // --- 1. API key passes initial assertLiveWriteCredential and executes command 0, then expires while command 1 is in progress ---
+  const shortKey = await paul.call(
+    "/api-keys",
+    {
+      name: "Mid-Batch Expiring Key",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      expiresInDays: 1,
+      currentPassword: password,
+    },
+    201,
+  );
+  const beforeSnap = await paul.call(`${paul.path}/snapshot`);
+  const beforeReceipts = (
+    await db.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM mutation_receipts WHERE workspace_id = $1",
+      [w],
+    )
+  ).rows[0].n;
+
+  // Hold itemB's row lock (NOT workspaces!) so the batch acquires workspaces FOR NO KEY UPDATE,
+  // PASSES initial assertLiveWriteCredential(), executes command 0 on itemA, and then blocks on itemB!
+  const itemBLock = await holdItemWriteLock(db, itemB);
+  await db.query(
+    "UPDATE api_keys SET expires_at = clock_timestamp() + interval '600 milliseconds' WHERE id = $1",
+    [shortKey.key.id],
+  );
+
+  const batchId = randomUUID();
+  const mutA = randomUUID();
+  const mutB = randomUUID();
+  let pendingMidBatch!: Promise<Response>;
+  try {
+    pendingMidBatch = fetch(`${origin}/api/v1/workspaces/${w}/commands/batch`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${shortKey.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        batchId,
+        commands: [
+          {
+            op: "setText",
+            mutationId: mutA,
+            itemId: itemA,
+            baseVersion: "1",
+            data: { body: "Item A updated before mid-batch expiry" },
+          },
+          {
+            op: "setText",
+            mutationId: mutB,
+            itemId: itemB,
+            baseVersion: "1",
+            data: { body: "Item B updated after mid-batch expiry" },
+          },
+        ],
+      }),
+    });
+    // Reaching itemB's row lock proves initial assertLiveWriteCredential() succeeded AND command 0 already ran!
+    await itemBLock.waitForBlockedWriter();
+    await wait(700);
+  } finally {
+    await itemBLock.release();
+  }
+
+  const expiredMidBatchRes = await pendingMidBatch;
+  assert.equal(expiredMidBatchRes.status, 401);
+  assert.equal(
+    ((await expiredMidBatchRes.json()) as { code: string }).code,
+    "invalid_token",
+  );
+  // Complete rollback: neither itemA (command 0) nor itemB (command 1), workspace revision, nor receipts persisted!
+  assert.deepEqual(await paul.call(`${paul.path}/snapshot`), beforeSnap);
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM mutation_receipts WHERE workspace_id = $1",
+        [w],
+      )
+    ).rows[0].n,
+    beforeReceipts,
+  );
+
+  // Rotate the expired key into a valid replacement and retry the exact same batch -> commits once!
+  const replacementKey = await paul.call(
+    `/api-keys/${shortKey.key.id}/rotate`,
+    { currentPassword: password },
+    201,
+  );
+  const retryBatchRes = await fetch(
+    `${origin}/api/v1/workspaces/${w}/commands/batch`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${replacementKey.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        batchId,
+        commands: [
+          {
+            op: "setText",
+            mutationId: mutA,
+            itemId: itemA,
+            baseVersion: "1",
+            data: { body: "Item A updated by replacement key" },
+          },
+          {
+            op: "setText",
+            mutationId: mutB,
+            itemId: itemB,
+            baseVersion: "1",
+            data: { body: "Item B updated by replacement key" },
+          },
+        ],
+      }),
+    },
+  );
+  assert.equal(retryBatchRes.status, 200);
+  assert.equal(
+    (await paul.call(`${paul.path}/items/${itemA}`)).body,
+    "Item A updated by replacement key",
+  );
+  assert.equal(
+    (await paul.call(`${paul.path}/items/${itemB}`)).body,
+    "Item B updated by replacement key",
+  );
+
+  // --- 2. Browser session passes initial workspace-lock authorization in commitBatch, then expires before guest-transfer commit completes ---
+  const editor = await client("editor");
+  const ew = editor.w;
+  const loginRes = await fetch(`${origin}/api/v1/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CMS": "1" },
+    body: JSON.stringify({ username: "editor", password }),
+  });
+  assert.equal(loginRes.status, 200);
+  const expiringSessionCookie = loginRes.headers
+    .get("set-cookie")!
+    .split(";")[0];
+
+  const editorSnapBefore = (await editor.call(`${editor.path}/snapshot`)) as {
+    revision: string;
+    items: { id: string }[];
+  };
+  const guestSecret = randomBytes(32).toString("hex");
+  const guestJobId = randomUUID();
+  const guestNow = "2027-01-01T00:00:00.000Z";
+  const guestWire = new Blob(
+    [
+      JSON.stringify({
+        secret: guestSecret,
+        target: {
+          workspace: ew,
+          revision: editorSnapBefore.revision,
+          parent: null,
+          shared: false,
+        },
+        hashes: {},
+        forest: [
+          {
+            ref: "w01",
+            name: "Temporary",
+            revision: "1",
+            roots: [{ ref: "n01", hiddenByAncestor: false }],
+            nodes: [
+              {
+                ref: "n01",
+                body: "Guest note rolled back on mid-commit session expiry",
+                parent: null,
+                order: "1",
+                archived: false,
+                numberValue: null,
+                dateValue: null,
+                taskStatus: null,
+                dueOn: null,
+                completedAt: null,
+                createdAt: guestNow,
+                updatedAt: guestNow,
+                outgoing: [],
+                unresolved: [],
+                extensions: {},
+                attachments: [],
+              },
+            ],
+          },
+        ],
+      }),
+    ],
+    { type: "application/octet-stream" },
+  );
+  const regRes = await fetch(`${origin}/api/v1/guest/${guestJobId}`, {
+    method: "POST",
+    headers: {
+      cookie: expiringSessionCookie,
+      "X-CMS": "1",
+      "X-Expected-Account-Id": editor.actor,
+    },
+    body: guestWire,
+  });
+  assert.equal(regRes.status, 200);
+  const guestPlan = (await regRes.json()) as {
+    digest: string;
+    planId: string;
+    operation: string;
+  };
+
+  // Hold commitBatch's inner same-archive advisory lock (acquired AFTER workspaces FOR NO KEY UPDATE and AFTER initial assertLiveWriteCredential)!
+  const innerAdvLock = await holdAdvisoryWriteLock(
+    db,
+    editor.actor + guestPlan.digest,
+  );
+  // Set only this secondary editor session's 30-day createdAt deadline to +600ms (leaving whole-second store `expire` untouched)
+  // so middleware and initial assertLiveWriteCredential() pass with millisecond precision, then expire while blocked on innerAdvLock!
+  const expiringSid = (
+    await db.query<{ sid: string }>(
+      "SELECT sid FROM session WHERE sess->>'accountId' = $1 ORDER BY (sess->>'createdAt') DESC LIMIT 1",
+      [editor.actor],
+    )
+  ).rows[0].sid;
+  const nearDeadlineCreatedAt = new Date(
+    Date.now() - 30 * 86_400_000 + 600,
+  ).toISOString();
+  await db.query(
+    `UPDATE session
+     SET sess = jsonb_set(sess::jsonb, '{createdAt}', to_jsonb($2::text))::json
+     WHERE sid = $1`,
+    [expiringSid, nearDeadlineCreatedAt],
+  );
+
+  let pendingMidImport!: Promise<Response>;
+  try {
+    pendingMidImport = fetch(
+      `${origin}/api/v1/transfers/${guestJobId}/commit`,
+      {
+        method: "POST",
+        headers: {
+          cookie: expiringSessionCookie,
+          "Content-Type": "application/json",
+          "X-CMS": "1",
+          "X-Expected-Account-Id": editor.actor,
+        },
+        body: JSON.stringify({
+          planId: guestPlan.planId,
+          operation: guestPlan.operation,
+          acceptShared: false,
+          anotherCopy: false,
+        }),
+      },
+    );
+    // Blocking on innerAdvLock proves workspaces FOR NO KEY UPDATE and initial assertLiveWriteCredential() ALREADY succeeded!
+    await innerAdvLock.waitForBlockedWriter();
+    await wait(700);
+  } finally {
+    await innerAdvLock.release();
+  }
+
+  const expiredImportRes = await pendingMidImport;
+  assert.equal(expiredImportRes.status, 401);
+  assert.equal(
+    ((await expiredImportRes.json()) as { code: string }).code,
+    "unauthenticated",
+  );
+  assert.deepEqual(
+    await editor.call(`${editor.path}/snapshot`),
+    editorSnapBefore,
+  );
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM guest_claims WHERE secret_digest = $1",
+        [createHash("sha256").update(guestSecret).digest("hex")],
+      )
+    ).rows[0].n,
+    0,
+  );
+  assert.equal(
+    (
+      await db.query<{ status: string }>(
+        "SELECT status FROM transfer_jobs WHERE actor = $1 AND id = $2",
+        [editor.actor, guestJobId],
+      )
+    ).rows[0].status,
+    "ready",
+  );
+
+  // Retry with editor's valid active primary session -> commits cleanly once!
+  const committedGuest = (await editor.call(`/transfers/${guestJobId}/commit`, {
+    planId: guestPlan.planId,
+    operation: guestPlan.operation,
+    acceptShared: false,
+    anotherCopy: false,
+  })) as { roots: string[] };
+  assert.equal(committedGuest.roots.length, 1);
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM guest_claims WHERE secret_digest = $1",
+        [createHash("sha256").update(guestSecret).digest("hex")],
+      )
+    ).rows[0].n,
+    1,
+  );
+});
