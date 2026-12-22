@@ -1,8 +1,26 @@
+import { SchemaError, verifySchema } from "@cms/core";
 import { application } from "./app.ts";
 import { poolFor, serverConfig } from "./config.ts";
 import { storage } from "./files.ts";
 import { z } from "zod";
 const pool = poolFor();
+try {
+  await verifySchema(pool);
+} catch (err) {
+  console.error(
+    JSON.stringify(
+      err instanceof SchemaError
+        ? { event: "startup_failed", reason: "schema", message: err.message }
+        : {
+            event: "startup_failed",
+            kind: err instanceof Error ? err.name : "error",
+            code: (err as { code?: string })?.code,
+          },
+    ),
+  );
+  await pool.end().catch(() => {});
+  process.exit(1);
+}
 const env = process.env;
 const { secure, host, port, tailscaleHost } = serverConfig(env);
 const app = application({
@@ -25,7 +43,10 @@ if (app.locals.transferWorker) {
 }
 const server = app.listen(port, host, () => console.log("CMS ready"));
 server.requestTimeout = 180000;
-process.on("SIGTERM", () => {
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   clearInterval(timer);
   app.locals.transferWorker?.stop();
   server.close(async () => {
@@ -33,4 +54,6 @@ process.on("SIGTERM", () => {
     await app.locals.drainPasswordResets?.();
     await pool.end();
   });
-});
+}
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);

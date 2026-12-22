@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "build": "vite build && node --import tsx server/shell.ts",
-    "dev": "pnpm build && pnpm start",
+    "dev": "pnpm db:migrate && pnpm build && pnpm start",
     "start": "node --env-file-if-exists=.env --import tsx server/main.ts",
     "check": "tsc",
     "admin": "node --env-file-if-exists=.env --import tsx server/admin.ts",

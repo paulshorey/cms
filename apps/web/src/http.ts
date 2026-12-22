@@ -32,15 +32,28 @@ export async function request<T>(
       body === undefined ? undefined : multipart ? body : JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
-  const data = await response.json();
-  if (!response.ok)
+  const text = await response.text();
+  let parsed: unknown;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      if (response.ok) throw new SyntaxError("Invalid JSON response");
+    }
+  }
+  if (!response.ok) {
+    const data =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
     throw new HttpError(
       response.status,
-      data.code,
-      data.current,
+      typeof data.code === "string" ? data.code : "server_error",
+      data.current as Detail | undefined,
       Number(response.headers.get("Retry-After")) * 1000,
     );
-  return data;
+  }
+  return parsed as T;
 }
 export const uuid = () => crypto.randomUUID() as string;
 export async function digest(file: Blob) {

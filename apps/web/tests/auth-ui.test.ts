@@ -730,3 +730,130 @@ test("service worker update banner handles first install, visibilitychange, mult
     proxy.closeAllConnections();
   }
 });
+
+test("auth form distinguishes server errors and post-registration sign-in failures from network errors", async (t) => {
+  const { origin, p, apiSnapshot } = await setup(t);
+
+  // Non-JSON 502 error from /register reports HTTP 502 instead of generic connection error.
+  await p.goto(origin + "/signup");
+  await p.route(
+    "**/api/v1/register",
+    (route) =>
+      route.fulfill({
+        status: 502,
+        contentType: "text/html",
+        body: "<html><body>Bad Gateway</body></html>",
+      }),
+    { times: 1 },
+  );
+  await p.getByLabel("Username").fill("proxyfail");
+  await p.getByLabel("Password").fill("pass 1234");
+  await click(p, "Create account");
+  await p
+    .getByRole("alert")
+    .filter({
+      hasText:
+        /Couldn’t create account — the server returned an error \(HTTP 502\)/,
+    })
+    .waitFor();
+
+  // If /register succeeds (201) and follow-up /me fails with 500, UI explains account was created
+  // and reloading recovers the committed session and auto-merges temporary edits.
+  await p.goto(origin);
+  await text(p).waitFor();
+  await text(p).fill("Keep me");
+  await count(p, "1 item, 0 files");
+  await click(p, "Create account");
+  const dialog = p.getByRole("dialog");
+  let intercepted500 = false;
+  await p.route("**/api/v1/me", (route) => {
+    if (!intercepted500 && route.request().headers()["x-expected-account-id"]) {
+      intercepted500 = true;
+      return route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "server_error" }),
+      });
+    }
+    return route.continue();
+  });
+  await dialog.getByLabel("Username").fill("posterr");
+  await dialog.getByLabel("Password").fill("pass 1234");
+  await dialog
+    .getByRole("button", { name: "Create account", exact: true })
+    .click();
+  await dialog
+    .getByRole("alert")
+    .filter({
+      hasText:
+        /Account created, but finishing sign-in failed because the server returned an error \(HTTP 500\)/,
+    })
+    .waitFor();
+  await p.unroute("**/api/v1/me");
+
+  await p.reload();
+  await p.getByText(/Merged 1 item/).waitFor();
+  await banner(p).waitFor({ state: "detached" });
+  const recovered = await apiSnapshot("posterr", "pass 1234");
+  assert.equal(recovered.snap.items.length, 1);
+  assert.equal(recovered.snap.items[0].body, "Keep me");
+
+  // If /register succeeds (201) and /me rejects the session (401), UI mentions session/cookies.
+  await click(p, "Sign out");
+  await p.getByLabel("Password").waitFor();
+  await p.goto(origin + "/signup");
+  await p.getByLabel("Username").waitFor();
+  let intercepted401 = false;
+  await p.route("**/api/v1/me", (route) => {
+    if (!intercepted401 && route.request().headers()["x-expected-account-id"]) {
+      intercepted401 = true;
+      return route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+    }
+    return route.continue();
+  });
+  await p.getByLabel("Username").fill("cookieerr");
+  await p.getByLabel("Password").fill("pass 1234");
+  await click(p, "Create account");
+  await p
+    .getByRole("alert")
+    .filter({
+      hasText:
+        /Account created, but your browser session wasn’t accepted \(HTTP 401\)/,
+    })
+    .waitFor();
+  await p.unroute("**/api/v1/me");
+
+  // Sign-in distinguishes HTTP 500 server errors from 401 invalid credentials.
+  await p.getByRole("tab", { name: "Sign in", exact: true }).click();
+  await p.route(
+    "**/api/v1/login",
+    (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "server_error" }),
+      }),
+    { times: 1 },
+  );
+  await p.getByLabel("Username").fill("posterr");
+  await p.getByLabel("Password").fill("wrong pass!");
+  await click(p, "Sign in");
+  await p
+    .getByRole("alert")
+    .filter({
+      hasText: /Couldn’t sign in — the server returned an error \(HTTP 500\)/,
+    })
+    .waitFor();
+
+  await click(p, "Sign in");
+  await p
+    .getByRole("alert")
+    .filter({
+      hasText: /Couldn’t sign in\. Check your username and password\./,
+    })
+    .waitFor();
+});

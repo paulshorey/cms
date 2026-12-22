@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fixture } from "./fixture.ts";
 import {
   chunkSms,
@@ -9,8 +13,8 @@ import {
   SmsError,
   type SmsConfig,
 } from "../server/sms.ts";
-import { provision } from "@cms/core";
-import { hash } from "../server/config.ts";
+import { migrate, provision, SchemaError, verifySchema } from "@cms/core";
+import { hash, poolFor } from "../server/config.ts";
 
 const sampleSmsConfig: SmsConfig = {
   accountSid: "AC" + "1".repeat(32),
@@ -527,4 +531,147 @@ test("password reset enforces global 5-per-15-minute and 20-per-day caps under c
   });
   await drainPasswordResets();
   assert.equal(messages.length, 6);
+});
+
+test("verifySchema and server startup enforce required migrations, allow rollback rows and handle duplicate SIGTERM", async (t) => {
+  const adminURL = new URL(
+    process.env.CMS_TEST_ADMIN_URL ?? "postgresql://localhost/postgres",
+  );
+  assert(["localhost", "127.0.0.1", "[::1]"].includes(adminURL.hostname));
+  const admin = poolFor(adminURL.href);
+  const name = "cms_schema_test_" + randomUUID().replaceAll("-", "");
+  await admin.query("CREATE DATABASE " + name);
+  const url = new URL(adminURL);
+  url.pathname = "/" + name;
+  const db = poolFor(url.href);
+  const dir = await mkdtemp(join(tmpdir(), "cms-schema-"));
+  t.after(async () => {
+    await db.end();
+    await admin.query("DROP DATABASE " + name);
+    await admin.end();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // Unmigrated database fails verifySchema cleanly.
+  await assert.rejects(
+    () => verifySchema(db),
+    (err) =>
+      err instanceof SchemaError &&
+      /001_baseline\.sql/.test(err.message) &&
+      /pnpm db:migrate/.test(err.message),
+  );
+
+  const secret = "s".repeat(40);
+  const runServer = () =>
+    spawn(process.execPath, ["--import", "tsx", "server/main.ts"], {
+      cwd: new URL("..", import.meta.url),
+      env: {
+        ...process.env,
+        DATABASE_URL: url.href,
+        SESSION_SECRET: secret,
+        STORAGE_DIR: dir,
+        HOST: "127.0.0.1",
+        PORT: "0",
+        CMS_TRANSFERS: "off",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+  // Server refuses to start before migrations are applied and does not leak secrets.
+  {
+    const child = runServer();
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += String(chunk)));
+    child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+    const [code] = await new Promise<[number | null, NodeJS.Signals | null]>(
+      (resolve) => child.once("exit", (c, s) => resolve([c, s])),
+    );
+    assert.equal(code, 1);
+    assert.equal(stdout.includes("CMS ready"), false);
+    assert.match(stderr, /startup_failed/);
+    assert.match(stderr, /pnpm db:migrate/);
+    assert.equal(stderr.includes(secret), false);
+    assert.equal(stderr.includes(url.href), false);
+  }
+
+  // After migrating, verifySchema succeeds and tolerates extra newer rollback rows.
+  await migrate(db);
+  await verifySchema(db);
+  await db.query(
+    "INSERT INTO schema_migrations(name,sha) VALUES('999_future.sql','deadbeef')",
+  );
+  await verifySchema(db);
+  await db.query("DELETE FROM schema_migrations WHERE name='999_future.sql'");
+
+  // Missing required migrations and modified checksums are rejected.
+  const removed = (
+    await db.query<{ name: string; sha: string }>(
+      "DELETE FROM schema_migrations WHERE name IN ('005_account_recovery.sql','006_api_keys.sql') RETURNING name,sha",
+    )
+  ).rows;
+  await assert.rejects(
+    () => verifySchema(db),
+    (err) =>
+      err instanceof SchemaError &&
+      err.message.includes("005_account_recovery.sql") &&
+      err.message.includes("006_api_keys.sql"),
+  );
+  for (const row of removed)
+    await db.query("INSERT INTO schema_migrations(name,sha) VALUES($1,$2)", [
+      row.name,
+      row.sha,
+    ]);
+
+  const originalSha = (
+    await db.query<{ sha: string }>(
+      "SELECT sha FROM schema_migrations WHERE name='001_baseline.sql'",
+    )
+  ).rows[0].sha;
+  await db.query(
+    "UPDATE schema_migrations SET sha='tampered' WHERE name='001_baseline.sql'",
+  );
+  await assert.rejects(
+    () => verifySchema(db),
+    (err) =>
+      err instanceof SchemaError &&
+      err.message.includes("Modified migration 001_baseline.sql"),
+  );
+  await db.query(
+    "UPDATE schema_migrations SET sha=$1 WHERE name='001_baseline.sql'",
+    [originalSha],
+  );
+  await verifySchema(db);
+
+  // Migrated server boots cleanly and ignores duplicate SIGTERM without calling pool.end() twice.
+  {
+    const child = runServer();
+    let stdout = "";
+    let stderr = "";
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("Server did not print CMS ready: " + stderr)),
+        15000,
+      );
+      child.stdout.on("data", (chunk) => {
+        stdout += String(chunk);
+        if (stdout.includes("CMS ready")) {
+          clearTimeout(timeout);
+          resolve();
+        }
+      });
+      child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+      child.once("exit", (code) => {
+        clearTimeout(timeout);
+        reject(new Error(`Server exited early (${code}): ${stderr}`));
+      });
+    });
+    child.kill("SIGTERM");
+    child.kill("SIGTERM");
+    const [code] = await new Promise<[number | null, NodeJS.Signals | null]>(
+      (resolve) => child.once("exit", (c, s) => resolve([c, s])),
+    );
+    assert.equal(code, 0, stderr);
+    assert.equal(stderr.includes("Called end on pool more than once"), false);
+  }
 });
