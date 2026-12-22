@@ -187,6 +187,7 @@ export function freshDate(rows: Position[], now: number) {
 export function sortedTree(
   snapshot: Pick<Snapshot, "items" | "rootSort">,
   fileName: (id: string) => string | undefined,
+  rootParent: string | null = null,
 ) {
   const children = new Map<string | null, Item[]>();
   for (const row of snapshot.items) {
@@ -197,7 +198,7 @@ export function sortedTree(
   }
   const visible = new Map<string, Item>();
   const modes = new Map<string | null, SortMode>([
-    [null, snapshot.rootSort ?? defaultSort],
+    [rootParent, snapshot.rootSort ?? defaultSort],
   ]);
   const name = (i: Item) =>
     i.body.trim().split(/\r?\n/, 1)[0] ||
@@ -211,7 +212,7 @@ export function sortedTree(
     if (list.length > 1) list.sort(compareItems(modes.get(parent)!, name));
     return list;
   }
-  const stack = sorted(null).slice().reverse();
+  const stack = sorted(rootParent).slice().reverse();
   while (stack.length) {
     const i = stack.pop()!;
     if (visible.has(i.id)) continue;

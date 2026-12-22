@@ -709,6 +709,45 @@ nav {
   color: var(--green);
   padding: 0.45rem 0;
 }
+.key-row {
+  display: grid;
+  gap: 0.35rem;
+}
+.key-row .line {
+  margin: 0;
+}
+.key-row .actions {
+  margin-top: 0.4rem;
+}
+.key-badge {
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  background: #e4eee6;
+  color: var(--green);
+}
+.key-secret {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.86rem;
+}
+.key-snippet {
+  margin: 0.8rem 0 0;
+  padding: 0.75rem 0.9rem;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 0.8rem;
+  overflow-x: auto;
+}
+.key-workspaces {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0.4rem 0 0.8rem 1.4rem;
+}
+.key-workspaces .check {
+  margin: 0;
+}
 @media (max-width: 730px) {
   .transfer {
     padding: 1.2rem;

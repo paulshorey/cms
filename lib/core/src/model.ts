@@ -26,6 +26,28 @@ export const uuidV4 = z
   .regex(
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
   );
+export const apiKeyNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(100)
+  .refine(
+    (s) => s === s.toWellFormed() && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s),
+  );
+export const apiKeyScopeSchema = z.enum(["read", "write"]);
+export type ApiKeyScope = z.infer<typeof apiKeyScopeSchema>;
+export type ApiKeySummary = {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  scope: ApiKeyScope;
+  allWorkspaces: boolean;
+  workspaces: { id: string; name: string }[];
+  createdAt: string;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+};
 export const version = z
   .string()
   .regex(/^[1-9]\d{0,18}$/)
@@ -126,6 +148,8 @@ export type Identity = {
   guestMerge?: boolean;
   username?: string;
   captureAttempt?: string;
+  authMode?: "session" | "api_key";
+  scope?: ApiKeyScope;
   accountId: string;
   workspaces: Space[];
 };
@@ -184,6 +208,8 @@ export type Ack = {
 export type HistoryEntry = {
   version: string;
   actorId: string;
+  apiKeyId?: string | null;
+  apiKeyName?: string | null;
   action: string;
   recordedAt: string;
   preview: string;

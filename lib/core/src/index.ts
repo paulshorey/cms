@@ -1,5 +1,6 @@
 export * from "./db.ts";
 export * from "./auth.ts";
+export * from "./api-keys.ts";
 export * from "./read.ts";
 export * from "./write.ts";
 export * from "./portable.ts";

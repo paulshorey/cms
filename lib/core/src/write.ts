@@ -114,6 +114,7 @@ export function mutate(
   w: string,
   c: RequestCommand,
   objectKey?: string,
+  apiKeyId?: string,
 ): Promise<Ack> {
   const { itemId: id, mutationId, baseVersion } = c;
   const hash = createHash("sha256")
@@ -141,7 +142,7 @@ export function mutate(
     if (c.op === "setRootSort") {
       requireThat(id === w, 422, "wrong_workspace");
       requireThat(baseVersion === space.sortVersion, 409, "sorting_changed");
-      const reset = await clearOverrides(db, w, actor, c);
+      const reset = await clearOverrides(db, w, actor, c, apiKeyId);
       const changed = reset || space.rootSort !== c.data.mode;
       if (changed) {
         const r = await db.query(
@@ -228,7 +229,7 @@ export function mutate(
         next.body = c.data.body;
         break;
       case "setSort":
-        relationChanged = await clearOverrides(db, w, actor, c);
+        relationChanged = await clearOverrides(db, w, actor, c, apiKeyId);
         next.childSort = c.data.mode;
         change = { resetCount: c.data.reset?.length ?? 0 };
         break;
@@ -347,8 +348,18 @@ export function mutate(
         )
       ).rows[0].revision;
       await db.query(
-        "INSERT INTO item_revisions(workspace_id,item_id,version,actor_id,mutation_id,action,state,change) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
-        [w, id, next.version, actor, mutationId, c.op, state(next), change],
+        "INSERT INTO item_revisions(workspace_id,item_id,version,actor_id,api_key_id,mutation_id,action,state,change) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+        [
+          w,
+          id,
+          next.version,
+          actor,
+          apiKeyId ?? null,
+          mutationId,
+          c.op,
+          state(next),
+          change,
+        ],
       );
     }
     const result: Ack = {

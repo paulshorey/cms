@@ -1,4 +1,5 @@
 import { sortedTree } from "./order.ts";
+import { modeFor } from "./ordering.ts";
 import type { DB } from "./db.ts";
 import { access, requireThat } from "./db.ts";
 import type { Item, FileInfo, Detail, Link, Snapshot } from "./model.ts";
@@ -37,12 +38,62 @@ async function relations(db: DB, w: string, id: string | null) {
   ).rows;
   return { links, attachments };
 }
+export async function snapshotMeta(
+  db: DB,
+  actor: string,
+  w: string,
+  rootId?: string,
+) {
+  const space = await access(db, actor, w, "viewer");
+  const root = rootId ? await active(db, w, rootId) : undefined;
+  return { space, root };
+}
 export async function snapshot(
   db: DB,
   actor: string,
   w: string,
+  rootId?: string,
 ): Promise<Snapshot> {
-  const space = await access(db, actor, w, "viewer");
+  const { space, root } = await snapshotMeta(db, actor, w, rootId);
+  if (root) {
+    const items = (
+      await db.query<Item>(
+        `WITH RECURSIVE branch(id) AS (
+  SELECT $2::uuid
+  UNION ALL
+  SELECT i.id FROM items i JOIN branch b ON b.id=i.parent_id WHERE i.workspace_id=$1 AND NOT i.archived
+ )
+ SELECT ${visibleColumns} FROM items i JOIN branch b ON b.id=i.id WHERE i.workspace_id=$1 ORDER BY i.sort_date,i.sort_key,i.id`,
+        [w, root.id],
+      )
+    ).rows;
+    const ids = items.map((i) => i.id);
+    const links = (
+      await db.query<Link>(
+        `SELECT source_id "sourceId",target_id "targetId" FROM item_links
+ WHERE workspace_id=$1 AND source_id=ANY($2::uuid[]) AND target_id=ANY($2::uuid[])`,
+        [w, ids],
+      )
+    ).rows;
+    const attachments = (
+      await db.query<FileInfo>(
+        `SELECT ${fileColumns} FROM attachments a
+ WHERE workspace_id=$1 AND removed_at IS NULL AND item_id=ANY($2::uuid[])
+ ORDER BY a.import_order NULLS LAST,a.created_at,a.id`,
+        [w, ids],
+      )
+    ).rows;
+    const names = new Map<string, string>();
+    for (const file of attachments)
+      if (!names.has(file.itemId)) names.set(file.itemId, file.originalName);
+    const inherited = await modeFor(db, space, root.parentId);
+    const tree = sortedTree(
+      { rootSort: inherited, items },
+      (id) => names.get(id),
+      root.parentId,
+    );
+    return { ...space, items: [...tree.visible.values()], links, attachments };
+  }
   const items = (
     await db.query<Item>(
       `SELECT ${visibleColumns} FROM items i JOIN active_ids($1) v ON v.id=i.id WHERE i.workspace_id=$1 ORDER BY i.sort_date,i.sort_key,i.id`,
@@ -74,11 +125,14 @@ export async function history(
   version?: string,
 ) {
   await active(db, w, id);
-  const cols = 'version,actor_id "actorId",recorded_at "recordedAt",action';
+  const cols =
+    'r.version,r.actor_id "actorId",r.api_key_id "apiKeyId",k.name "apiKeyName",r.recorded_at "recordedAt",r.action';
+  const from =
+    "FROM item_revisions r LEFT JOIN api_keys k ON k.id=r.api_key_id";
   if (version) {
     const row = (
       await db.query(
-        `SELECT ${cols}, state,change FROM item_revisions WHERE workspace_id=$1 AND item_id=$2 AND version=$3`,
+        `SELECT ${cols}, r.state,r.change ${from} WHERE r.workspace_id=$1 AND r.item_id=$2 AND r.version=$3`,
         [w, id, version],
       )
     ).rows[0];
@@ -87,7 +141,7 @@ export async function history(
   }
   return (
     await db.query(
-      `SELECT ${cols},left(state->>'body',200) preview FROM item_revisions WHERE workspace_id=$1 AND item_id=$2 AND ($3::bigint IS NULL OR version<$3) ORDER BY version DESC LIMIT 25`,
+      `SELECT ${cols},left(r.state->>'body',200) preview ${from} WHERE r.workspace_id=$1 AND r.item_id=$2 AND ($3::bigint IS NULL OR r.version<$3) ORDER BY r.version DESC LIMIT 25`,
       [w, id, before],
     )
   ).rows;

@@ -20,6 +20,7 @@ import { Temporary } from "./guest";
 import { Pending } from "./guest-panel";
 import { recoverGuest } from "./guest-sync";
 import { Auth } from "./auth";
+import { ApiKeysModal } from "./api-keys";
 import "./style.css";
 
 function Workspace({
@@ -46,6 +47,7 @@ function Workspace({
   const [transfer, setTransfer] = useState<Intent | undefined>(() =>
     resume(me.accountId),
   );
+  const [showApiKeys, setShowApiKeys] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const navigation = React.useRef(0);
   useEffect(() => {
@@ -221,6 +223,13 @@ function Workspace({
           set={setTransfer}
         />
       )}
+      {showApiKeys && (
+        <ApiKeysModal
+          me={me}
+          activeWorkspaceId={space.id}
+          close={() => setShowApiKeys(false)}
+        />
+      )}
       <Pending key={me.accountId} me={me} sync={sync} />
       <header>
         <strong className="brand">✳ Outline</strong>
@@ -293,6 +302,12 @@ function Workspace({
             Backup &amp; restore
           </button>
         )}
+        <button
+          disabled={!sync.online || sync.failed}
+          onClick={() => setShowApiKeys(true)}
+        >
+          API keys
+        </button>
         <button onClick={() => void sync.sync(true)}>Sync</button>
         <button
           disabled={!sync.online || sync.failed}

@@ -163,6 +163,7 @@ function Versions({
           <small>
             v{r.version} · {r.action} ·{" "}
             {new Date(r.recordedAt).toLocaleString()} · {r.actorId}
+            {r.apiKeyName ? ` · via ${r.apiKeyName}` : ""}
           </small>
           <p>{r.preview}</p>
           <button

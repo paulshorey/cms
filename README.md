@@ -50,6 +50,10 @@ Wait for **Available offline** on a trusted browser before disconnecting. Text, 
 
 Use **Backup & restore** in the header to select one workspace. Use **Backup** or **Restore** on an item for a branch backup or to add children there directly. Downloads include a readable offline index. Preview the incoming tree before adding independent copies. Check [content backups](docs/backups.md) for limits, archive handling and recovery.
 
+## API keys for agents and backend scripts
+
+Use **API keys** in the workspace header to mint scoped Bearer tokens (`cms_k1_...`) with `read` or `write` permission, workspace allowlists, and optional expiration for AI agents and website backends. See [API](docs/api.md#api-keys-and-conditional-snapshots) for `Authorization: Bearer` usage, `ETag` / `304` caching, and `?root={itemId}` subtree snapshots.
+
 ## Design plans
 
 [Portable backups, restore and guest capture](docs/portable-content.md) records the design history and future plans for signed-in editor handoff.

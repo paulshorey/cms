@@ -14,18 +14,22 @@ export async function request<T>(
   account?: string,
   body?: unknown,
   signal?: AbortSignal,
+  method?: string,
 ): Promise<T> {
   const multipart = body instanceof FormData || body instanceof Blob;
   const timeout = AbortSignal.timeout(multipart ? 180000 : 20000);
   const response = await fetch("/api/v1" + path, {
-    method: body ? "POST" : "GET",
+    method: method ?? (body !== undefined ? "POST" : "GET"),
     cache: "no-store",
     headers: {
       "X-CMS": "1",
       ...(account ? { "X-Expected-Account-Id": account } : {}),
-      ...(body && !multipart ? { "Content-Type": "application/json" } : {}),
+      ...(body !== undefined && !multipart
+        ? { "Content-Type": "application/json" }
+        : {}),
     },
-    body: multipart ? body : JSON.stringify(body),
+    body:
+      body === undefined ? undefined : multipart ? body : JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   const data = await response.json();
