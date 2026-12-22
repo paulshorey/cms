@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { readdir } from "node:fs/promises";
 import { once } from "node:events";
 import { setTimeout as wait } from "node:timers/promises";
 import { fixture } from "./fixture.ts";
+import { sortedTree } from "@cms/core/order";
 import {
   Fault,
   LOGIN_IP_GLOBAL_LIMIT,
@@ -2412,5 +2414,609 @@ test("viewer subtree key metadata hides archived or ancestor-hidden root labels 
   assert.deepEqual(
     afterMembershipLoss.get(rotatedSubtree.key.id)?.workspaces,
     [],
+  );
+});
+
+test("revoke-others preserves pending SMS password reset while password change and reset completion invalidate older codes and surviving sessions", async (t) => {
+  const messages: string[] = [];
+  const { origin, db, password, drainPasswordResets } = await fixture(t, {
+    passwordReset: {
+      readConfig: () => sampleSmsConfig,
+      send: async (m) => {
+        messages.push(m);
+      },
+    },
+  });
+
+  const signInPaul = async (ua: string, pass: string = password) => {
+    const res = await fetch(origin + "/api/v1/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "User-Agent": ua,
+      },
+      body: JSON.stringify({ username: "paul", password: pass }),
+    });
+    assert.equal(res.status, 200);
+    const cookie = res.headers.get("set-cookie")!.split(";")[0];
+    const { accountId } = (await res.json()) as { accountId: string };
+    return { cookie, accountId };
+  };
+
+  const ownerSess = await signInPaul("Mozilla/5.0 Owner");
+  const stolenSess = await signInPaul("Mozilla/5.0 Stolen Session");
+
+  // 1. Legitimate owner requests a password reset code.
+  const resetReq1 = await (
+    await fetch(origin + "/api/v1/password-reset/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({ username: "paul" }),
+    })
+  ).json();
+  await drainPasswordResets();
+  assert.equal(messages.length, 1);
+  const code1 = /^Code: ([0-9a-f]{32})$/m.exec(messages[0])![1];
+
+  // 2. Attacker holding stolenSess repeatedly invokes revoke-others without knowing the password.
+  for (let round = 0; round < 2; round++) {
+    const rev = await fetch(origin + "/api/v1/sessions/revoke-others", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie: stolenSess.cookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": stolenSess.accountId,
+      },
+      body: "{}",
+    });
+    assert.equal(rev.status, 200);
+    stolenSess.cookie = rev.headers.get("set-cookie")!.split(";")[0];
+  }
+  assert.equal(
+    (
+      await fetch(origin + "/api/v1/me", {
+        headers: { cookie: ownerSess.cookie },
+      })
+    ).status,
+    401,
+  );
+
+  // 3. Owner's pending SMS reset code remains valid, updates the password, and revokes the attacker's rotated session!
+  const recoveredPass = "owner-recovered-pass-2027";
+  const complete1 = await fetch(origin + "/api/v1/password-reset/complete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CMS": "1" },
+    body: JSON.stringify({
+      requestId: resetReq1.requestId,
+      code: code1,
+      password: recoveredPass,
+    }),
+  });
+  assert.equal(complete1.status, 200);
+  assert.equal(
+    (
+      await fetch(origin + "/api/v1/me", {
+        headers: { cookie: stolenSess.cookie },
+      })
+    ).status,
+    401,
+  );
+
+  // 4. An actual password change continues to invalidate older reset codes.
+  await db.query(
+    "UPDATE password_resets SET requested_at = now() - interval '10 minutes' WHERE account_id = $1",
+    [ownerSess.accountId],
+  );
+  const freshOwner = await signInPaul(
+    "Mozilla/5.0 Owner Recovered",
+    recoveredPass,
+  );
+  const resetReq2 = await (
+    await fetch(origin + "/api/v1/password-reset/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({ username: "paul" }),
+    })
+  ).json();
+  await drainPasswordResets();
+  assert.equal(messages.length, 2);
+  const code2 = /^Code: ([0-9a-f]{32})$/m.exec(messages[1])![1];
+
+  const changedPass = "owner-changed-pass-2027";
+  const pwRes = await fetch(origin + "/api/v1/account/password", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      cookie: freshOwner.cookie,
+      "X-CMS": "1",
+      "X-Expected-Account-Id": freshOwner.accountId,
+    },
+    body: JSON.stringify({
+      currentPassword: recoveredPass,
+      newPassword: changedPass,
+    }),
+  });
+  assert.equal(pwRes.status, 200);
+
+  const staleReset = await fetch(origin + "/api/v1/password-reset/complete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CMS": "1" },
+    body: JSON.stringify({
+      requestId: resetReq2.requestId,
+      code: code2,
+      password: "should-not-apply-2027",
+    }),
+  });
+  assert.equal(staleReset.status, 422);
+  assert.equal((await staleReset.json()).code, "invalid_reset_code");
+});
+
+test("scoped attachment upload retries honor existing receipts after item or parent archiving and reject items moved outside subtree", async (t) => {
+  const { origin, dir, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const w = paul.w;
+
+  const subRoot = randomUUID(),
+    subFolder = randomUUID(),
+    docItem = randomUUID(),
+    fileFirstItem = randomUUID();
+
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: subRoot,
+        baseVersion: "0",
+        data: { parentId: null, body: "Agent Root" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: subFolder,
+        baseVersion: "0",
+        data: { parentId: subRoot, body: "Staging Folder" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: docItem,
+        baseVersion: "0",
+        data: { parentId: subRoot, body: "Report Doc" },
+      },
+    ],
+  });
+
+  const subWrite = await paul.call(
+    "/api-keys",
+    {
+      name: "Upload Retry Agent",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      rootItemId: subRoot,
+      currentPassword: password,
+    },
+    201,
+  );
+
+  const countStoredFiles = async () =>
+    (await readdir(dir, { recursive: true, withFileTypes: true })).filter((d) =>
+      d.isFile(),
+    ).length;
+
+  const uploadWithKey = async (
+    targetItemId: string,
+    fields: { mutationId: string; baseVersion: string; parentId?: string },
+    content: string,
+    filename: string,
+  ) => {
+    const form = new FormData();
+    form.set("mutationId", fields.mutationId);
+    form.set("baseVersion", fields.baseVersion);
+    if (fields.parentId !== undefined) form.set("parentId", fields.parentId);
+    form.set("file", new Blob([content]), filename);
+    const res = await fetch(
+      `${origin}/api/v1${paul.path}/items/${targetItemId}/attachments`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${subWrite.token}` },
+        body: form,
+      },
+    );
+    return { status: res.status, body: await res.json() };
+  };
+
+  // 1. Existing-item upload commits, item is archived inside subtree, retry returns identical receipt with zero extra storage write.
+  const mExisting = randomUUID();
+  const up1 = await uploadWithKey(
+    docItem,
+    { mutationId: mExisting, baseVersion: "1" },
+    "Existing item attachment",
+    "report.txt",
+  );
+  assert.equal(up1.status, 200);
+  const filesAfterUp1 = await countStoredFiles();
+
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: docItem,
+    baseVersion: "2",
+    data: { archived: true },
+  });
+  const revAfterArchive1 = (await paul.call(`${paul.path}/snapshot`)).revision;
+
+  const up1Retry = await uploadWithKey(
+    docItem,
+    { mutationId: mExisting, baseVersion: "1" },
+    "Existing item attachment",
+    "report.txt",
+  );
+  assert.equal(up1Retry.status, 200);
+  assert.deepEqual(up1Retry.body, up1.body);
+  assert.equal(await countStoredFiles(), filesAfterUp1);
+  assert.equal(
+    (await paul.call(`${paul.path}/snapshot`)).revision,
+    revAfterArchive1,
+  );
+  const archivedDocDetail = await paul.call(
+    `${paul.path}/items/${docItem}?includeArchived=true`,
+  );
+  assert.equal(archivedDocDetail.attachments.length, 1);
+
+  // 2. First-file upload commits, created item moves elsewhere in subtree and original parent is archived: retry still returns receipt!
+  const mFirstFile = randomUUID();
+  const up2 = await uploadWithKey(
+    fileFirstItem,
+    { mutationId: mFirstFile, baseVersion: "0", parentId: subFolder },
+    "File-first payload",
+    "first.txt",
+  );
+  assert.equal(up2.status, 200);
+  const filesAfterUp2 = await countStoredFiles();
+
+  await paul.call(`${paul.path}/commands`, {
+    op: "move",
+    mutationId: randomUUID(),
+    itemId: fileFirstItem,
+    baseVersion: "1",
+    data: { parentId: subRoot },
+  });
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: subFolder,
+    baseVersion: "1",
+    data: { archived: true },
+  });
+  const revAfterMoveAndArchive = (await paul.call(`${paul.path}/snapshot`))
+    .revision;
+
+  const up2Retry = await uploadWithKey(
+    fileFirstItem,
+    { mutationId: mFirstFile, baseVersion: "0", parentId: subFolder },
+    "File-first payload",
+    "first.txt",
+  );
+  assert.equal(up2Retry.status, 200);
+  assert.deepEqual(up2Retry.body, up2.body);
+  assert.equal(await countStoredFiles(), filesAfterUp2);
+  assert.equal(
+    (await paul.call(`${paul.path}/snapshot`)).revision,
+    revAfterMoveAndArchive,
+  );
+
+  // 3. Moving the acknowledged item OUTSIDE the subtree causes retry to be rejected (404 unavailable).
+  await paul.call(`${paul.path}/commands`, {
+    op: "move",
+    mutationId: randomUUID(),
+    itemId: fileFirstItem,
+    baseVersion: "2",
+    data: { parentId: null },
+  });
+  const up2Outside = await uploadWithKey(
+    fileFirstItem,
+    { mutationId: mFirstFile, baseVersion: "0", parentId: subFolder },
+    "File-first payload",
+    "first.txt",
+  );
+  assert.equal(up2Outside.status, 404);
+  assert.equal(await countStoredFiles(), filesAfterUp2);
+});
+
+test("30-day absolute session lifetime caps metadata refreshes, rejects expired sessions across /me, /sessions, and transactions, and upgrades legacy sessions", async (t) => {
+  const { origin, db, password } = await fixture(t);
+  const signIn = async (ua: string) => {
+    const res = await fetch(origin + "/api/v1/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "User-Agent": ua,
+      },
+      body: JSON.stringify({ username: "paul", password }),
+    });
+    assert.equal(res.status, 200);
+    const cookie = res.headers.get("set-cookie")!.split(";")[0];
+    const { accountId } = (await res.json()) as { accountId: string };
+    return { cookie, accountId };
+  };
+
+  const control = await signIn("Mozilla/5.0 Control");
+  const overMaxAge = await signIn("Mozilla/5.0 Over30Days");
+  const nearDeadline = await signIn("Mozilla/5.0 Near30Days");
+  const legacyPre007 = await signIn("Mozilla/5.0 Legacy");
+
+  const rows = (
+    await db.query<{ sid: string; sess: { userAgent?: string } }>(
+      "SELECT sid, sess FROM session WHERE sess->>'accountId' = $1",
+      [control.accountId],
+    )
+  ).rows;
+  const sidFor = (needle: string) =>
+    rows.find((r) => r.sess.userAgent?.includes(needle))!.sid;
+  const overSid = sidFor("Over30Days");
+  const nearSid = sidFor("Near30Days");
+  const legacySid = sidFor("Legacy");
+
+  // 1. overMaxAge: createdAt 31 days ago, recent lastSeenAt (1 min ago), and future stored expire (+10 days).
+  const thirtyOneDaysAgo = new Date(Date.now() - 31 * 86_400_000).toISOString();
+  const oneMinAgo = new Date(Date.now() - 60_000).toISOString();
+  await db.query(
+    `UPDATE session
+     SET sess = jsonb_set(jsonb_set(sess::jsonb, '{createdAt}', to_jsonb($2::text)), '{lastSeenAt}', to_jsonb($3::text))::json,
+         expire = now() + interval '10 days'
+     WHERE sid = $1`,
+    [overSid, thirtyOneDaysAgo, oneMinAgo],
+  );
+
+  // Excluded from GET /sessions and rejected by transactional session guard AND GET /me!
+  const listed1 = (await (
+    await fetch(origin + "/api/v1/sessions", {
+      headers: {
+        cookie: control.cookie,
+        "X-Expected-Account-Id": control.accountId,
+      },
+    })
+  ).json()) as { userAgent: string | null }[];
+  assert.equal(
+    listed1.some((s) => s.userAgent?.includes("Over30Days")),
+    false,
+  );
+  await assert.rejects(
+    () =>
+      createApiKey(
+        db,
+        control.accountId,
+        { name: "Over30 Key", scope: "read", allWorkspaces: true },
+        {
+          expectedCredentialVersion: 0,
+          expectedSessionVersion: 0,
+          currentSessionId: overSid,
+          maxAgeMs: 30 * 86_400_000,
+        },
+      ),
+    (e: unknown) => e instanceof Fault && e.status === 401,
+  );
+  assert.equal(
+    (
+      await fetch(origin + "/api/v1/me", {
+        headers: { cookie: overMaxAge.cookie },
+      })
+    ).status,
+    401,
+  );
+  assert.equal(
+    (await db.query("SELECT 1 FROM session WHERE sid = $1", [overSid]))
+      .rowCount,
+    0,
+  );
+
+  // 2. nearDeadline: createdAt 29.9 days ago, lastSeenAt 10 minutes ago (triggers metadata touch).
+  // Both DB expire and GET /sessions expiresAt stay capped at createdAt + 30 days (~0.1 day from now, NOT renewed to +30 days!).
+  const createdNearMs = Date.now() - 29.9 * 86_400_000;
+  const createdNearIso = new Date(createdNearMs).toISOString();
+  const tenMinAgo = new Date(Date.now() - 10 * 60_000).toISOString();
+  await db.query(
+    `UPDATE session
+     SET sess = jsonb_set(jsonb_set(sess::jsonb, '{createdAt}', to_jsonb($2::text)), '{lastSeenAt}', to_jsonb($3::text))::json
+     WHERE sid = $1`,
+    [nearSid, createdNearIso, tenMinAgo],
+  );
+  const nearSessionsRes = await fetch(origin + "/api/v1/sessions", {
+    headers: {
+      cookie: nearDeadline.cookie,
+      "X-Expected-Account-Id": nearDeadline.accountId,
+    },
+  });
+  assert.equal(nearSessionsRes.status, 200);
+  const nearSummary = (
+    (await nearSessionsRes.json()) as {
+      current: boolean;
+      expiresAt: string;
+    }[]
+  ).find((s) => s.current)!;
+  const expectedCapMs = createdNearMs + 30 * 86_400_000;
+  assert.ok(
+    Math.abs(Date.parse(nearSummary.expiresAt) - expectedCapMs) < 5_000,
+    `expected capped expiresAt near ${new Date(expectedCapMs).toISOString()}, got ${nearSummary.expiresAt}`,
+  );
+  const dbNearExpire = (
+    await db.query<{ expire: Date }>(
+      "SELECT expire FROM session WHERE sid = $1",
+      [nearSid],
+    )
+  ).rows[0].expire.getTime();
+  assert.ok(Math.abs(dbNearExpire - expectedCapMs) < 5_000);
+
+  // 3. Pre-007 legacy session missing createdAt, lastSeenAt, and sessionVersion upgrades cleanly without abrupt sign-out.
+  await db.query(
+    `UPDATE session
+     SET sess = (sess::jsonb - 'createdAt' - 'lastSeenAt' - 'sessionVersion')::json
+     WHERE sid = $1`,
+    [legacySid],
+  );
+  const legacyMe = await fetch(origin + "/api/v1/me", {
+    headers: { cookie: legacyPre007.cookie },
+  });
+  assert.equal(legacyMe.status, 200);
+  const upgradedRow = (
+    await db.query<{ sess: { createdAt?: string; lastSeenAt?: string } }>(
+      "SELECT sess FROM session WHERE sid = $1",
+      [legacySid],
+    )
+  ).rows[0];
+  assert.equal(typeof upgradedRow.sess.createdAt, "string");
+  assert.equal(typeof upgradedRow.sess.lastSeenAt, "string");
+});
+
+test("scoped snapshot exposes inherited boundary rootSort from hidden ancestor overrides so sortedTree and automatic-sort moves match", async (t) => {
+  const { origin, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const w = paul.w;
+
+  // Workspace rootSort remains default "manual", while hidden ancestor Projects overrides childSort to "name".
+  const projectsId = randomUUID(),
+    publishedId = randomUUID(),
+    zebraId = randomUUID(),
+    appleId = randomUUID(),
+    subFolderId = randomUUID(),
+    mangoId = randomUUID(),
+    bananaId = randomUUID();
+
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: projectsId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Projects" },
+      },
+      {
+        op: "setSort",
+        mutationId: randomUUID(),
+        itemId: projectsId,
+        baseVersion: "1",
+        data: { mode: "name" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: publishedId,
+        baseVersion: "0",
+        data: { parentId: projectsId, body: "Published documents" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: zebraId,
+        baseVersion: "0",
+        data: { parentId: publishedId, body: "Zebra" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: appleId,
+        baseVersion: "0",
+        data: { parentId: publishedId, body: "Apple" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: subFolderId,
+        baseVersion: "0",
+        data: { parentId: publishedId, body: "Guides" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: mangoId,
+        baseVersion: "0",
+        data: { parentId: subFolderId, body: "Mango" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: bananaId,
+        baseVersion: "0",
+        data: { parentId: subFolderId, body: "Banana" },
+      },
+    ],
+  });
+
+  const subKey = await paul.call(
+    "/api-keys",
+    {
+      name: "Published Docs Agent",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      rootItemId: publishedId,
+      currentPassword: password,
+    },
+    201,
+  );
+
+  const snapRes = await fetch(origin + "/api/v1" + paul.path + "/snapshot", {
+    headers: { Authorization: `Bearer ${subKey.token}` },
+  });
+  assert.equal(snapRes.status, 200);
+  const snap = await snapRes.json();
+
+  // Scoped root keeps childSort: null and parentId: null while rootSort carries inherited "name" from Projects.
+  assert.equal(snap.rootSort, "name");
+  const rootEntry = snap.items.find(
+    (i: { id: string }) => i.id === publishedId,
+  );
+  assert.equal(rootEntry.parentId, null);
+  assert.equal(rootEntry.childSort, null);
+  assert.deepEqual(
+    snap.items.map((i: { body: string }) => i.body),
+    ["Published documents", "Apple", "Guides", "Banana", "Mango", "Zebra"],
+  );
+
+  // Rebuilding through shared sortedTree reproduces identical preorder and resolved inherited modes!
+  const rebuilt = sortedTree(snap, () => undefined);
+  assert.deepEqual(
+    [...rebuilt.visible.values()].map((i) => i.body),
+    ["Published documents", "Apple", "Guides", "Banana", "Mango", "Zebra"],
+  );
+  assert.equal(rebuilt.modes.get(publishedId), "name");
+  assert.equal(rebuilt.modes.get(subFolderId), "name");
+
+  // Agent uses the resolved mode from rebuilt.modes.get(publishedId) to move Banana under Published documents.
+  const moveRes = await fetch(origin + "/api/v1" + paul.path + "/commands", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${subKey.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      op: "move",
+      mutationId: randomUUID(),
+      itemId: bananaId,
+      baseVersion: "1",
+      data: {
+        parentId: publishedId,
+        slot: { mode: rebuilt.modes.get(publishedId)! },
+      },
+    }),
+  });
+  assert.equal(moveRes.status, 200);
+
+  const afterMove = await (
+    await fetch(origin + "/api/v1" + paul.path + "/snapshot", {
+      headers: { Authorization: `Bearer ${subKey.token}` },
+    })
+  ).json();
+  assert.deepEqual(
+    afterMove.items.map((i: { body: string }) => i.body),
+    ["Published documents", "Apple", "Banana", "Guides", "Mango", "Zebra"],
   );
 });

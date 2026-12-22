@@ -21,6 +21,7 @@ export async function fixture(
     registration?: RegistrationMode;
     signupCode?: string;
     sessionIdleTimeoutMs?: number;
+    sessionMaxAgeMs?: number;
     passwordReset?: {
       readConfig?: () => SmsConfig;
       send?: (message: string, config: SmsConfig) => Promise<void>;
@@ -67,6 +68,7 @@ export async function fixture(
     registration: options.registration,
     signupCode: options.signupCode,
     sessionIdleTimeoutMs: options.sessionIdleTimeoutMs,
+    sessionMaxAgeMs: options.sessionMaxAgeMs,
     passwordReset: options.passwordReset,
   });
   drain = app.locals.transferWorker?.idle;

@@ -79,6 +79,7 @@ async function checkPasswordHash(
         auth_subject: string;
         password_hash: string;
         credential_version: number;
+        session_version?: number;
       }
     | undefined,
   password: string,
@@ -94,6 +95,7 @@ async function checkPasswordHash(
         accountId: row.id,
         username: row.auth_subject,
         credentialVersion: row.credential_version,
+        sessionVersion: row.session_version ?? 0,
       }
     : undefined;
 }
@@ -110,6 +112,7 @@ export async function verifyPasswordForAccount(
         auth_subject: string;
         password_hash: string;
         credential_version: number;
+        session_version?: number;
       }
     | undefined,
   password: string,

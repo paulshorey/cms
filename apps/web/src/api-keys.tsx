@@ -32,7 +32,7 @@ function buildSubtreeOptions(snapshot: Snapshot): SubtreeOption[] {
     let depth = 0;
     let cur = item.parentId;
     const seen = new Set<string>([item.id]);
-    while (cur && !seen.has(cur)) {
+    while (cur && !seen.has(cur) && depth < 8) {
       seen.add(cur);
       const parent = byId.get(cur);
       if (!parent) break;
@@ -42,7 +42,7 @@ function buildSubtreeOptions(snapshot: Snapshot): SubtreeOption[] {
     return depth;
   };
   return snapshot.items.map((item) => {
-    const depth = Math.min(depthOf(item), 8);
+    const depth = depthOf(item);
     const title = label(item, filesByItem.get(item.id));
     const clipped = title.length > 52 ? title.slice(0, 52) + "…" : title;
     return {
@@ -95,6 +95,10 @@ export function ApiKeysModal({
   const [selected, setSelected] = useState<string[]>([activeWorkspaceId]);
   const [rootItemId, setRootItemId] = useState("");
   const [subtreeOptions, setSubtreeOptions] = useState<SubtreeOption[]>([]);
+  const [subtreeState, setSubtreeState] = useState<
+    "idle" | "loading" | "ready" | "error"
+  >("idle");
+  const [subtreeNonce, setSubtreeNonce] = useState(0);
   const [expiresInDays, setExpiresInDays] = useState("90");
   const [currentPassword, setCurrentPassword] = useState("");
   const [rotatingId, setRotatingId] = useState<string>();
@@ -158,10 +162,12 @@ export function ApiKeysModal({
   useEffect(() => {
     if (!singleWorkspaceId) {
       setSubtreeOptions([]);
+      setSubtreeState("idle");
       setRootItemId("");
       return;
     }
     let active = true;
+    setSubtreeState("loading");
     void request<Snapshot>(
       `/workspaces/${singleWorkspaceId}/snapshot`,
       me.accountId,
@@ -170,17 +176,22 @@ export function ApiKeysModal({
         if (!active) return;
         const opts = buildSubtreeOptions(snap);
         setSubtreeOptions(opts);
+        setSubtreeState("ready");
         setRootItemId((prev) =>
           prev && opts.some((o) => o.id === prev) ? prev : "",
         );
       })
       .catch(() => {
-        if (active) setSubtreeOptions([]);
+        if (active) {
+          setSubtreeOptions([]);
+          setSubtreeState("error");
+          setRootItemId("");
+        }
       });
     return () => {
       active = false;
     };
-  }, [singleWorkspaceId, me.accountId]);
+  }, [singleWorkspaceId, me.accountId, subtreeNonce]);
 
   function toggleWorkspace(id: string) {
     setSelected((prev) =>
@@ -453,21 +464,45 @@ export function ApiKeysModal({
             )}
           </div>
         )}
-        {singleWorkspaceId && subtreeOptions.length > 0 && (
-          <label>
-            Subtree scope
-            <select
-              value={rootItemId}
-              onChange={(e) => setRootItemId(e.target.value)}
-            >
-              <option value="">Entire workspace</option>
-              {subtreeOptions.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.text}
+        {singleWorkspaceId && (
+          <>
+            <label>
+              Subtree scope
+              <select
+                value={rootItemId}
+                disabled={
+                  subtreeState !== "ready" || subtreeOptions.length === 0
+                }
+                onChange={(e) => setRootItemId(e.target.value)}
+              >
+                <option value="">
+                  {subtreeState === "loading"
+                    ? "Entire workspace (loading items…)"
+                    : subtreeState === "ready" && subtreeOptions.length === 0
+                      ? "Entire workspace (no items yet)"
+                      : "Entire workspace"}
                 </option>
-              ))}
-            </select>
-          </label>
+                {subtreeOptions.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.text}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {subtreeState === "error" && (
+              <small role="alert">
+                Couldn’t load workspace items for subtree scoping—creating a key
+                now grants access to the entire selected workspace.{" "}
+                <button
+                  type="button"
+                  className="quiet"
+                  onClick={() => setSubtreeNonce((n) => n + 1)}
+                >
+                  Retry loading items
+                </button>
+              </small>
+            )}
+          </>
         )}
         <label>
           Expiration

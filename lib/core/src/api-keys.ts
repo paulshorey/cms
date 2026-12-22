@@ -153,8 +153,10 @@ async function insertVerifiedApiKey(
 
 export type ApiKeySessionGuard = {
   expectedCredentialVersion: number;
+  expectedSessionVersion?: number;
   currentSessionId?: string;
   idleTimeoutMs?: number;
+  maxAgeMs?: number;
 };
 
 async function lockVerifiedAccount(
@@ -163,15 +165,18 @@ async function lockVerifiedAccount(
   sessionGuard?: ApiKeySessionGuard,
 ) {
   const account = (
-    await db.query<{ credential_version: number }>(
-      "SELECT credential_version FROM accounts WHERE id=$1 FOR UPDATE",
+    await db.query<{ credential_version: number; session_version: number }>(
+      "SELECT credential_version, session_version FROM accounts WHERE id=$1 FOR UPDATE",
       [accountId],
     )
   ).rows[0];
   requireThat(
     account &&
       (sessionGuard === undefined ||
-        account.credential_version === sessionGuard.expectedCredentialVersion),
+        (account.credential_version ===
+          sessionGuard.expectedCredentialVersion &&
+          (sessionGuard.expectedSessionVersion === undefined ||
+            account.session_version === sessionGuard.expectedSessionVersion))),
     401,
     "unauthenticated",
   );
@@ -182,6 +187,8 @@ async function lockVerifiedAccount(
       sessionGuard.currentSessionId,
       account.credential_version,
       sessionGuard.idleTimeoutMs,
+      account.session_version,
+      sessionGuard.maxAgeMs,
     );
   }
 }

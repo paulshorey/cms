@@ -263,7 +263,13 @@ export async function snapshotFor(
           i.id === keyRootItemId ? { ...i, parentId: null } : i,
         )
       : [...tree.visible.values()];
-    return { ...space, items: visibleItems, links, attachments };
+    return {
+      ...space,
+      rootSort: inherited,
+      items: visibleItems,
+      links,
+      attachments,
+    };
   }
   const items = (
     await db.query<Item>(

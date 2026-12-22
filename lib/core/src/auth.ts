@@ -32,8 +32,9 @@ export async function findAccountForLogin(pool: pg.Pool, subject: string) {
       auth_subject: string;
       password_hash: string;
       credential_version: number;
+      session_version: number;
     }>(
-      "SELECT id,auth_subject,password_hash,credential_version FROM accounts WHERE lower(auth_subject)=lower($1)",
+      "SELECT id,auth_subject,password_hash,credential_version,session_version FROM accounts WHERE lower(auth_subject)=lower($1)",
       [trimmed],
     )
   ).rows[0];
@@ -49,29 +50,12 @@ export async function findAccountByIdForLogin(
       auth_subject: string;
       password_hash: string;
       credential_version: number;
+      session_version: number;
     }>(
-      "SELECT id,auth_subject,password_hash,credential_version FROM accounts WHERE id=$1",
+      "SELECT id,auth_subject,password_hash,credential_version,session_version FROM accounts WHERE id=$1",
       [accountId],
     )
   ).rows[0];
-}
-
-// Namespace subject keys so blank usernames, invite checks, and real usernames
-// (such as "_" or "__invite__") never collide or create a global invite DoS.
-function normalizeThrottleInputs(
-  subject: string,
-  ip: string,
-  scope: LoginThrottleScope = "account",
-) {
-  const safeIp = (ip || "unknown").trim().slice(0, 120) || "unknown";
-  if (scope === "invite") {
-    return { subjectKey: ("invite:" + safeIp).slice(0, 128), safeIp };
-  }
-  const trimmed = subject.trim().toLowerCase();
-  return {
-    subjectKey: trimmed ? ("acct:" + trimmed).slice(0, 128) : "",
-    safeIp,
-  };
 }
 
 export async function reserveLoginAttempt(
@@ -83,8 +67,22 @@ export async function reserveLoginAttempt(
   | { allowed: true; reservation: LoginAttemptReservation }
   | { allowed: false; retryAfterSeconds: number }
 > {
-  const { subjectKey, safeIp } = normalizeThrottleInputs(subject, ip, scope);
+  const safeIp = (ip || "unknown").trim().slice(0, 120) || "unknown";
+  const trimmedSubject = scope === "invite" ? "" : subject.trim();
   return transaction(pool, async (db) => {
+    // Namespace subject keys and fold case with PostgreSQL lower() so Unicode
+    // case folding matches findAccountForLogin (lower(auth_subject) = lower($1)).
+    const subjectKey =
+      scope === "invite"
+        ? ("invite:" + safeIp).slice(0, 128)
+        : trimmedSubject
+          ? (
+              await db.query<{ k: string }>(
+                "SELECT left('acct:' || lower($1), 128) AS k",
+                [trimmedSubject],
+              )
+            ).rows[0].k
+          : "";
     // Acquire deterministic ascending advisory locks so concurrent admission
     // checks across connections and service instances serialize without holding
     // database locks during scrypt verification.
@@ -200,12 +198,17 @@ export async function isCurrentCredentialVersion(
   pool: pg.Pool,
   accountId: string,
   version: number,
+  sessionVersion?: number,
 ) {
   return (
     (
       await pool.query(
-        "SELECT 1 FROM accounts WHERE id=$1 AND credential_version=$2",
-        [accountId, version],
+        sessionVersion === undefined
+          ? "SELECT 1 FROM accounts WHERE id=$1 AND credential_version=$2"
+          : "SELECT 1 FROM accounts WHERE id=$1 AND credential_version=$2 AND session_version=$3",
+        sessionVersion === undefined
+          ? [accountId, version]
+          : [accountId, version, sessionVersion],
       )
     ).rowCount === 1
   );
@@ -288,7 +291,9 @@ export async function resetPasswordWithCode(
     // The credential_version check makes concurrent redemption and older requests single-use.
     const { rows } = await db.query<{ id: string }>(
       `UPDATE accounts a
-       SET password_hash = $3, credential_version = a.credential_version + 1
+       SET password_hash = $3,
+           credential_version = a.credential_version + 1,
+           session_version = a.session_version + 1
        FROM password_resets r
        WHERE ${activeRequest}
        RETURNING a.id`,
@@ -311,6 +316,7 @@ export async function resetPasswordWithCode(
 
 type StoredSessionData = {
   credentialVersion?: number;
+  sessionVersion?: number;
   createdAt?: string;
   lastSeenAt?: string;
   userAgent?: string;
@@ -323,25 +329,46 @@ type StoredSessionRow = {
   expire: Date | string;
 };
 
+export type SessionLifetimePolicy = {
+  idleTimeoutMs?: number;
+  maxAgeMs?: number;
+};
+
 function isLiveAccountSessionRow(
   row: StoredSessionRow,
   expectedCredentialVersion: number,
+  expectedSessionVersion: number,
   nowMs: number,
-  idleTimeoutMs?: number,
+  policy: SessionLifetimePolicy = {},
 ) {
   const expireMs =
     row.expire instanceof Date
       ? row.expire.getTime()
       : Date.parse(String(row.expire));
   if (Number.isNaN(expireMs) || expireMs <= nowMs) return false;
-  const sessVersion =
+  const sessCredVersion =
     typeof row.sess?.credentialVersion === "number"
       ? row.sess.credentialVersion
       : 0;
-  if (sessVersion !== expectedCredentialVersion) return false;
-  if (idleTimeoutMs !== undefined && typeof row.sess?.lastSeenAt === "string") {
+  if (sessCredVersion !== expectedCredentialVersion) return false;
+  const sessRevokeVersion =
+    typeof row.sess?.sessionVersion === "number" ? row.sess.sessionVersion : 0;
+  if (sessRevokeVersion !== expectedSessionVersion) return false;
+  if (
+    policy.idleTimeoutMs !== undefined &&
+    typeof row.sess?.lastSeenAt === "string"
+  ) {
     const seenMs = Date.parse(row.sess.lastSeenAt);
-    if (!Number.isNaN(seenMs) && nowMs - seenMs > idleTimeoutMs) return false;
+    if (!Number.isNaN(seenMs) && nowMs - seenMs > policy.idleTimeoutMs)
+      return false;
+  }
+  if (
+    policy.maxAgeMs !== undefined &&
+    typeof row.sess?.createdAt === "string"
+  ) {
+    const createdMs = Date.parse(row.sess.createdAt);
+    if (!Number.isNaN(createdMs) && nowMs - createdMs > policy.maxAgeMs)
+      return false;
   }
   return true;
 }
@@ -352,6 +379,8 @@ export async function assertLiveAccountSession(
   sessionId: string,
   expectedCredentialVersion: number,
   idleTimeoutMs?: number,
+  expectedSessionVersion = 0,
+  maxAgeMs?: number,
 ) {
   const row = (
     await db.query<StoredSessionRow>(
@@ -364,8 +393,9 @@ export async function assertLiveAccountSession(
       isLiveAccountSessionRow(
         row,
         expectedCredentialVersion,
+        expectedSessionVersion,
         Date.now(),
-        idleTimeoutMs,
+        { idleTimeoutMs, maxAgeMs },
       ),
     401,
     "unauthenticated",
@@ -381,20 +411,25 @@ export async function changeAccountPassword(
   expectedCredentialVersion: number,
   hashPassword: () => Promise<string>,
   options: {
+    expectedSessionVersion?: number;
     currentSessionId?: string;
     revokeApiKeys?: boolean;
     idleTimeoutMs?: number;
+    maxAgeMs?: number;
   } = {},
 ) {
+  const expectedSessionVersion = options.expectedSessionVersion ?? 0;
   const newHash = await hashPassword();
   return transaction(pool, async (db) => {
     const updated = (
-      await db.query<{ credential_version: number }>(
+      await db.query<{ credential_version: number; session_version: number }>(
         `UPDATE accounts
-         SET password_hash = $3, credential_version = credential_version + 1
-         WHERE id = $1 AND credential_version = $2
-         RETURNING credential_version`,
-        [accountId, expectedCredentialVersion, newHash],
+         SET password_hash = $4,
+             credential_version = credential_version + 1,
+             session_version = session_version + 1
+         WHERE id = $1 AND credential_version = $2 AND session_version = $3
+         RETURNING credential_version, session_version`,
+        [accountId, expectedCredentialVersion, expectedSessionVersion, newHash],
       )
     ).rows[0];
     requireThat(updated, 401, "unauthenticated");
@@ -405,6 +440,10 @@ export async function changeAccountPassword(
     );
 
     const nowMs = Date.now();
+    const policy: SessionLifetimePolicy = {
+      idleTimeoutMs: options.idleTimeoutMs,
+      maxAgeMs: options.maxAgeMs,
+    };
     const deleted = (
       await db.query<StoredSessionRow>(
         "DELETE FROM session WHERE sess->>'accountId' = $1 RETURNING sid, sess, expire",
@@ -419,8 +458,9 @@ export async function changeAccountPassword(
             isLiveAccountSessionRow(
               r,
               expectedCredentialVersion,
+              expectedSessionVersion,
               nowMs,
-              options.idleTimeoutMs,
+              policy,
             ),
         ),
         401,
@@ -433,8 +473,9 @@ export async function changeAccountPassword(
         isLiveAccountSessionRow(
           r,
           expectedCredentialVersion,
+          expectedSessionVersion,
           nowMs,
-          options.idleTimeoutMs,
+          policy,
         ),
     ).length;
     const revokedApiKeys = options.revokeApiKeys
@@ -443,6 +484,7 @@ export async function changeAccountPassword(
 
     return {
       credentialVersion: updated.credential_version,
+      sessionVersion: updated.session_version,
       revokedSessions,
       revokedApiKeys,
     };
@@ -454,10 +496,11 @@ export async function listAccountSessions(
   accountId: string,
   currentSessionId?: string,
   idleTimeoutMs?: number,
+  maxAgeMs?: number,
 ): Promise<SessionSummary[]> {
   const account = (
-    await pool.query<{ credential_version: number }>(
-      "SELECT credential_version FROM accounts WHERE id = $1",
+    await pool.query<{ credential_version: number; session_version: number }>(
+      "SELECT credential_version, session_version FROM accounts WHERE id = $1",
       [accountId],
     )
   ).rows[0];
@@ -473,24 +516,33 @@ export async function listAccountSessions(
   ).rows;
 
   const nowMs = Date.now();
+  const policy: SessionLifetimePolicy = { idleTimeoutMs, maxAgeMs };
   return rows
     .filter((row) =>
       isLiveAccountSessionRow(
         row,
         account.credential_version,
+        account.session_version,
         nowMs,
-        idleTimeoutMs,
+        policy,
       ),
     )
     .map((row) => {
-      const expiresAt = (
+      const storeExpireMs = (
         row.expire instanceof Date ? row.expire : new Date(row.expire)
-      ).toISOString();
+      ).getTime();
+      const createdAt =
+        typeof row.sess.createdAt === "string" ? row.sess.createdAt : null;
+      const createdMs = createdAt ? Date.parse(createdAt) : Number.NaN;
+      const effectiveExpireMs =
+        maxAgeMs !== undefined && !Number.isNaN(createdMs)
+          ? Math.min(storeExpireMs, createdMs + maxAgeMs)
+          : storeExpireMs;
+      const expiresAt = new Date(effectiveExpireMs).toISOString();
       return {
         id: sessionSummaryKey(row.sid),
         current: Boolean(currentSessionId && row.sid === currentSessionId),
-        createdAt:
-          typeof row.sess.createdAt === "string" ? row.sess.createdAt : null,
+        createdAt,
         lastSeenAt:
           typeof row.sess.lastSeenAt === "string" ? row.sess.lastSeenAt : null,
         expiresAt,
@@ -514,6 +566,8 @@ export async function revokeAccountSession(
   targetSessionKey: string,
   idleTimeoutMs?: number,
   expectedCredentialVersion?: number,
+  expectedSessionVersion?: number,
+  maxAgeMs?: number,
 ) {
   requireThat(
     !currentSessionId ||
@@ -523,15 +577,17 @@ export async function revokeAccountSession(
   );
   return transaction(pool, async (db) => {
     const account = (
-      await db.query<{ credential_version: number }>(
-        "SELECT credential_version FROM accounts WHERE id = $1 FOR SHARE",
+      await db.query<{ credential_version: number; session_version: number }>(
+        "SELECT credential_version, session_version FROM accounts WHERE id = $1 FOR SHARE",
         [accountId],
       )
     ).rows[0];
     requireThat(
       account &&
         (expectedCredentialVersion === undefined ||
-          account.credential_version === expectedCredentialVersion),
+          account.credential_version === expectedCredentialVersion) &&
+        (expectedSessionVersion === undefined ||
+          account.session_version === expectedSessionVersion),
       401,
       "unauthenticated",
     );
@@ -542,6 +598,8 @@ export async function revokeAccountSession(
         currentSessionId,
         account.credential_version,
         idleTimeoutMs,
+        account.session_version,
+        maxAgeMs,
       );
     }
     const rows = (
@@ -551,14 +609,16 @@ export async function revokeAccountSession(
       )
     ).rows;
     const nowMs = Date.now();
+    const policy: SessionLifetimePolicy = { idleTimeoutMs, maxAgeMs };
     const match = rows.find(
       (r) =>
         sessionSummaryKey(r.sid) === targetSessionKey &&
         isLiveAccountSessionRow(
           r,
           account.credential_version,
+          account.session_version,
           nowMs,
-          idleTimeoutMs,
+          policy,
         ),
     );
     requireThat(match, 404, "unavailable");
@@ -570,26 +630,35 @@ export async function revokeAccountSession(
   });
 }
 
+// Increments session_version (NOT credential_version) so signing out other
+// browsers without password confirmation never invalidates a legitimate
+// owner's pending SMS password-reset request.
 export async function revokeOtherAccountSessions(
   pool: pg.Pool,
   accountId: string,
   currentSessionId: string,
   expectedCredentialVersion: number,
   idleTimeoutMs?: number,
+  options: { expectedSessionVersion?: number; maxAgeMs?: number } = {},
 ) {
+  const expectedSessionVersion = options.expectedSessionVersion ?? 0;
   return transaction(pool, async (db) => {
     const updated = (
-      await db.query<{ credential_version: number }>(
+      await db.query<{ credential_version: number; session_version: number }>(
         `UPDATE accounts
-         SET credential_version = credential_version + 1
-         WHERE id = $1 AND credential_version = $2
-         RETURNING credential_version`,
-        [accountId, expectedCredentialVersion],
+         SET session_version = session_version + 1
+         WHERE id = $1 AND credential_version = $2 AND session_version = $3
+         RETURNING credential_version, session_version`,
+        [accountId, expectedCredentialVersion, expectedSessionVersion],
       )
     ).rows[0];
     requireThat(updated, 401, "unauthenticated");
 
     const nowMs = Date.now();
+    const policy: SessionLifetimePolicy = {
+      idleTimeoutMs,
+      maxAgeMs: options.maxAgeMs,
+    };
     const deleted = (
       await db.query<StoredSessionRow>(
         "DELETE FROM session WHERE sess->>'accountId' = $1 RETURNING sid, sess, expire",
@@ -603,8 +672,9 @@ export async function revokeOtherAccountSessions(
           isLiveAccountSessionRow(
             r,
             expectedCredentialVersion,
+            expectedSessionVersion,
             nowMs,
-            idleTimeoutMs,
+            policy,
           ),
       ),
       401,
@@ -616,12 +686,14 @@ export async function revokeOtherAccountSessions(
         isLiveAccountSessionRow(
           r,
           expectedCredentialVersion,
+          expectedSessionVersion,
           nowMs,
-          idleTimeoutMs,
+          policy,
         ),
     ).length;
     return {
       credentialVersion: updated.credential_version,
+      sessionVersion: updated.session_version,
       revokedCount,
     };
   });

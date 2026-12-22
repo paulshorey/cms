@@ -93,6 +93,7 @@ declare module "express-session" {
   interface SessionData {
     accountId: string;
     credentialVersion?: number;
+    sessionVersion?: number;
     captureAttempt?: string;
     createdAt?: string;
     lastSeenAt?: string;
@@ -112,6 +113,7 @@ type Options = {
   registration?: RegistrationMode;
   signupCode?: string;
   sessionIdleTimeoutMs?: number;
+  sessionMaxAgeMs?: number;
   passwordReset?: {
     readConfig?: () => SmsConfig;
     send?: (message: string, config: SmsConfig) => Promise<void>;
@@ -164,6 +166,7 @@ function clientIp(req: Request) {
 }
 
 const defaultSessionIdleTimeoutMs = 14 * 86_400_000;
+const defaultSessionMaxAgeMs = 30 * 86_400_000;
 const sessionTouchIntervalMs = 5 * 60_000;
 const invalidBearerWindowMs = 60_000;
 const invalidBearerLimit = 30;
@@ -239,6 +242,7 @@ export function application({
   registration = "open",
   signupCode,
   sessionIdleTimeoutMs = defaultSessionIdleTimeoutMs,
+  sessionMaxAgeMs = defaultSessionMaxAgeMs,
   passwordReset,
 }: Options) {
   if (
@@ -259,22 +263,36 @@ export function application({
   };
   const Store = connectPgSimple(session);
   const freshSessionIds = new Set<string>();
+  function cappedSessionExpireMs(sess: session.SessionData) {
+    const nowMs = Date.now();
+    const rawExpireMs = sess?.cookie?.expires
+      ? new Date(sess.cookie.expires).getTime()
+      : nowMs + sessionMaxAgeMs;
+    const createdMs =
+      typeof sess?.createdAt === "string"
+        ? Date.parse(sess.createdAt)
+        : Number.NaN;
+    return Number.isNaN(createdMs)
+      ? rawExpireMs
+      : Math.min(rawExpireMs, createdMs + sessionMaxAgeMs);
+  }
   // Only newly regenerated login/register/rotation sessions may INSERT a row;
   // subsequent saves use conditional UPDATE so an in-flight request that
-  // touched session metadata can never recreate an individually revoked row.
+  // touched session metadata can never recreate an individually revoked row,
+  // and both set/touch cap database expiration at createdAt + sessionMaxAgeMs.
   class SessionStore extends Store {
     override set(
       sid: string,
       sess: session.SessionData,
       fn?: (err?: unknown) => void,
     ) {
+      const expireMs = cappedSessionExpireMs(sess);
+      if (sess?.cookie) sess.cookie.expires = new Date(expireMs);
       if (freshSessionIds.delete(sid)) {
         super.set(sid, sess, fn);
         return;
       }
-      const expires = sess?.cookie?.expires
-        ? Math.ceil(new Date(sess.cookie.expires).getTime() / 1000)
-        : Math.ceil(Date.now() / 1000 + 30 * 86400);
+      const expires = Math.ceil(expireMs / 1000);
       void pool
         .query(
           'UPDATE "session" SET sess = $1, expire = to_timestamp($2) WHERE sid = $3',
@@ -283,6 +301,19 @@ export function application({
         .then(
           () => fn?.(),
           (err) => fn?.(err),
+        );
+    }
+
+    override touch(sid: string, sess: session.SessionData, fn?: () => void) {
+      const expires = Math.ceil(cappedSessionExpireMs(sess) / 1000);
+      void pool
+        .query(
+          'UPDATE "session" SET expire = to_timestamp($1) WHERE sid = $2',
+          [expires, sid],
+        )
+        .then(
+          () => fn?.(),
+          () => fn?.(),
         );
     }
   }
@@ -382,12 +413,15 @@ export function application({
     req: Request,
     res: Response,
     actor: string,
-    expectedCredentialVersion: number,
+    guard: ApiKeySessionGuard,
     currentPassword: string,
   ) {
     const account = await findAccountByIdForLogin(pool, actor);
+    const expectedSessionVersion = guard.expectedSessionVersion ?? 0;
     requireThat(
-      account && account.credential_version === expectedCredentialVersion,
+      account &&
+        account.credential_version === guard.expectedCredentialVersion &&
+        account.session_version === expectedSessionVersion,
       401,
       "unauthenticated",
     );
@@ -409,19 +443,46 @@ export function application({
     }
     await completeLoginAttempt(pool, reservation, "success");
     requireThat(
-      verified.credentialVersion === expectedCredentialVersion,
+      verified.credentialVersion === guard.expectedCredentialVersion &&
+        verified.sessionVersion === expectedSessionVersion,
       401,
       "unauthenticated",
     );
     return verified;
   }
 
+  function applySessionCookieDeadline(
+    req: Request,
+    createdAtIso: string,
+    nowMs = Date.now(),
+  ) {
+    const createdMs = Date.parse(createdAtIso);
+    const remainingMs = Number.isNaN(createdMs)
+      ? sessionMaxAgeMs
+      : Math.max(1, createdMs + sessionMaxAgeMs - nowMs);
+    req.session.cookie.maxAge = Math.min(sessionMaxAgeMs, remainingMs);
+  }
+
+  function deriveLegacyCreatedAt(req: Request, nowMs: number) {
+    const rawExpires = req.session.cookie?.expires;
+    const expiresMs = rawExpires ? new Date(rawExpires).getTime() : Number.NaN;
+    if (!Number.isNaN(expiresMs)) {
+      return new Date(
+        Math.min(nowMs, expiresMs - sessionMaxAgeMs),
+      ).toISOString();
+    }
+    return new Date(nowMs).toISOString();
+  }
+
   function stampSessionMetadata(req: Request, createdAt?: string) {
-    const now = new Date().toISOString();
-    req.session.createdAt = createdAt ?? now;
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const effectiveCreatedAt = createdAt ?? now;
+    req.session.createdAt = effectiveCreatedAt;
     req.session.lastSeenAt = now;
     req.session.userAgent = sanitizeUserAgent(req.get("user-agent"));
     req.session.ip = clientIp(req);
+    applySessionCookieDeadline(req, effectiveCreatedAt, nowMs);
   }
 
   function saveSession(req: Request) {
@@ -435,6 +496,7 @@ export function application({
     data: {
       accountId: string;
       credentialVersion: number;
+      sessionVersion: number;
       captureAttempt?: string;
       createdAt?: string;
     },
@@ -444,6 +506,7 @@ export function application({
     );
     req.session.accountId = data.accountId;
     req.session.credentialVersion = data.credentialVersion;
+    req.session.sessionVersion = data.sessionVersion;
     req.session.captureAttempt = data.captureAttempt;
     stampSessionMetadata(req, data.createdAt);
     const sid = req.sessionID;
@@ -459,20 +522,28 @@ export function application({
     req: Request,
     actor: string,
     credentialVersion: number,
+    sessionVersion: number,
+    freshLifetime: boolean,
   ) {
+    const preservedCreatedAt = freshLifetime
+      ? undefined
+      : (req.session.createdAt ?? deriveLegacyCreatedAt(req, Date.now()));
     await establishSession(req, {
       accountId: actor,
       credentialVersion,
+      sessionVersion,
       captureAttempt: req.session.captureAttempt,
-      createdAt: req.session.createdAt,
+      createdAt: preservedCreatedAt,
     });
   }
 
   function sessionGuardFor(req: Request, res: Response): ApiKeySessionGuard {
     return {
       expectedCredentialVersion: Number(res.locals.credentialVersion ?? 0),
+      expectedSessionVersion: Number(res.locals.sessionVersion ?? 0),
       currentSessionId: req.sessionID,
       idleTimeoutMs: sessionIdleTimeoutMs,
+      maxAgeMs: sessionMaxAgeMs,
     };
   }
 
@@ -540,7 +611,7 @@ export function application({
         httpOnly: true,
         sameSite: "strict",
         secure,
-        maxAge: 30 * 86400000,
+        maxAge: sessionMaxAgeMs,
       },
     }),
   );
@@ -574,6 +645,7 @@ export function application({
             pool,
             auth.accountId,
             auth.credentialVersion,
+            auth.sessionVersion,
           )),
         );
       } catch (err) {
@@ -588,6 +660,7 @@ export function application({
       await establishSession(req, {
         accountId: auth.accountId,
         credentialVersion: auth.credentialVersion,
+        sessionVersion: auth.sessionVersion,
         captureAttempt,
       });
       res.json({ accountId: auth.accountId });
@@ -639,6 +712,7 @@ export function application({
       await establishSession(req, {
         accountId,
         credentialVersion: 0,
+        sessionVersion: 0,
         captureAttempt,
       });
       res.status(201).json({ accountId });
@@ -783,18 +857,33 @@ export function application({
     const lastSeenMs = req.session.lastSeenAt
       ? Date.parse(req.session.lastSeenAt)
       : undefined;
-    if (
+    const createdMs = req.session.createdAt
+      ? Date.parse(req.session.createdAt)
+      : undefined;
+    const idleExpired =
       lastSeenMs !== undefined &&
       !Number.isNaN(lastSeenMs) &&
-      nowMs - lastSeenMs > sessionIdleTimeoutMs
-    ) {
+      nowMs - lastSeenMs > sessionIdleTimeoutMs;
+    const ageExpired =
+      createdMs !== undefined &&
+      !Number.isNaN(createdMs) &&
+      nowMs - createdMs > sessionMaxAgeMs;
+    if (idleExpired || ageExpired) {
       await new Promise<void>((ok) => req.session.destroy(() => ok()));
       res.clearCookie(name, { secure, httpOnly: true, sameSite: "strict" });
       throw new Fault(401, "unauthenticated");
     }
 
     const expectedVersion = req.session.credentialVersion ?? 0;
-    if (!(await isCurrentCredentialVersion(pool, actor, expectedVersion))) {
+    const expectedSessionVersion = req.session.sessionVersion ?? 0;
+    if (
+      !(await isCurrentCredentialVersion(
+        pool,
+        actor,
+        expectedVersion,
+        expectedSessionVersion,
+      ))
+    ) {
       await new Promise<void>((ok) => req.session.destroy(() => ok()));
       res.clearCookie(name, { secure, httpOnly: true, sameSite: "strict" });
       throw new Fault(401, "unauthenticated");
@@ -808,23 +897,28 @@ export function application({
 
     const ip = clientIp(req);
     if (
+      !req.session.createdAt ||
       lastSeenMs === undefined ||
       Number.isNaN(lastSeenMs) ||
       nowMs - lastSeenMs >= sessionTouchIntervalMs ||
       req.session.ip !== ip
     ) {
       const nowIso = new Date(nowMs).toISOString();
-      if (!req.session.createdAt) req.session.createdAt = nowIso;
+      if (!req.session.createdAt) {
+        req.session.createdAt = deriveLegacyCreatedAt(req, nowMs);
+      }
       req.session.lastSeenAt = nowIso;
       req.session.ip = ip;
       req.session.userAgent =
         sanitizeUserAgent(req.get("user-agent")) ?? req.session.userAgent;
+      applySessionCookieDeadline(req, req.session.createdAt, nowMs);
       res.locals.sessionTouched = true;
     }
 
     res.locals.actor = actor;
     res.locals.authMode = "session";
     res.locals.credentialVersion = expectedVersion;
+    res.locals.sessionVersion = expectedSessionVersion;
     next();
   });
 
@@ -936,7 +1030,7 @@ export function application({
       req,
       res,
       res.locals.actor,
-      guard.expectedCredentialVersion,
+      guard,
       currentPassword,
     );
     const result = await changeAccountPassword(
@@ -945,12 +1039,20 @@ export function application({
       guard.expectedCredentialVersion,
       () => hash(parsedNew.data),
       {
+        expectedSessionVersion: guard.expectedSessionVersion,
         currentSessionId: guard.currentSessionId,
         revokeApiKeys,
         idleTimeoutMs: sessionIdleTimeoutMs,
+        maxAgeMs: sessionMaxAgeMs,
       },
     );
-    await rotateCurrentSession(req, res.locals.actor, result.credentialVersion);
+    await rotateCurrentSession(
+      req,
+      res.locals.actor,
+      result.credentialVersion,
+      result.sessionVersion,
+      true,
+    );
     res.json({
       ok: true,
       revokedSessions: result.revokedSessions,
@@ -967,6 +1069,7 @@ export function application({
         res.locals.actor,
         req.sessionID,
         sessionIdleTimeoutMs,
+        sessionMaxAgeMs,
       ),
     );
   });
@@ -980,8 +1083,18 @@ export function application({
       req.sessionID,
       guard.expectedCredentialVersion,
       sessionIdleTimeoutMs,
+      {
+        expectedSessionVersion: guard.expectedSessionVersion,
+        maxAgeMs: sessionMaxAgeMs,
+      },
     );
-    await rotateCurrentSession(req, res.locals.actor, result.credentialVersion);
+    await rotateCurrentSession(
+      req,
+      res.locals.actor,
+      result.credentialVersion,
+      result.sessionVersion,
+      false,
+    );
     res.json({ ok: true, revokedCount: result.revokedCount });
   });
 
@@ -1001,6 +1114,8 @@ export function application({
         sessionKey,
         sessionIdleTimeoutMs,
         guard.expectedCredentialVersion,
+        guard.expectedSessionVersion,
+        sessionMaxAgeMs,
       )),
     });
   });
@@ -1038,7 +1153,7 @@ export function application({
       req,
       res,
       res.locals.actor,
-      guard.expectedCredentialVersion,
+      guard,
       currentPassword,
     );
     const expiresAt = expiresInDays
@@ -1081,7 +1196,7 @@ export function application({
       req,
       res,
       res.locals.actor,
-      guard.expectedCredentialVersion,
+      guard,
       currentPassword,
     );
     const expiresAt =
@@ -1397,6 +1512,22 @@ export function application({
           "invalid_parent",
         );
         const prior = await read(req, res, "editor", async (db) => {
+          const row = (
+            await db.query<{ result: Ack }>(
+              "SELECT result FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=$3",
+              [w, res.locals.actor, mutationId],
+            )
+          ).rows[0];
+          if (row) {
+            await assertReceiptInSubtree(
+              db,
+              w,
+              row.result,
+              apiKey?.rootItemId,
+              "forbid",
+            );
+            return row;
+          }
           if (apiKey?.rootItemId) {
             if (baseVersion === "0") {
               requireThat(
@@ -1409,16 +1540,9 @@ export function application({
               await assertInSubtree(db, w, itemId, apiKey.rootItemId, false);
             }
           }
-          const row = (
-            await db.query(
-              "SELECT result FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=$3",
-              [w, res.locals.actor, mutationId],
-            )
-          ).rows[0];
-          if (!row && baseVersion !== "0") await active(db, w, itemId);
-          if (!row && parentId && parentId !== "root")
-            await active(db, w, parentId);
-          return row;
+          if (baseVersion !== "0") await active(db, w, itemId);
+          if (parentId && parentId !== "root") await active(db, w, parentId);
+          return undefined;
         });
         const data = await inspect(file);
         const command: Upload = {

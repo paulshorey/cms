@@ -594,8 +594,18 @@ export async function mutateBatch(
             rootVerified: Boolean(options.rootItemId),
             deferRevisionAndReceipt: true,
           });
-          if (ack.changed) anyChanged = true;
-          if (cmd.op !== "setRootSort") {
+          if (ack.changed) {
+            anyChanged = true;
+            if (cmd.op !== "setRootSort") {
+              lastTouchedByItem.set(cmd.itemId, {
+                commandIndex: index,
+                mutationId: cmd.mutationId,
+              });
+            }
+          } else if (
+            cmd.op !== "setRootSort" &&
+            !lastTouchedByItem.has(cmd.itemId)
+          ) {
             lastTouchedByItem.set(cmd.itemId, {
               commandIndex: index,
               mutationId: cmd.mutationId,
@@ -629,22 +639,7 @@ export async function mutateBatch(
              FROM items i
              WHERE i.workspace_id = $1
                AND i.id = ANY($2::uuid[])
-               AND i.body !~ '[^[:space:]]'
-               AND i.number_value IS NULL
-               AND i.date_value IS NULL
-               AND i.task_status IS NULL
-               AND NOT EXISTS (
-                 SELECT 1 FROM attachments a
-                 WHERE a.workspace_id = $1 AND a.item_id = i.id AND a.removed_at IS NULL
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM item_links l
-                 WHERE l.workspace_id = $1 AND l.source_id = i.id
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM unresolved_links u
-                 WHERE u.workspace_id = $1 AND u.source_id = i.id
-               )`,
+               AND item_lacks_content(i.id)`,
             [w, touchedIds],
           )
         ).rows;
@@ -681,25 +676,34 @@ export async function mutateBatch(
         workspaceRevision: finalRevision,
       }));
 
-      for (const [idx, cmd] of batch.commands.entries()) {
-        const cmdHash = createHash("sha256")
-          .update(canonical({ w, ...cmd }))
-          .digest("hex");
-        await db.query(
-          "INSERT INTO mutation_receipts(workspace_id,actor_id,mutation_id,request_hash,result) VALUES($1,$2,$3,$4,$5)",
-          [w, actor, cmd.mutationId, cmdHash, finalizedResults[idx]],
-        );
-      }
-
       const batchAck: BatchAck = {
         batchId: batch.batchId,
         workspaceRevision: finalRevision,
         changed: anyChanged,
         results: finalizedResults,
       };
+
+      const receiptIds = [
+        ...batch.commands.map((cmd) => cmd.mutationId),
+        batch.batchId,
+      ];
+      const receiptHashes = [
+        ...batch.commands.map((cmd) =>
+          createHash("sha256")
+            .update(canonical({ w, ...cmd }))
+            .digest("hex"),
+        ),
+        batchHash,
+      ];
+      const receiptPayloads = [
+        ...finalizedResults.map((r) => JSON.stringify(r)),
+        JSON.stringify(batchAck),
+      ];
       await db.query(
-        "INSERT INTO mutation_receipts(workspace_id,actor_id,mutation_id,request_hash,result) VALUES($1,$2,$3,$4,$5)",
-        [w, actor, batch.batchId, batchHash, batchAck],
+        `INSERT INTO mutation_receipts(workspace_id, actor_id, mutation_id, request_hash, result)
+         SELECT $1, $2, u.mutation_id, u.request_hash, u.result
+         FROM unnest($3::uuid[], $4::text[], $5::jsonb[]) AS u(mutation_id, request_hash, result)`,
+        [w, actor, receiptIds, receiptHashes, receiptPayloads],
       );
       return batchAck;
     });
