@@ -1,4 +1,11 @@
-import { useEffect, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import type { Identity } from "@cms/core/model";
 import { request, HttpError } from "./http";
 import { remember, quarantine } from "./sync";
@@ -91,6 +98,13 @@ export function Auth({
   );
   const [resetComplete, setResetComplete] = useState(false);
   const [localTemporary, setLocalTemporary] = useState<string>();
+  const baseId = useId();
+  const signinTabId = baseId + "-signin-tab";
+  const signupTabId = baseId + "-signup-tab";
+  const signinPanelId = baseId + "-signin-panel";
+  const signupPanelId = baseId + "-signup-panel";
+  const signinTabRef = useRef<HTMLButtonElement>(null);
+  const signupTabRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (temporarySummary !== undefined) return;
@@ -109,6 +123,7 @@ export function Auth({
   const summary = temporarySummary ?? localTemporary;
 
   function switchMode(next: AuthMode) {
+    if (next === mode) return;
     setMode(next);
     setError("");
     setResetComplete(false);
@@ -126,6 +141,22 @@ export function Auth({
         window.history.replaceState(null, "", "/login");
     }
     onModeChange?.(next);
+  }
+
+  function onTabKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (waiting) return;
+    let next: "signin" | "signup" | undefined;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      next = mode === "signin" ? "signup" : "signin";
+    } else if (event.key === "Home") {
+      next = "signin";
+    } else if (event.key === "End") {
+      next = "signup";
+    }
+    if (!next) return;
+    event.preventDefault();
+    switchMode(next);
+    (next === "signin" ? signinTabRef : signupTabRef).current?.focus();
   }
 
   async function submitCredentials(
@@ -249,32 +280,43 @@ export function Auth({
   return (
     <main className={dialog ? "guest-login" : "login"}>
       {!dialog && <div className="brand">✳ Outline</div>}
-      <div
-        className="view-switch auth-switch"
-        role="tablist"
-        aria-label="Account"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "signin"}
-          disabled={waiting}
-          onClick={() => switchMode("signin")}
+      {mode !== "reset" && (
+        <div
+          className="view-switch auth-switch"
+          role="tablist"
+          aria-label="Account"
+          onKeyDown={onTabKeyDown}
         >
-          Sign in
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "signup"}
-          disabled={waiting}
-          onClick={() => switchMode("signup")}
-        >
-          Create account
-        </button>
-      </div>
+          <button
+            ref={signinTabRef}
+            id={signinTabId}
+            type="button"
+            role="tab"
+            aria-selected={mode === "signin"}
+            aria-controls={signinPanelId}
+            tabIndex={mode === "signin" ? 0 : -1}
+            disabled={waiting}
+            onClick={() => switchMode("signin")}
+          >
+            Sign in
+          </button>
+          <button
+            ref={signupTabRef}
+            id={signupTabId}
+            type="button"
+            role="tab"
+            aria-selected={mode === "signup"}
+            aria-controls={signupPanelId}
+            tabIndex={mode === "signup" ? 0 : -1}
+            disabled={waiting}
+            onClick={() => switchMode("signup")}
+          >
+            Create account
+          </button>
+        </div>
+      )}
       {mode === "signin" && (
-        <>
+        <div id={signinPanelId} role="tabpanel" aria-labelledby={signinTabId}>
           {!dialog && <h1>Welcome back</h1>}
           <form
             key="signin"
@@ -322,10 +364,10 @@ export function Auth({
             </div>
             <p role="alert">{error}</p>
           </form>
-        </>
+        </div>
       )}
       {mode === "signup" && (
-        <>
+        <div id={signupPanelId} role="tabpanel" aria-labelledby={signupTabId}>
           {!dialog && <h1>Create your account</h1>}
           <form
             key="signup"
@@ -372,7 +414,7 @@ export function Auth({
             )}
             <p role="alert">{error}</p>
           </form>
-        </>
+        </div>
       )}
       {mode === "reset" && (
         <>

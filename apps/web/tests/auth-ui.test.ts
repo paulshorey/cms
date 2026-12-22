@@ -448,19 +448,81 @@ test("Sign in / Create account tab switcher works on /login, workspace gate and 
   const { origin, p, client, apiSnapshot } = await setup(t);
   const paul = await client("paul");
 
-  // 1. Standalone /login switches quickly to Create account (syncing URL and preserving username) and back.
+  // 1. Standalone /login switches via click and keyboard (syncing URL, ARIA state, and username) and hides tabs in reset mode.
   await p.goto(origin + "/login");
+  const signinTab = p.getByRole("tab", { name: "Sign in", exact: true });
+  const signupTab = p.getByRole("tab", { name: "Create account", exact: true });
+  assert.equal(await signinTab.getAttribute("aria-selected"), "true");
+  assert.equal(await signinTab.getAttribute("tabindex"), "0");
+  assert.equal(await signupTab.getAttribute("aria-selected"), "false");
+  assert.equal(await signupTab.getAttribute("tabindex"), "-1");
+  assert.equal(
+    await p.getByRole("tabpanel", { name: "Sign in", exact: true }).count(),
+    1,
+  );
+
+  // Clicking the already-selected tab preserves an active error message.
   await p.getByLabel("Username").fill("switchuser");
-  await p.getByRole("tab", { name: "Create account", exact: true }).click();
+  await p.getByLabel("Password").fill("wrong pass!");
+  await click(p, "Sign in");
+  await p
+    .getByRole("alert")
+    .filter({ hasText: /Couldn’t sign in/ })
+    .waitFor();
+  await signinTab.click();
+  assert.match(
+    (await p.getByRole("alert").textContent()) ?? "",
+    /Couldn’t sign in/,
+  );
+
+  // Keyboard navigation moves focus and switches tabs + URL + tabpanel.
+  await signinTab.focus();
+  await p.keyboard.press("ArrowRight");
   assert.equal(new URL(p.url()).pathname, "/signup");
+  assert.equal(await signupTab.getAttribute("aria-selected"), "true");
+  assert.equal(await signupTab.getAttribute("tabindex"), "0");
+  assert.equal(await signinTab.getAttribute("aria-selected"), "false");
+  assert.equal(await signinTab.getAttribute("tabindex"), "-1");
+  assert.equal(
+    await p.evaluate(() => document.activeElement?.textContent),
+    "Create account",
+  );
+  assert.equal(
+    await p
+      .getByRole("tabpanel", { name: "Create account", exact: true })
+      .count(),
+    1,
+  );
   assert.equal(await p.getByLabel("Username").inputValue(), "switchuser");
-  await p.getByRole("tab", { name: "Sign in", exact: true }).click();
+  await p.keyboard.press("Home");
+  assert.equal(new URL(p.url()).pathname, "/login");
+  assert.equal(await signinTab.getAttribute("aria-selected"), "true");
+  assert.equal(
+    await p.evaluate(() => document.activeElement?.textContent),
+    "Sign in",
+  );
+  await p.keyboard.press("End");
+  assert.equal(new URL(p.url()).pathname, "/signup");
+  assert.equal(await signupTab.getAttribute("aria-selected"), "true");
+  await p.keyboard.press("ArrowLeft");
   assert.equal(new URL(p.url()).pathname, "/login");
   assert.equal(await p.getByLabel("Username").inputValue(), "switchuser");
 
-  // 2. Signed-out direct workspace link (/w/:id) exposes the Create account tab and lands cleanly on /.
-  await p.goto(origin + "/w/" + paul.w);
-  await p.getByRole("tab", { name: "Create account", exact: true }).click();
+  // Password reset hides the tablist and restores it when returning to sign in.
+  await click(p, "Forgot password?");
+  assert.equal(await p.getByRole("tablist").count(), 0);
+  await click(p, "Back to sign in");
+  assert.equal(await p.getByRole("tablist").count(), 1);
+  assert.equal(await signinTab.getAttribute("aria-selected"), "true");
+
+  // 2. Signed-out direct workspace link (/w/:id) preserves /w/:id until signup succeeds, then lands on /.
+  const workspacePath = "/w/" + paul.w;
+  await p.goto(origin + workspacePath);
+  await signupTab.click();
+  assert.equal(new URL(p.url()).pathname, workspacePath);
+  await signinTab.click();
+  assert.equal(new URL(p.url()).pathname, workspacePath);
+  await signupTab.click();
   await p.getByLabel("Username").fill("gateuser");
   await p.getByLabel("Password").fill("gate pass!");
   await click(p, "Create account");
@@ -476,13 +538,23 @@ test("Sign in / Create account tab switcher works on /login, workspace gate and 
   await click(p, "Sign out");
   await p.getByRole("link", { name: "Write without signing in" }).click();
 
-  // 3. Mobile Temporary modal opened via Sign in switches in one tap to Create account and auto-merges.
+  // 3. Mobile Temporary modal opened via Sign in switches in one tap to Create account without overflow and auto-merges.
   await p.setViewportSize({ width: 390, height: 840 });
   await text(p).waitFor();
   await text(p).fill("Quick switch note");
   await count(p, "1 item, 0 files");
   await click(p, "Sign in");
   const dialog = p.getByRole("dialog");
+  const overflow = await p.evaluate(() => {
+    const dlg = document.querySelector("dialog");
+    return {
+      doc:
+        document.documentElement.scrollWidth >
+        document.documentElement.clientWidth,
+      dialog: dlg ? dlg.scrollWidth > dlg.clientWidth : true,
+    };
+  });
+  assert.deepEqual(overflow, { doc: false, dialog: false });
   await dialog.getByLabel("Username").fill("modalswitch");
   await dialog
     .getByRole("tab", { name: "Create account", exact: true })
@@ -503,69 +575,158 @@ test("Sign in / Create account tab switcher works on /login, workspace gate and 
   assert.equal(created.snap.items[0].body, "Quick switch note");
 });
 
-test("service worker update banner activates a waiting shell on Update now", async (t) => {
+test("service worker update banner handles first install, visibilitychange, multi-tab reload, and rollback fallback", async (t) => {
   const { origin, browser } = await setup(t);
-  let updated = false;
+  let swMode: "initial" | "updated" | "rollback" | "recovered" = "initial";
   const proxy = http.createServer(async (req, res) => {
-    const upstream = await fetch(origin + (req.url ?? "/"), {
-      method: req.method,
-      headers: {
-        ...(req.headers["x-cms"]
-          ? { "x-cms": String(req.headers["x-cms"]) }
-          : {}),
-        ...(req.headers.cookie ? { cookie: req.headers.cookie } : {}),
-      },
-    });
-    const headers: Record<string, string> = {};
-    upstream.headers.forEach((value, key) => {
-      if (key !== "content-length" && key !== "etag") headers[key] = value;
-    });
-    if (updated && req.url === "/sw.js") {
-      const source = (await upstream.text()).replace(
-        /const shell='[^']+'/,
-        "const shell='cms-updated'",
-      );
+    try {
+      const upstream = await fetch(origin + (req.url ?? "/"), {
+        method: req.method,
+        headers: {
+          ...(req.headers["x-cms"]
+            ? { "x-cms": String(req.headers["x-cms"]) }
+            : {}),
+          ...(req.headers.cookie ? { cookie: req.headers.cookie } : {}),
+        },
+      });
+      const headers: Record<string, string> = {};
+      upstream.headers.forEach((value, key) => {
+        if (key !== "content-length" && key !== "etag") headers[key] = value;
+      });
+      if (swMode !== "initial" && req.url === "/sw.js") {
+        let source = (await upstream.text()).replace(
+          /const shell='[^']+'/,
+          `const shell='cms-${swMode}'`,
+        );
+        if (swMode === "rollback") {
+          source = source.replace(
+            /self\.addEventListener\("message",[\s\S]*?\}\);/,
+            "",
+          );
+          assert.equal(source.includes("skipWaiting"), false);
+        }
+        res.writeHead(upstream.status, headers);
+        res.end(source);
+        return;
+      }
       res.writeHead(upstream.status, headers);
-      res.end(source);
-      return;
+      res.end(Buffer.from(await upstream.arrayBuffer()));
+    } catch {
+      if (!res.headersSent) res.writeHead(502);
+      if (!res.writableEnded) res.end();
     }
-    res.writeHead(upstream.status, headers);
-    res.end(Buffer.from(await upstream.arrayBuffer()));
   });
   proxy.listen(0, "127.0.0.1");
   await once(proxy, "listening");
-  t.after(() => {
-    proxy.close();
-    proxy.closeAllConnections();
-  });
   const addr = proxy.address();
   assert(addr && typeof addr === "object");
   const proxyOrigin = "http://127.0.0.1:" + addr.port;
 
   const ctx = await browser.newContext();
   ctx.setDefaultTimeout(10000);
-  const page = await ctx.newPage();
-  t.after(() => ctx.close());
+  try {
+    const page1 = await ctx.newPage();
+    let docLoads = 0;
+    page1.on("domcontentloaded", () => {
+      docLoads++;
+    });
 
-  await page.goto(proxyOrigin);
-  await page
-    .getByRole("status")
-    .filter({ hasText: "Available offline" })
-    .waitFor();
-  assert.equal(await button(page, "Update now").count(), 0);
+    // First-install clients.claim() must not trigger a reload.
+    await page1.goto(proxyOrigin, { waitUntil: "domcontentloaded" });
+    await page1.evaluate(() => {
+      (window as unknown as { __bootToken?: string }).__bootToken =
+        "first-install";
+    });
+    await page1
+      .getByRole("status")
+      .filter({ hasText: "Available offline" })
+      .waitFor();
+    await page1.waitForFunction(() =>
+      Boolean(navigator.serviceWorker.controller),
+    );
+    assert.equal(docLoads, 1);
+    assert.equal(
+      await page1.evaluate(
+        () => (window as unknown as { __bootToken?: string }).__bootToken,
+      ),
+      "first-install",
+    );
+    assert.equal(await button(page1, "Update now").count(), 0);
 
-  // Flip the proxy to serve a newer sw.js and trigger an update check on window focus.
-  updated = true;
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await page.getByText("A newer version of Outline is available.").waitFor();
-  await Promise.all([
-    page.waitForNavigation({ waitUntil: "load" }),
-    click(page, "Update now"),
-  ]);
-  await page
-    .getByRole("status")
-    .filter({ hasText: "Available offline" })
-    .waitFor();
-  assert.equal(await button(page, "Update now").count(), 0);
-  assert.deepEqual(await page.evaluate(() => caches.keys()), ["cms-updated"]);
+    // Flip the proxy to serve a newer sw.js and trigger an update check via visibilitychange.
+    swMode = "updated";
+    await page1.evaluate(() =>
+      document.dispatchEvent(new Event("visibilitychange")),
+    );
+    await page1
+      .getByText(
+        "A newer version of Outline is available. Updating reloads open tabs.",
+      )
+      .waitFor();
+
+    // A second tab opened while the update is already waiting immediately sees Update now via reg.waiting.
+    const page2 = await ctx.newPage();
+    await page2.goto(proxyOrigin);
+    await page2
+      .getByRole("status")
+      .filter({ hasText: "Available offline" })
+      .waitFor();
+    await button(page2, "Update now").waitFor();
+
+    // Clicking Update now in Tab 1 activates the waiting worker and reloads both open tabs.
+    await Promise.all([
+      page1.waitForNavigation({ waitUntil: "load" }),
+      page2.waitForNavigation({ waitUntil: "load" }),
+      click(page1, "Update now"),
+    ]);
+    await page1
+      .getByRole("status")
+      .filter({ hasText: "Available offline" })
+      .waitFor();
+    await page2
+      .getByRole("status")
+      .filter({ hasText: "Available offline" })
+      .waitFor();
+    assert.equal(await button(page1, "Update now").count(), 0);
+    assert.equal(await button(page2, "Update now").count(), 0);
+    assert.deepEqual(await page1.evaluate(() => caches.keys()), [
+      "cms-updated",
+    ]);
+
+    // If a waiting worker ignores skipWaiting (e.g., rollback), the banner recovers instead of wedging on Updating….
+    swMode = "rollback";
+    await page1.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await button(page1, "Update now").waitFor();
+    await click(page1, "Update now");
+    await page1
+      .getByRole("button", { name: "Updating…", exact: true })
+      .waitFor();
+    await page1
+      .getByText(
+        "Couldn’t activate the update automatically. Close all Outline tabs and reopen to update.",
+      )
+      .waitFor();
+    assert.equal(await button(page1, "Update now").isDisabled(), false);
+
+    // A superseding valid worker replaces the stale waiting worker, clears fallback, and activates cleanly.
+    swMode = "recovered";
+    await page1.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page1
+      .getByText(
+        "A newer version of Outline is available. Updating reloads open tabs.",
+      )
+      .waitFor();
+    await Promise.all([
+      page1.waitForNavigation({ waitUntil: "load" }),
+      page2.waitForNavigation({ waitUntil: "load" }),
+      click(page1, "Update now"),
+    ]);
+    assert.deepEqual(await page1.evaluate(() => caches.keys()), [
+      "cms-recovered",
+    ]);
+  } finally {
+    await ctx.close();
+    proxy.close();
+    proxy.closeAllConnections();
+  }
 });

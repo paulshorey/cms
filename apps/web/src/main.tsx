@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Identity, Space } from "@cms/core/model";
 import { request, uuid, HttpError } from "./http";
@@ -336,6 +336,8 @@ function App() {
     null,
   );
   const [updating, setUpdating] = useState(false);
+  const [updateFallback, setUpdateFallback] = useState(false);
+  const registrationRef = useRef<ServiceWorkerRegistration | null>(null);
 
   function update(i?: Identity) {
     allowGuest(false);
@@ -343,10 +345,12 @@ function App() {
     void remember(i, me?.accountId).catch(() => {});
   }
   useEffect(() => {
+    let active = true;
     let cleanupSw: (() => void) | undefined;
     if ("serviceWorker" in navigator) {
       let hadController = Boolean(navigator.serviceWorker.controller);
       let reloading = false;
+      const disposers: (() => void)[] = [];
       const onController = () => {
         if (!hadController) {
           hadController = true;
@@ -360,46 +364,81 @@ function App() {
         "controllerchange",
         onController,
       );
-      let registration: ServiceWorkerRegistration | undefined;
       const track = (
         reg: ServiceWorkerRegistration,
         worker: ServiceWorker | null,
       ) => {
         if (!worker) return;
-        worker.addEventListener("statechange", () => {
+        const onState = () => {
+          if (!active) return;
           if (
             worker.state === "installed" &&
             navigator.serviceWorker.controller
-          )
+          ) {
             setWaitingWorker(reg.waiting ?? worker);
-        });
+            worker.removeEventListener("statechange", onState);
+          } else if (worker.state === "redundant") {
+            worker.removeEventListener("statechange", onState);
+          }
+        };
+        worker.addEventListener("statechange", onState);
+        disposers.push(() =>
+          worker.removeEventListener("statechange", onState),
+        );
+        onState();
       };
       const onUpdateFound = () => {
-        if (registration) track(registration, registration.installing);
+        const reg = registrationRef.current;
+        if (active && reg) track(reg, reg.installing);
       };
       navigator.serviceWorker
         .register("/sw.js")
         .then((reg) => {
-          registration = reg;
+          if (!active) return;
+          registrationRef.current = reg;
           if (reg.waiting && navigator.serviceWorker.controller)
             setWaitingWorker(reg.waiting);
           track(reg, reg.installing);
           reg.addEventListener("updatefound", onUpdateFound);
           return navigator.serviceWorker.ready;
         })
-        .then(() => setReady(true))
+        .then((readyReg) => {
+          if (active && readyReg) setReady(true);
+        })
         .catch(() => {});
-      const checkUpdate = () => void registration?.update().catch(() => {});
+      let checking = false;
+      const checkUpdate = () => {
+        const reg = registrationRef.current;
+        if (!active || checking || !reg) return;
+        checking = true;
+        void reg
+          .update()
+          .catch(() => {})
+          .finally(() => {
+            checking = false;
+          });
+      };
+      const onVisible = () => {
+        if (document.visibilityState === "visible") checkUpdate();
+      };
       window.addEventListener("focus", checkUpdate);
       window.addEventListener("online", checkUpdate);
+      document.addEventListener("visibilitychange", onVisible);
       cleanupSw = () => {
+        active = false;
         navigator.serviceWorker.removeEventListener(
           "controllerchange",
           onController,
         );
-        registration?.removeEventListener("updatefound", onUpdateFound);
+        registrationRef.current?.removeEventListener(
+          "updatefound",
+          onUpdateFound,
+        );
+        registrationRef.current = null;
+        for (const dispose of disposers) dispose();
         window.removeEventListener("focus", checkUpdate);
         window.removeEventListener("online", checkUpdate);
+        document.removeEventListener("visibilitychange", onVisible);
       };
     }
     void navigator.storage?.persist?.().catch(() => {});
@@ -435,16 +474,60 @@ function App() {
     })();
     return cleanupSw;
   }, []);
+  useEffect(() => {
+    setUpdating(false);
+    setUpdateFallback(false);
+    if (!waitingWorker) return;
+    const syncWaiting = () => {
+      if (
+        waitingWorker.state === "redundant" ||
+        waitingWorker.state === "activated"
+      ) {
+        const live = registrationRef.current?.waiting;
+        setWaitingWorker(
+          live && live !== waitingWorker && live.state !== "redundant"
+            ? live
+            : null,
+        );
+        setUpdating(false);
+      }
+    };
+    syncWaiting();
+    waitingWorker.addEventListener("statechange", syncWaiting);
+    return () => {
+      waitingWorker.removeEventListener("statechange", syncWaiting);
+    };
+  }, [waitingWorker]);
+  useEffect(() => {
+    if (!updating || !waitingWorker) return;
+    const timer = window.setTimeout(() => {
+      setUpdating(false);
+      setUpdateFallback(true);
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [updating, waitingWorker]);
   const updateNotice = waitingWorker && (
     <div className="notice update-banner" role="status">
-      <span>A newer version of Outline is available.</span>
+      <span>
+        {updateFallback
+          ? "Couldn’t activate the update automatically. Close all Outline tabs and reopen to update."
+          : "A newer version of Outline is available. Updating reloads open tabs."}
+      </span>
       <button
         type="button"
         className="primary"
         disabled={updating}
         onClick={() => {
+          const target = registrationRef.current?.waiting ?? waitingWorker;
+          if (!target || target.state === "redundant") {
+            setWaitingWorker(null);
+            setUpdating(false);
+            void registrationRef.current?.update().catch(() => {});
+            return;
+          }
+          setUpdateFallback(false);
           setUpdating(true);
-          waitingWorker.postMessage("skipWaiting");
+          target.postMessage("skipWaiting");
         }}
       >
         {updating ? "Updating…" : "Update now"}

@@ -20,7 +20,7 @@ pnpm db:migrate
 pnpm dev
 ```
 
-Open [localhost](http://localhost:4380) to type immediately in **Temporary**, or sign in as `paul` with the configured initial password. The migration provisions this account once. Changing its bootstrap value later leaves the existing account unchanged. Optional `pnpm db:seed` adds a three-level example to its local Personal workspace. Each invocation adds a new branch. Development builds and serves the same offline shell as production. Rebuild after source edits and choose **Update now** (or close all old tabs and reopen) to activate a waiting service worker.
+Open [localhost](http://localhost:4380) to type immediately in **Temporary**, or sign in as `paul` with the configured initial password. The migration provisions this account once. Changing its bootstrap value later leaves the existing account unchanged. Optional `pnpm db:seed` adds a three-level example to its local Personal workspace. Each invocation adds a new branch. Development builds and serves the same offline shell as production. Rebuild after source edits and choose **Update now** to activate a waiting service worker and reload open tabs (or close all old tabs and reopen).
 
 ## Start without an account
 
