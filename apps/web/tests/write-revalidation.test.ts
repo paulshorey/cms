@@ -1,0 +1,644 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import type pg from "pg";
+import { fixture } from "./fixture.ts";
+import type { SmsConfig } from "../server/sms.ts";
+
+const sampleSmsConfig: SmsConfig = {
+  accountSid: "AC" + "1".repeat(32),
+  username: "AC" + "1".repeat(32),
+  password: "secret-auth-token",
+  from: "+15551234567",
+  to: "+15557654321",
+};
+
+async function holdWorkspaceWriteLock(pool: pg.Pool, workspaceId: string) {
+  const locker = await pool.connect();
+  await locker.query("BEGIN");
+  await locker.query(
+    "SELECT id FROM workspaces WHERE id = $1 FOR NO KEY UPDATE",
+    [workspaceId],
+  );
+  const pidRow = await locker.query<{ pid: number }>(
+    "SELECT pg_backend_pid() AS pid",
+  );
+  const holderPid = pidRow.rows[0].pid;
+
+  async function waitForBlockedWriter() {
+    for (let i = 0; i < 150; i++) {
+      const waiting = await pool.query(
+        "SELECT 1 FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0 AND $1 = ANY(pg_blocking_pids(pid))",
+        [holderPid],
+      );
+      if (waiting.rowCount && waiting.rowCount > 0) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error("Timed out waiting for writer to block on workspace lock");
+  }
+
+  let released = false;
+  async function release() {
+    if (released) return;
+    released = true;
+    await locker.query("COMMIT").catch(() => {});
+    locker.release();
+  }
+
+  return { waitForBlockedWriter, release };
+}
+
+test("queued content writes and delayed attachment uploads revalidate API keys and browser sessions under the workspace lock against revocation, rotation, bulk revoke, password reset, and DB clock expiry", async (t) => {
+  const smsMessages: string[] = [];
+  const { origin, db, client, password, drainPasswordResets } = await fixture(
+    t,
+    {
+      passwordReset: {
+        readConfig: () => sampleSmsConfig,
+        send: async (msg) => {
+          smsMessages.push(msg);
+        },
+      },
+    },
+  );
+  const paul = await client("paul");
+  const w = paul.w;
+
+  const seedId = randomUUID();
+  await paul.call(`${paul.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: seedId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Initial note" },
+  });
+
+  const snapshotState = async () => {
+    const snap = (await paul.call(`${paul.path}/snapshot`)) as {
+      revision: string;
+      items: { id: string; version: string; body: string }[];
+      attachments: { id: string }[];
+    };
+    const receipts = (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM mutation_receipts WHERE workspace_id = $1",
+        [w],
+      )
+    ).rows[0].n;
+    const revisions = (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM item_revisions WHERE workspace_id = $1",
+        [w],
+      )
+    ).rows[0].n;
+    return { snap, receipts, revisions };
+  };
+
+  // --- 1. Single-key revocation while a Bearer single-command write waits on the workspace lock ---
+  const key1 = await paul.call(
+    "/api-keys",
+    {
+      name: "Queued Single Write Key",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      currentPassword: password,
+    },
+    201,
+  );
+  const before1 = await snapshotState();
+  const mut1 = randomUUID();
+  const lock1 = await holdWorkspaceWriteLock(db, w);
+  t.after(() => lock1.release());
+
+  const pendingWrite1 = fetch(`${origin}/api/v1/workspaces/${w}/commands`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${key1.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      op: "setText",
+      mutationId: mut1,
+      itemId: seedId,
+      baseVersion: "1",
+      data: { body: "Should not commit after revoke" },
+    }),
+  });
+  await lock1.waitForBlockedWriter();
+  await paul.call(`/api-keys/${key1.key.id}`, undefined, 200, "DELETE");
+  await lock1.release();
+
+  const res1 = await pendingWrite1;
+  assert.equal(res1.status, 401);
+  assert.equal(((await res1.json()) as { code: string }).code, "invalid_token");
+  assert.deepEqual(await snapshotState(), before1);
+
+  // --- 2. Key rotation while a Bearer batch write waits on the workspace lock (plus replacement key succeeds!) ---
+  const key2 = await paul.call(
+    "/api-keys",
+    {
+      name: "Queued Batch Rotate Key",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      currentPassword: password,
+    },
+    201,
+  );
+  const before2 = await snapshotState();
+  const batchId2 = randomUUID();
+  const mut2 = randomUUID();
+  const lock2 = await holdWorkspaceWriteLock(db, w);
+  t.after(() => lock2.release());
+
+  const pendingBatch2 = fetch(
+    `${origin}/api/v1/workspaces/${w}/commands/batch`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${key2.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        batchId: batchId2,
+        commands: [
+          {
+            op: "setText",
+            mutationId: mut2,
+            itemId: seedId,
+            baseVersion: "1",
+            data: { body: "Should not commit after rotation" },
+          },
+        ],
+      }),
+    },
+  );
+  await lock2.waitForBlockedWriter();
+
+  // Rotation commits immediately without deadlocking against workspaces FOR NO KEY UPDATE!
+  const rotated2 = await paul.call(
+    `/api-keys/${key2.key.id}/rotate`,
+    { currentPassword: password },
+    201,
+  );
+  await lock2.release();
+
+  const res2 = await pendingBatch2;
+  assert.equal(res2.status, 401);
+  assert.equal(((await res2.json()) as { code: string }).code, "invalid_token");
+  assert.deepEqual(await snapshotState(), before2);
+
+  // Fresh batch request using the replacement key succeeds with the same uncommitted batchId & mutationId!
+  const replacementRes = await fetch(
+    `${origin}/api/v1/workspaces/${w}/commands/batch`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${rotated2.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        batchId: batchId2,
+        commands: [
+          {
+            op: "setText",
+            mutationId: mut2,
+            itemId: seedId,
+            baseVersion: "1",
+            data: { body: "Committed by replacement key" },
+          },
+        ],
+      }),
+    },
+  );
+  assert.equal(replacementRes.status, 200);
+  assert.equal(
+    (await paul.call(`${paul.path}/items/${seedId}`)).body,
+    "Committed by replacement key",
+  );
+
+  // --- 3. Bulk revocation (POST /api-keys/revoke-all) during a delayed Bearer attachment upload ---
+  const before3 = await snapshotState();
+  const uploadMut3 = randomUUID();
+  const lock3 = await holdWorkspaceWriteLock(db, w);
+  t.after(() => lock3.release());
+
+  const form3 = new FormData();
+  form3.set("mutationId", uploadMut3);
+  form3.set("baseVersion", "2");
+  form3.set(
+    "file",
+    new Blob(["delayed bearer upload"], { type: "text/plain" }),
+    "agent.txt",
+  );
+  const pendingUpload3 = fetch(
+    `${origin}/api/v1/workspaces/${w}/items/${seedId}/attachments`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${rotated2.token}` },
+      body: form3,
+    },
+  );
+  await lock3.waitForBlockedWriter();
+  await paul.call("/api-keys/revoke-all", {});
+  await lock3.release();
+
+  const res3 = await pendingUpload3;
+  assert.equal(res3.status, 401);
+  assert.equal(((await res3.json()) as { code: string }).code, "invalid_token");
+  assert.deepEqual(await snapshotState(), before3);
+
+  // --- 4. Database clock (clock_timestamp()) key expiry while waiting on the workspace lock ---
+  const expiringKey = await paul.call(
+    "/api-keys",
+    {
+      name: "Expiring Under Lock Key",
+      scope: "write",
+      allWorkspaces: true,
+      expiresInDays: 1,
+      currentPassword: password,
+    },
+    201,
+  );
+  const before4 = await snapshotState();
+  const lock4 = await holdWorkspaceWriteLock(db, w);
+  t.after(() => lock4.release());
+
+  const pendingExpiring = fetch(`${origin}/api/v1/workspaces/${w}/commands`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${expiringKey.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      op: "setText",
+      mutationId: randomUUID(),
+      itemId: seedId,
+      baseVersion: "2",
+      data: { body: "Expired while waiting" },
+    }),
+  });
+  await lock4.waitForBlockedWriter();
+  await db.query(
+    "UPDATE api_keys SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+    [expiringKey.key.id],
+  );
+  await lock4.release();
+
+  const res4 = await pendingExpiring;
+  assert.equal(res4.status, 401);
+  assert.equal(((await res4.json()) as { code: string }).code, "invalid_token");
+  assert.deepEqual(await snapshotState(), before4);
+
+  // --- 5. Password reset with revokeApiKeys: true while BOTH a Bearer batch write AND a browser-session attachment upload wait on the workspace lock ---
+  const editor = await client("editor");
+  const ew = editor.w;
+  const editorItemId = randomUUID();
+  await editor.call(`${editor.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: editorItemId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Editor note" },
+  });
+  const editorKey = await editor.call(
+    "/api-keys",
+    {
+      name: "Editor Reset Revoked Key",
+      scope: "write",
+      allWorkspaces: true,
+      currentPassword: password,
+    },
+    201,
+  );
+  // Capture a separate live browser session cookie for editor to submit a delayed upload!
+  const loginRes = await fetch(`${origin}/api/v1/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CMS": "1" },
+    body: JSON.stringify({ username: "editor", password }),
+  });
+  assert.equal(loginRes.status, 200);
+  const editorBrowserCookie = loginRes.headers.get("set-cookie")!.split(";")[0];
+
+  const reqReset = await fetch(`${origin}/api/v1/password-reset/request`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CMS": "1" },
+    body: JSON.stringify({ username: "editor" }),
+  });
+  const { requestId } = (await reqReset.json()) as { requestId: string };
+  await drainPasswordResets();
+  const resetCode = /^Code: ([0-9a-f]{32})$/m.exec(smsMessages[0])![1];
+
+  const editorReceiptsBefore = (
+    await db.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM mutation_receipts WHERE workspace_id = $1",
+      [ew],
+    )
+  ).rows[0].n;
+  const editorRevBefore = (
+    await db.query<{ revision: string }>(
+      "SELECT revision FROM workspaces WHERE id = $1",
+      [ew],
+    )
+  ).rows[0].revision;
+
+  const lock5 = await holdWorkspaceWriteLock(db, ew);
+  t.after(() => lock5.release());
+
+  const pendingEditorBatch = fetch(
+    `${origin}/api/v1/workspaces/${ew}/commands/batch`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${editorKey.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        batchId: randomUUID(),
+        commands: [
+          {
+            op: "setText",
+            mutationId: randomUUID(),
+            itemId: editorItemId,
+            baseVersion: "1",
+            data: { body: "Blocked by password reset key revocation" },
+          },
+        ],
+      }),
+    },
+  );
+  const form5 = new FormData();
+  form5.set("mutationId", randomUUID());
+  form5.set("baseVersion", "1");
+  form5.set(
+    "file",
+    new Blob(["delayed session upload"], { type: "text/plain" }),
+    "session.txt",
+  );
+  const pendingEditorSessionUpload = fetch(
+    `${origin}/api/v1/workspaces/${ew}/items/${editorItemId}/attachments`,
+    {
+      method: "POST",
+      headers: {
+        cookie: editorBrowserCookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": editor.actor,
+      },
+      body: form5,
+    },
+  );
+  await lock5.waitForBlockedWriter();
+
+  const completeResetRes = await fetch(
+    `${origin}/api/v1/password-reset/complete`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({
+        requestId,
+        code: resetCode,
+        password: "editor-recovered-2027!",
+        revokeApiKeys: true,
+      }),
+    },
+  );
+  assert.equal(completeResetRes.status, 200);
+  await lock5.release();
+
+  const [batchOut, uploadOut] = await Promise.all([
+    pendingEditorBatch,
+    pendingEditorSessionUpload,
+  ]);
+  assert.equal(batchOut.status, 401);
+  assert.equal(
+    ((await batchOut.json()) as { code: string }).code,
+    "invalid_token",
+  );
+  assert.equal(uploadOut.status, 401);
+  assert.equal(
+    ((await uploadOut.json()) as { code: string }).code,
+    "unauthenticated",
+  );
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM mutation_receipts WHERE workspace_id = $1",
+        [ew],
+      )
+    ).rows[0].n,
+    editorReceiptsBefore,
+  );
+  assert.equal(
+    (
+      await db.query<{ revision: string }>(
+        "SELECT revision FROM workspaces WHERE id = $1",
+        [ew],
+      )
+    ).rows[0].revision,
+    editorRevBefore,
+  );
+});
+
+test("malformed version strings in batch baseVersion, restoreText.fromVersion, and setSort.reset[].version return indexed 422 invalid_request without persisting changes", async (t) => {
+  const { db, client } = await fixture(t);
+  const paul = await client("paul");
+  const w = paul.w;
+
+  const parentId = randomUUID();
+  const childId = randomUUID();
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: parentId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Parent v1" },
+      },
+      {
+        op: "setText",
+        mutationId: randomUUID(),
+        itemId: parentId,
+        baseVersion: "1",
+        data: { body: "Parent v2" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: childId,
+        baseVersion: "0",
+        data: { parentId, body: "Child v1" },
+      },
+      {
+        op: "setSort",
+        mutationId: randomUUID(),
+        itemId: childId,
+        baseVersion: "1",
+        data: { mode: "name" },
+      },
+    ],
+  });
+
+  const beforeSnap = await paul.call(`${paul.path}/snapshot`);
+  const beforeReceipts = (
+    await db.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM mutation_receipts WHERE workspace_id = $1",
+      [w],
+    )
+  ).rows[0].n;
+
+  const batchId = randomUUID();
+  const mut0 = randomUUID();
+  const mut1 = randomUUID();
+  const mut2 = randomUUID();
+
+  // 1. Malformed non-numeric and overflow baseVersion on commandIndex 1 -> 422 invalid_request (never 500)
+  for (const badVer of ["unknown", "", "-2", "9223372036854775808"]) {
+    const err = await paul.call(
+      `${paul.path}/commands/batch`,
+      {
+        batchId,
+        commands: [
+          {
+            op: "setText",
+            mutationId: mut0,
+            itemId: parentId,
+            baseVersion: "2",
+            data: { body: "Valid first cmd" },
+          },
+          {
+            op: "setText",
+            mutationId: mut1,
+            itemId: childId,
+            baseVersion: badVer,
+            data: { body: "Malformed baseVersion" },
+          },
+        ],
+      },
+      422,
+    );
+    assert.equal(err.code, "invalid_request");
+    assert.equal(err.commandIndex, 1);
+    assert.equal(err.mutationId, mut1);
+  }
+
+  // 2. Malformed restoreText.data.fromVersion on commandIndex 1 -> 422 invalid_request
+  const badFromErr = await paul.call(
+    `${paul.path}/commands/batch`,
+    {
+      batchId,
+      commands: [
+        {
+          op: "setText",
+          mutationId: mut0,
+          itemId: childId,
+          baseVersion: "2",
+          data: { body: "Valid first cmd" },
+        },
+        {
+          op: "restoreText",
+          mutationId: mut1,
+          itemId: parentId,
+          baseVersion: "2",
+          data: { fromVersion: "not-a-bigint" },
+        },
+      ],
+    },
+    422,
+  );
+  assert.equal(badFromErr.code, "invalid_request");
+  assert.equal(badFromErr.commandIndex, 1);
+  assert.equal(badFromErr.mutationId, mut1);
+
+  // 3. Malformed setSort.data.reset[].version on commandIndex 2 -> 422 invalid_request
+  const badResetErr = await paul.call(
+    `${paul.path}/commands/batch`,
+    {
+      batchId,
+      commands: [
+        {
+          op: "setText",
+          mutationId: mut0,
+          itemId: childId,
+          baseVersion: "2",
+          data: { body: "Child v3" },
+        },
+        {
+          op: "restoreText",
+          mutationId: mut1,
+          itemId: parentId,
+          baseVersion: "2",
+          data: { fromVersion: "1" },
+        },
+        {
+          op: "setSort",
+          mutationId: mut2,
+          itemId: parentId,
+          baseVersion: "3",
+          data: {
+            mode: "name",
+            reset: [{ id: childId, version: "malformed-reset-ver" }],
+          },
+        },
+      ],
+    },
+    422,
+  );
+  assert.equal(badResetErr.code, "invalid_request");
+  assert.equal(badResetErr.commandIndex, 2);
+  assert.equal(badResetErr.mutationId, mut2);
+
+  // Verify zero persisted changes or receipts from any of the rejected batches!
+  assert.deepEqual(await paul.call(`${paul.path}/snapshot`), beforeSnap);
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM mutation_receipts WHERE workspace_id = $1",
+        [w],
+      )
+    ).rows[0].n,
+    beforeReceipts,
+  );
+
+  // 4. Corrected batch reusing the exact same batchId and mutationIds succeeds!
+  const okBatch = await paul.call(`${paul.path}/commands/batch`, {
+    batchId,
+    commands: [
+      {
+        op: "setText",
+        mutationId: mut0,
+        itemId: childId,
+        baseVersion: "2",
+        data: { body: "Child v3" },
+      },
+      {
+        op: "restoreText",
+        mutationId: mut1,
+        itemId: parentId,
+        baseVersion: "2",
+        data: { fromVersion: "1" },
+      },
+      {
+        op: "setSort",
+        mutationId: mut2,
+        itemId: parentId,
+        baseVersion: "3",
+        data: {
+          mode: "name",
+          reset: [{ id: childId, version: "3" }],
+        },
+      },
+    ],
+  });
+  assert.equal(okBatch.changed, true);
+  assert.equal(
+    (await paul.call(`${paul.path}/items/${parentId}`)).body,
+    "Parent v1",
+  );
+  assert.equal(
+    (await paul.call(`${paul.path}/items/${childId}`)).childSort,
+    null,
+  );
+});

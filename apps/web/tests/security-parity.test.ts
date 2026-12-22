@@ -1226,7 +1226,14 @@ test("concurrent metadata-refreshing request cannot resurrect an individually re
 
       await locker.query("ROLLBACK");
       const finished = await inflight;
-      assert.equal(finished.status, 200);
+      // Write-lock credential revalidation rejects the queued write once targetSid was revoked,
+      // and neither touchAccountSession nor SessionStore resurrects the deleted session row.
+      assert.equal(finished.status, 401);
+      assert.equal(finished.headers.get("set-cookie"), null);
+      assert.equal(
+        ((await finished.json()) as { code: string }).code,
+        "unauthenticated",
+      );
     } finally {
       await locker.query("ROLLBACK").catch(() => {});
       locker.release();
@@ -3100,13 +3107,39 @@ test("in-flight metadata-refreshing request on the same browser does not overwri
       const rotatedCookie = browserCookie;
       assert.notEqual(rotatedCookie, preRotationCookie);
 
-      // Delayed pre-rotation write finishes SECOND; apply any Set-Cookie in arrival order!
+      // Delayed pre-rotation write finishes SECOND: write-lock revalidation rejects the retired
+      // pre-rotation session (401) without emitting any Set-Cookie that could overwrite or clear rotatedCookie!
+      const retryMutId = randomUUID();
+      const retryItemId = randomUUID();
       await locker.query("ROLLBACK");
       const delayedRes = await delayedWrite;
-      assert.equal(delayedRes.status, 200);
+      assert.equal(delayedRes.status, 401);
       assert.equal(delayedRes.headers.get("set-cookie"), null);
       applyResponseCookie(delayedRes);
       assert.equal(browserCookie, rotatedCookie);
+
+      // Retrying the queued write with the active rotatedCookie commits cleanly (200) without re-emitting Set-Cookie.
+      const retriedWrite = await fetch(
+        `${origin}/api/v1/workspaces/${w}/commands`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            cookie: browserCookie,
+            "X-CMS": "1",
+            "X-Expected-Account-Id": accountId,
+          },
+          body: JSON.stringify({
+            op: "create",
+            mutationId: retryMutId,
+            itemId: retryItemId,
+            baseVersion: "0",
+            data: { parentId: null, body: "Retried with rotated cookie" },
+          }),
+        },
+      );
+      assert.equal(retriedWrite.status, 200);
+      assert.equal(retriedWrite.headers.get("set-cookie"), null);
     } finally {
       await locker.query("ROLLBACK").catch(() => {});
       locker.release();

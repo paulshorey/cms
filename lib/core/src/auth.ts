@@ -464,10 +464,16 @@ export async function assertLiveAccountSession(
   idleTimeoutMs?: number,
   expectedSessionVersion = 0,
   maxAgeMs?: number,
+  lockRow = false,
 ) {
   const row = (
-    await db.query<StoredSessionRow>(
-      "SELECT sid, sess, expire FROM session WHERE sid = $1 AND sess->>'accountId' = $2",
+    await db.query<StoredSessionRow & { dbNowMs: number }>(
+      `SELECT sid, sess, expire,
+         (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::double precision AS "dbNowMs"
+       FROM session
+       WHERE sid = $1
+         AND sess->>'accountId' = $2
+         AND expire > clock_timestamp()` + (lockRow ? " FOR SHARE" : ""),
       [sessionId, accountId],
     )
   ).rows[0];
@@ -477,7 +483,7 @@ export async function assertLiveAccountSession(
         row,
         expectedCredentialVersion,
         expectedSessionVersion,
-        Date.now(),
+        Number(row.dbNowMs),
         { idleTimeoutMs, maxAgeMs },
       ),
     401,

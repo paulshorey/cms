@@ -159,6 +159,86 @@ export type ApiKeySessionGuard = {
   maxAgeMs?: number;
 };
 
+export type WriteCredentialGuard =
+  | {
+      mode: "api_key";
+      apiKeyId: string;
+      needScope?: ApiKeyScope;
+      rootItemId?: string | null;
+    }
+  | ({
+      mode: "session";
+    } & ApiKeySessionGuard);
+
+export async function assertLiveWriteCredential(
+  db: DB,
+  accountId: string,
+  workspaceId: string | undefined,
+  guard?: WriteCredentialGuard,
+  lockRows = true,
+) {
+  if (!guard) return;
+  if (guard.mode === "api_key") {
+    const needScope = guard.needScope ?? "write";
+    const row = (
+      await db.query<{
+        scope: ApiKeyScope;
+        rootItemId: string | null;
+      }>(
+        `SELECT k.scope, k.root_item_id "rootItemId"
+         FROM api_keys k
+         WHERE k.id = $1
+           AND k.account_id = $2
+           AND k.revoked_at IS NULL
+           AND (k.expires_at IS NULL OR k.expires_at > clock_timestamp())
+           AND ($3::uuid IS NULL OR k.all_workspaces OR EXISTS (
+             SELECT 1 FROM api_key_workspaces kw
+             WHERE kw.api_key_id = k.id AND kw.workspace_id = $3
+           ))` + (lockRows ? " FOR SHARE" : ""),
+        [guard.apiKeyId, accountId, workspaceId ?? null],
+      )
+    ).rows[0];
+    requireThat(row, 401, "invalid_token");
+    if (needScope === "write") {
+      requireThat(row.scope === "write", 403, "insufficient_scope");
+    }
+    requireThat(
+      (row.rootItemId ?? null) === (guard.rootItemId ?? null),
+      401,
+      "invalid_token",
+    );
+    return;
+  }
+
+  const account = (
+    await db.query<{ credential_version: number; session_version: number }>(
+      "SELECT credential_version, session_version FROM accounts WHERE id=$1" +
+        (lockRows ? " FOR SHARE" : ""),
+      [accountId],
+    )
+  ).rows[0];
+  requireThat(
+    account &&
+      account.credential_version === guard.expectedCredentialVersion &&
+      (guard.expectedSessionVersion === undefined ||
+        account.session_version === guard.expectedSessionVersion),
+    401,
+    "unauthenticated",
+  );
+  if (guard.currentSessionId) {
+    await assertLiveAccountSession(
+      db,
+      accountId,
+      guard.currentSessionId,
+      account.credential_version,
+      guard.idleTimeoutMs,
+      account.session_version,
+      guard.maxAgeMs,
+      lockRows,
+    );
+  }
+}
+
 async function lockVerifiedAccount(
   db: DB,
   accountId: string,
@@ -166,7 +246,7 @@ async function lockVerifiedAccount(
 ) {
   const account = (
     await db.query<{ credential_version: number; session_version: number }>(
-      "SELECT credential_version, session_version FROM accounts WHERE id=$1 FOR UPDATE",
+      "SELECT credential_version, session_version FROM accounts WHERE id=$1 FOR NO KEY UPDATE",
       [accountId],
     )
   ).rows[0];
@@ -262,7 +342,7 @@ export async function rotateApiKey(
            created_at "createdAt", expires_at "expiresAt", revoked_at "revokedAt"
          FROM api_keys
          WHERE id=$1 AND account_id=$2
-         FOR UPDATE`,
+         FOR NO KEY UPDATE`,
         [keyId, accountId],
       )
     ).rows[0];
@@ -437,7 +517,7 @@ export async function revokeApiKey(
     await lockVerifiedAccount(db, accountId, sessionGuard);
     const existing = (
       await db.query<{ revoked_at: string | null }>(
-        "SELECT revoked_at FROM api_keys WHERE id=$1 AND account_id=$2 FOR UPDATE",
+        "SELECT revoked_at FROM api_keys WHERE id=$1 AND account_id=$2 FOR NO KEY UPDATE",
         [keyId, accountId],
       )
     ).rows[0];

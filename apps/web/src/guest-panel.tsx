@@ -22,29 +22,75 @@ type Action = { set: Capture; close: () => void };
 export function Modal({
   name,
   close,
+  busy = false,
   children,
 }: {
   name: string;
   close: () => void;
+  busy?: boolean;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const mountedRef = useRef(true);
+  const busyRef = useRef(busy);
+  const closeRef = useRef(close);
+  busyRef.current = busy;
+  closeRef.current = close;
+
   useEffect(() => {
+    mountedRef.current = true;
     ref.current?.showModal();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && ref.current?.open) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!busyRef.current) closeRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      mountedRef.current = false;
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
   }, []);
+
   return (
     <dialog
       className="transfer"
       aria-label={name}
+      aria-busy={busy || undefined}
       ref={ref}
       onCancel={(e) => {
         e.preventDefault();
-        close();
+        if (!busy) close();
+      }}
+      onClose={() => {
+        if (busyRef.current && ref.current?.isConnected && !ref.current.open) {
+          ref.current.showModal();
+          return;
+        }
+        window.setTimeout(() => {
+          if (
+            mountedRef.current &&
+            ref.current?.isConnected &&
+            !ref.current.open
+          ) {
+            ref.current.showModal();
+          }
+        }, 0);
       }}
     >
       <div className="line">
         <h1>{name}</h1>
-        <button onClick={close}>Close</button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            if (!busy) close();
+          }}
+        >
+          Close
+        </button>
       </div>
       {children}
     </dialog>

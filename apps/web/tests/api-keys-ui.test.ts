@@ -433,7 +433,8 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
     200,
   );
 
-  // Close modal, sync Website, inspect item History, and confirm attribution.
+  // Acknowledge the one-time token banner, close modal, sync Website, inspect item History, and confirm attribution.
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await click(p, "Sync");
   await click(p, "Published by Blog Agent");
@@ -741,6 +742,7 @@ test("API keys & Account UI preserve freshly minted plaintext tokens against out
     .getByRole("button", { name: "Confirm rotate", exact: true })
     .click();
   await dialog.getByText(/Copy this API key now/).waitFor();
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
 
   // --- 3b. Delayed initial GET /api-keys + definite creation rejection (401 invalid_current_password) ->
@@ -2306,4 +2308,322 @@ test("failed rotation on an archived subtree root preserves the displayed plaint
     ).status,
     200,
   );
+});
+
+test("API keys and Account & security modals block Close and Escape dismissal while security mutations are in flight, guard uncopied tokens, and disambiguate duplicate subtree labels", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const paul = await client("paul");
+  const clientA = randomUUID(),
+    clientB = randomUUID(),
+    projA = randomUUID(),
+    projB = randomUUID();
+
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: clientA,
+        baseVersion: "0",
+        data: { parentId: null, body: "Client A" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: projA,
+        baseVersion: "0",
+        data: { parentId: clientA, body: "Projects" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: clientB,
+        baseVersion: "0",
+        data: { parentId: null, body: "Client B" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: projB,
+        baseVersion: "0",
+        data: { parentId: clientB, body: "Projects" },
+      },
+    ],
+  });
+
+  const browser = await chromium.launch();
+  const ctx1 = await browser.newContext();
+  ctx1.setDefaultTimeout(10000);
+  const p = await ctx1.newPage();
+  const ctx2 = await browser.newContext();
+  ctx2.setDefaultTimeout(10000);
+  const p2 = await ctx2.newPage();
+  const errors: string[] = [];
+  for (const page of [p, p2])
+    page.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  for (const page of [p, p2]) {
+    await page.setViewportSize({ width: 390, height: 840 });
+    await page.goto(origin + "/login");
+    await page.getByLabel("Username").fill("paul");
+    await page.getByLabel("Password").fill(password);
+    await click(page, "Sign in");
+    await load(page);
+  }
+
+  // --- 1. Duplicate subtree labels show short IDs in picker and full ancestor path + short ID in Effective grant ---
+  await click(p, "API keys");
+  const keyDialog = p.getByRole("dialog", { name: "API keys" });
+  await keyDialog.getByLabel("Subtree scope").selectOption(projB);
+  const selectedOptText = await keyDialog
+    .getByLabel("Subtree scope")
+    .locator(`option[value="${projB}"]`)
+    .textContent();
+  assert.match(
+    selectedOptText ?? "",
+    new RegExp(`Projects \\(${projB.slice(0, 8)}\\)`),
+  );
+  await keyDialog
+    .getByTestId("grant-summary")
+    .filter({
+      hasText: new RegExp(
+        `Personal → subtree “Client B / Projects” \\(${projB.slice(0, 8)}\\)`,
+      ),
+    })
+    .waitFor();
+
+  // --- 2. Delayed key creation blocks Close button and repeated Escape presses; uncopied token prompts before closing ---
+  let releaseCreate!: () => void;
+  let markCreateStarted!: () => void;
+  const createStarted = new Promise<void>((r) => {
+    markCreateStarted = r;
+  });
+  const createGate = new Promise<void>((r) => {
+    releaseCreate = r;
+  });
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "POST") {
+      markCreateStarted();
+      await createGate;
+    }
+    await route.continue();
+  });
+
+  await keyDialog.getByLabel("Key name").fill("InFlight Guarded Key");
+  await keyDialog.getByLabel("Current password").fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await createStarted;
+
+  const closeKeyBtn = keyDialog.getByRole("button", {
+    name: "Close",
+    exact: true,
+  });
+  assert.equal(await closeKeyBtn.isDisabled(), true);
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Escape");
+  await keyDialog.waitFor({ state: "visible" });
+
+  releaseCreate();
+  await keyDialog.getByText(/Copy this API key now/).waitFor();
+  const createdToken = await keyDialog
+    .getByLabel("API key for InFlight Guarded Key")
+    .inputValue();
+  await p.unroute("**/api/v1/api-keys");
+
+  // Dismissing confirm when uncopied keeps the dialog open with the token intact!
+  p.once("dialog", (d) => void d.dismiss());
+  await closeKeyBtn.click();
+  await keyDialog.waitFor({ state: "visible" });
+  assert.equal(
+    await keyDialog.getByLabel("API key for InFlight Guarded Key").inputValue(),
+    createdToken,
+  );
+
+  // --- 3. Delayed key rotation + failed post-rotation verification refresh blocks Close/Escape, retains token & recovery instructions, and Reload keys recovers ---
+  let releaseRotate!: () => void;
+  let markRotateStarted!: () => void;
+  const rotateStarted = new Promise<void>((r) => {
+    markRotateStarted = r;
+  });
+  const rotateGate = new Promise<void>((r) => {
+    releaseRotate = r;
+  });
+  let failRotateRefresh = true;
+  await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    const committed = await route.fetch();
+    assert.equal(committed.status(), 201);
+    markRotateStarted();
+    await rotateGate;
+    await route.fulfill({ response: committed });
+  });
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failRotateRefresh && route.request().method() === "GET") {
+      failRotateRefresh = false;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+
+  await keyDialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await keyDialog
+    .getByLabel("Confirm password to rotate InFlight Guarded Key")
+    .fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await rotateStarted;
+
+  assert.equal(await closeKeyBtn.isDisabled(), true);
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Escape");
+  await keyDialog.waitFor({ state: "visible" });
+
+  releaseRotate();
+  await keyDialog
+    .getByText(
+      /API key rotated—copy the replacement key above now\. The full key list couldn’t be reloaded/i,
+    )
+    .waitFor();
+  const rotatedToken = await keyDialog
+    .getByLabel("API key for InFlight Guarded Key")
+    .inputValue();
+  assert.notEqual(rotatedToken, createdToken);
+
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await keyDialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await keyDialog.locator('[role="alert"]').waitFor({ state: "hidden" });
+  await keyDialog.getByText("Active keys (1)").waitFor();
+  await keyDialog.getByText("Revoked or expired keys (1)").waitFor();
+
+  // Acknowledge token via Done -> Close succeeds without prompt!
+  await keyDialog.getByRole("button", { name: "Done", exact: true }).click();
+  await closeKeyBtn.click();
+  await keyDialog.waitFor({ state: "hidden" });
+
+  // --- 4. Delayed Sign out other sessions + failed verification refresh blocks Close/Escape, shows recovery guidance, and Reload sessions recovers ---
+  p.on("dialog", (d) => void d.accept());
+  await click(p, "Account");
+  const accDialog = p.getByRole("dialog", { name: "Account & security" });
+  await accDialog.getByText("Active sessions (3)").waitFor();
+
+  let releaseRevokeOthers!: () => void;
+  let markRevokeOthersStarted!: () => void;
+  const revokeOthersStarted = new Promise<void>((r) => {
+    markRevokeOthersStarted = r;
+  });
+  const revokeOthersGate = new Promise<void>((r) => {
+    releaseRevokeOthers = r;
+  });
+  let failSessionsAfterRevokeOthers = true;
+  await p.route("**/api/v1/sessions/revoke-others", async (route) => {
+    const committed = await route.fetch();
+    assert.equal(committed.status(), 200);
+    markRevokeOthersStarted();
+    await revokeOthersGate;
+    await route.fulfill({ response: committed });
+  });
+  await p.route("**/api/v1/sessions", async (route) => {
+    if (failSessionsAfterRevokeOthers && route.request().method() === "GET") {
+      failSessionsAfterRevokeOthers = false;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+
+  await accDialog
+    .getByRole("button", { name: "Sign out other sessions", exact: true })
+    .click();
+  await revokeOthersStarted;
+
+  const closeAccBtn = accDialog.getByRole("button", {
+    name: "Close",
+    exact: true,
+  });
+  assert.equal(await closeAccBtn.isDisabled(), true);
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Escape");
+  await accDialog.waitFor({ state: "visible" });
+
+  releaseRevokeOthers();
+  await accDialog.getByText(/Signed out 2 other browser sessions\./).waitFor();
+  await accDialog
+    .getByText(
+      /Couldn’t reload active sessions—click Reload sessions to verify the updated list\./,
+    )
+    .waitFor();
+
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await accDialog
+    .getByRole("button", { name: "Reload sessions", exact: true })
+    .click();
+  await accDialog.locator('[role="alert"]').waitFor({ state: "hidden" });
+  await accDialog.getByText("Active sessions (1)").waitFor();
+
+  // --- 5. Delayed password change + failed verification refresh blocks Close/Escape, shows recovery guidance, and Reload sessions recovers ---
+  let releasePwChange!: () => void;
+  let markPwChangeStarted!: () => void;
+  const pwChangeStarted = new Promise<void>((r) => {
+    markPwChangeStarted = r;
+  });
+  const pwChangeGate = new Promise<void>((r) => {
+    releasePwChange = r;
+  });
+  let failSessionsAfterPw = true;
+  await p.route("**/api/v1/account/password", async (route) => {
+    const committed = await route.fetch();
+    assert.equal(committed.status(), 200);
+    markPwChangeStarted();
+    await pwChangeGate;
+    await route.fulfill({ response: committed });
+  });
+  await p.route("**/api/v1/sessions", async (route) => {
+    if (failSessionsAfterPw && route.request().method() === "GET") {
+      failSessionsAfterPw = false;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+
+  const nextPass = "guarded-modal-pass-2027!";
+  await accDialog.getByLabel("Current password").fill(password);
+  await accDialog.getByLabel("New password", { exact: true }).fill(nextPass);
+  await accDialog.getByLabel("Confirm new password").fill(nextPass);
+  await accDialog
+    .getByRole("button", { name: "Update password", exact: true })
+    .click();
+  await pwChangeStarted;
+
+  assert.equal(await closeAccBtn.isDisabled(), true);
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Escape");
+  await accDialog.waitFor({ state: "visible" });
+
+  releasePwChange();
+  await accDialog.getByText(/Password updated\./).waitFor();
+  await accDialog
+    .getByText(
+      /Couldn’t reload active sessions—click Reload sessions to verify the updated list\./,
+    )
+    .waitFor();
+
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await accDialog
+    .getByRole("button", { name: "Reload sessions", exact: true })
+    .click();
+  await accDialog.locator('[role="alert"]').waitFor({ state: "hidden" });
+  await accDialog.getByText("Active sessions (1)").waitFor();
+  await closeAccBtn.click();
+  await accDialog.waitFor({ state: "hidden" });
 });

@@ -357,8 +357,13 @@ export function AccountModal({
 
   const otherSessions = (sessions ?? []).filter((s) => !s.current);
 
+  function requestClose() {
+    if (busy) return;
+    close();
+  }
+
   return (
-    <Modal name="Account & security" close={close}>
+    <Modal name="Account & security" close={requestClose} busy={busy}>
       <p>
         Signed in as <strong>{me.username ?? me.accountId}</strong>. Manage your
         password and active browser sessions (sessions expire after 14 days of

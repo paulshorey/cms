@@ -177,7 +177,9 @@ export async function access(
   lock = false,
 ) {
   if (lock)
-    await db.query("SELECT id FROM workspaces WHERE id=$1 FOR UPDATE", [w]);
+    await db.query("SELECT id FROM workspaces WHERE id=$1 FOR NO KEY UPDATE", [
+      w,
+    ]);
   const space = (await db.query<Space>(accessible + " AND w.id=$2", [actor, w]))
     .rows[0];
   requireThat(space);
@@ -194,8 +196,10 @@ export async function membership(
   w: string,
   account: string,
   role: "viewer" | "editor" | null,
+  afterLock?: (db: DB) => Promise<void>,
 ) {
   await access(db, actor, w, "owner", true);
+  if (afterLock) await afterLock(db);
   requireThat(actor !== account, 422, "owner_role");
   const result = role
     ? await db.query(

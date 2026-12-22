@@ -63,8 +63,9 @@ export type SessionSummary = {
 export type RegistrationMode = "open" | "invite" | "off";
 export const version = z
   .string()
-  .regex(/^[1-9]\d{0,18}$/)
-  .refine((s) => BigInt(s) <= 9223372036854775807n);
+  .refine(
+    (s) => /^[1-9]\d{0,18}$/.test(s) && BigInt(s) <= 9223372036854775807n,
+  );
 export const body = z
   .string()
   .max(250000)

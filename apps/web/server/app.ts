@@ -22,6 +22,7 @@ import {
   active,
   archivedSnapshot,
   assertInSubtree,
+  assertLiveWriteCredential,
   assertReceiptInSubtree,
   authenticateApiKey,
   changeAccountPassword,
@@ -62,6 +63,7 @@ import {
   type DB,
   type LoginAttemptReservation,
   type LoginThrottleScope,
+  type WriteCredentialGuard,
 } from "@cms/core";
 import {
   apiKeyNameSchema,
@@ -538,6 +540,25 @@ export function application({
       currentSessionId: req.sessionID,
       idleTimeoutMs: sessionIdleTimeoutMs,
       maxAgeMs: sessionMaxAgeMs,
+    };
+  }
+
+  function writeCredentialGuardFor(
+    req: Request,
+    res: Response,
+  ): WriteCredentialGuard {
+    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+    if (apiKey) {
+      return {
+        mode: "api_key",
+        apiKeyId: apiKey.id,
+        needScope: "write",
+        rootItemId: apiKey.rootItemId,
+      };
+    }
+    return {
+      mode: "session",
+      ...sessionGuardFor(req, res),
     };
   }
 
@@ -1228,10 +1249,17 @@ export function application({
     const { id, name: wsName } = z
       .strictObject({ id: uuid, name: z.string().trim().min(1).max(100) })
       .parse(req.body);
+    const credGuard = writeCredentialGuardFor(req, res);
     res.json(
-      await transaction(pool, (db) =>
-        createSpace(db, res.locals.actor, id, wsName),
-      ),
+      await transaction(pool, async (db) => {
+        await assertLiveWriteCredential(
+          db,
+          res.locals.actor,
+          undefined,
+          credGuard,
+        );
+        return createSpace(db, res.locals.actor, id, wsName);
+      }),
     );
   });
 
@@ -1287,14 +1315,18 @@ export function application({
         ? null
         : z.strictObject({ role: z.enum(["editor", "viewer"]) }).parse(req.body)
             .role;
+    const credGuard = writeCredentialGuardFor(req, res);
+    const w = String(req.params.w);
     res.json(
       await transaction(pool, (db) =>
         membership(
           db,
           res.locals.actor,
-          String(req.params.w),
+          w,
           String(req.params.member),
           role,
+          (txDb) =>
+            assertLiveWriteCredential(txDb, res.locals.actor, w, credGuard),
         ),
       ),
     );
@@ -1450,6 +1482,7 @@ export function application({
     requireWorkspaceKeyAccess(res, w, "editor");
     const command = commandSchema.parse(req.body);
     const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+    const credGuard = writeCredentialGuardFor(req, res);
     res.locals.mutation = command.mutationId;
     res.json(
       await mutate(
@@ -1460,6 +1493,7 @@ export function application({
         undefined,
         apiKey?.id,
         apiKey?.rootItemId,
+        credGuard,
       ),
     );
   });
@@ -1496,11 +1530,13 @@ export function application({
     }
     const batch = parsedBatch.data;
     const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+    const credGuard = writeCredentialGuardFor(req, res);
     res.locals.mutation = batch.batchId;
     res.json(
       await mutateBatch(pool, res.locals.actor, w, batch, {
         apiKeyId: apiKey?.id,
         rootItemId: apiKey?.rootItemId,
+        credentialGuard: credGuard,
       }),
     );
   });
@@ -1588,6 +1624,7 @@ export function application({
         };
         // A receipt never goes away. The duplicate doesn't need another transfer.
         const key = prior ? undefined : await storage.put(file.path, file.size);
+        const credGuard = writeCredentialGuardFor(req, res);
         const result = await mutate(
           pool,
           res.locals.actor,
@@ -1596,6 +1633,7 @@ export function application({
           key,
           apiKey?.id,
           apiKey?.rootItemId,
+          credGuard,
         );
         // A concurrent winning upload can have a different key. Leave ambiguous failures for the sweeper.
         if (

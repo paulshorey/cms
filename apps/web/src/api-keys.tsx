@@ -19,7 +19,7 @@ import {
 import { useVerifiedList } from "./verified-list";
 
 type CreatedKey = { key: ApiKeySummary; token: string };
-type SubtreeOption = { id: string; text: string };
+type SubtreeOption = { id: string; text: string; path: string };
 
 export function isKeyActive(key: ApiKeySummary) {
   if (key.revokedAt) return false;
@@ -35,7 +35,17 @@ function buildSubtreeOptions(snapshot: Snapshot): SubtreeOption[] {
     filesByItem.set(file.itemId, list);
   }
   const byId = new Map<string, Item>(snapshot.items.map((i) => [i.id, i]));
-  const depthOf = (item: Item) => {
+  const clippedTitleOf = (item: Item) => {
+    const title = label(item, filesByItem.get(item.id));
+    return title.length > 52 ? title.slice(0, 52) + "…" : title;
+  };
+  const titleCounts = new Map<string, number>();
+  for (const item of snapshot.items) {
+    const t = clippedTitleOf(item);
+    titleCounts.set(t, (titleCounts.get(t) ?? 0) + 1);
+  }
+  const lineageOf = (item: Item) => {
+    const parts = [clippedTitleOf(item)];
     let depth = 0;
     let cur = item.parentId;
     const seen = new Set<string>([item.id]);
@@ -44,17 +54,22 @@ function buildSubtreeOptions(snapshot: Snapshot): SubtreeOption[] {
       const parent = byId.get(cur);
       if (!parent) break;
       depth++;
+      parts.unshift(clippedTitleOf(parent));
       cur = parent.parentId;
     }
-    return depth;
+    return { depth, path: parts.join(" / ") };
   };
   return snapshot.items.map((item) => {
-    const depth = depthOf(item);
-    const title = label(item, filesByItem.get(item.id));
-    const clipped = title.length > 52 ? title.slice(0, 52) + "…" : title;
+    const clipped = clippedTitleOf(item);
+    const { depth, path } = lineageOf(item);
+    const duplicate = (titleCounts.get(clipped) ?? 0) > 1;
     return {
       id: item.id,
-      text: (depth ? "— ".repeat(depth) : "") + clipped,
+      text:
+        (depth ? "— ".repeat(depth) : "") +
+        clipped +
+        (duplicate ? ` (${item.id.slice(0, 8)})` : ""),
+      path,
     };
   });
 }
@@ -633,9 +648,6 @@ export function ApiKeysModal({
   const selectedWorkspaceNames = effectiveSelected
     .map((id) => eligibleWorkspaces.find((w) => w.id === id)?.name)
     .filter((n): n is string => Boolean(n));
-  const cleanSubtreeLabel = selectedSubtreeOption
-    ? selectedSubtreeOption.text.replace(/^(—\s+)+/, "")
-    : "";
   const displayRootValue =
     subtreeState === "error" && confirmFullOnSubtreeError ? "" : rootItemId;
   const grantTargetSummary = allWorkspaces
@@ -652,7 +664,7 @@ export function ApiKeysModal({
             : missingSelectedSubtree
               ? `${selectedWorkspaceNames[0]} (selected subtree unavailable)`
               : selectedSubtreeOption
-                ? `${selectedWorkspaceNames[0]} → subtree “${cleanSubtreeLabel}”`
+                ? `${selectedWorkspaceNames[0]} → subtree “${selectedSubtreeOption.path}” (${selectedSubtreeOption.id.slice(0, 8)})`
                 : `${selectedWorkspaceNames[0]} (entire workspace)`
         : `${selectedWorkspaceNames.length} workspaces (${selectedWorkspaceNames.join(", ")})`;
   const exampleUrl =
@@ -700,8 +712,22 @@ export function ApiKeysModal({
     );
   }
 
+  function requestClose() {
+    if (busy) return;
+    if (
+      created &&
+      !copied &&
+      !confirm(
+        "Close without copying this new API key? You won’t be able to view this token again.",
+      )
+    ) {
+      return;
+    }
+    close();
+  }
+
   return (
-    <Modal name="API keys" close={close}>
+    <Modal name="API keys" close={requestClose} busy={busy}>
       <p>
         Create scoped API keys for AI agents and website backend scripts. API
         keys cannot manage workspace members, backups, sessions, or other API
@@ -720,6 +746,7 @@ export function ApiKeysModal({
               value={created.token}
               readOnly
               onFocus={(e) => e.currentTarget.select()}
+              onCopy={() => setCopied(true)}
             />
           </label>
           <div className="actions">
@@ -739,7 +766,7 @@ export function ApiKeysModal({
             >
               {copied ? "Copied" : "Copy key"}
             </button>
-            <button type="button" onClick={() => setCreated(undefined)}>
+            <button type="button" onClick={() => clearCreatedBanner()}>
               Done
             </button>
           </div>

@@ -364,7 +364,9 @@ export function commitBatch(pool: pg.Pool, key: JobKey, confirm: Confirmation) {
     const w = prior?.workspace_id ?? initial?.destination.workspace;
     requireThat(w, 409, "review_again");
     // Existing workspace first, job second. New workspaces only become visible upon commit.
-    await db.query("SELECT id FROM workspaces WHERE id=$1 FOR UPDATE", [w]);
+    await db.query("SELECT id FROM workspaces WHERE id=$1 FOR NO KEY UPDATE", [
+      w,
+    ]);
     const job = await getJob(db, key, true);
     const receipt = await old();
     if (receipt) {

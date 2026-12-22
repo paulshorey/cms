@@ -4,6 +4,10 @@ import { manual } from "./order.ts";
 import type pg from "pg";
 import { access, Fault, requireThat, transaction, type DB } from "./db.ts";
 import {
+  assertLiveWriteCredential,
+  type WriteCredentialGuard,
+} from "./api-keys.ts";
+import {
   active,
   assertInSubtree,
   assertReceiptInSubtree,
@@ -490,12 +494,14 @@ export function mutate(
   objectKey?: string,
   apiKeyId?: string,
   rootItemId?: string | null,
+  credentialGuard?: WriteCredentialGuard,
 ): Promise<Ack> {
   const { mutationId } = c;
   const payload = { w, ...c };
   const hash = createHash("sha256").update(canonical(payload)).digest("hex");
   return transaction(pool, async (db) => {
     const space = await access(db, actor, w, "editor", true);
+    await assertLiveWriteCredential(db, actor, w, credentialGuard);
     const receipt = (
       await db.query(
         "SELECT request_hash,result FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=$3",
@@ -535,7 +541,11 @@ export async function mutateBatch(
   actor: string,
   w: string,
   batch: BatchCommand,
-  options: { apiKeyId?: string; rootItemId?: string | null } = {},
+  options: {
+    apiKeyId?: string;
+    rootItemId?: string | null;
+    credentialGuard?: WriteCredentialGuard;
+  } = {},
 ): Promise<BatchAck> {
   const batchHash = createHash("sha256")
     .update(
@@ -560,6 +570,7 @@ export async function mutateBatch(
     return await transaction(pool, async (db) => {
       staleFailure = undefined;
       const space = await access(db, actor, w, "editor", true);
+      await assertLiveWriteCredential(db, actor, w, options.credentialGuard);
       const existingBatch = (
         await db.query(
           "SELECT request_hash,result FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=$3",
@@ -729,23 +740,26 @@ export async function mutateBatch(
         pool,
         async (db) => {
           await access(db, actor, w, "editor");
-          if (failure.includeArchived) {
-            return detail(db, w, failure.itemId, {
-              rootItemId: options.rootItemId,
-              includeArchived: true,
-            });
-          }
-          return detail(db, w, failure.itemId, {
+          await assertLiveWriteCredential(
+            db,
+            actor,
+            w,
+            options.credentialGuard,
+            false,
+          );
+          const d = await detail(db, w, failure.itemId, {
             rootItemId: options.rootItemId,
-          }).catch((activeErr) => {
-            if (activeErr instanceof Fault && activeErr.status === 404) {
-              return detail(db, w, failure.itemId, {
-                rootItemId: options.rootItemId,
-                includeArchived: true,
-              });
-            }
-            throw activeErr;
+            includeArchived: true,
           });
+          if (!failure.includeArchived && !d.archived && !d.hiddenByAncestor) {
+            const {
+              canUnarchive: _canUnarchive,
+              hiddenByAncestor: _hiddenByAncestor,
+              ...activeDetail
+            } = d;
+            return activeDetail;
+          }
+          return d;
         },
         true,
       ).catch((readErr) => {
