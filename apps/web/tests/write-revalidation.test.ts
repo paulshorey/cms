@@ -2320,3 +2320,220 @@ test("deferred constraint execution flushes before the final clock_timestamp() c
     snapBefore.items.length + 1,
   );
 });
+
+test("authenticateApiKey re-verifies credential liveness after blocking on last_used metadata row locks while tolerating harmless concurrent metadata touches", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const w = paul.w;
+
+  const secretItemId = randomUUID(),
+    archivedItemId = randomUUID();
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: secretItemId,
+        baseVersion: "0",
+        data: {
+          parentId: null,
+          body: "CONFIDENTIAL-SNAPSHOT-PAYLOAD-DO-NOT-LEAK",
+        },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: archivedItemId,
+        baseVersion: "0",
+        data: {
+          parentId: null,
+          body: "CONFIDENTIAL-ARCHIVED-PAYLOAD-DO-NOT-LEAK",
+        },
+      },
+      {
+        op: "setArchived",
+        mutationId: randomUUID(),
+        itemId: archivedItemId,
+        baseVersion: "1",
+        data: { archived: true },
+      },
+    ],
+  });
+
+  async function holdApiKeyRowLock(keyId: string) {
+    const locker = await db.connect();
+    await locker.query("BEGIN");
+    await locker.query(
+      "SELECT id FROM api_keys WHERE id = $1 FOR NO KEY UPDATE",
+      [keyId],
+    );
+    const holderPid = (
+      await locker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+    ).rows[0].pid;
+
+    async function waitForBlockedMetadataTouch(expectedCount = 1) {
+      for (let i = 0; i < 150; i++) {
+        const waiting = await db.query<{ n: number }>(
+          `SELECT count(*)::int AS n
+           FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> $1
+             AND wait_event_type = 'Lock'`,
+          [holderPid],
+        );
+        if ((waiting.rows[0]?.n ?? 0) >= expectedCount) return;
+        await wait(15);
+      }
+      throw new Error(
+        "Timed out waiting for authenticateApiKey metadata UPDATE to block on api_keys row lock",
+      );
+    }
+
+    let released = false;
+    async function release(beforeCommit?: (c: pg.PoolClient) => Promise<void>) {
+      if (released) return;
+      released = true;
+      try {
+        if (beforeCommit) await beforeCommit(locker);
+        await locker.query("COMMIT");
+      } finally {
+        locker.release();
+      }
+    }
+
+    return { waitForBlockedMetadataTouch, release };
+  }
+
+  // 1. Harmless concurrent metadata refresh while blocked on api_keys row lock -> succeeds with 200!
+  const key1 = (await paul.call(
+    "/api-keys",
+    {
+      name: "Metadata Lock Race Key",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      currentPassword: password,
+    },
+    201,
+  )) as { key: { id: string }; token: string };
+
+  const lock1 = await holdApiKeyRowLock(key1.key.id);
+  let harmlessRes!: Response;
+  try {
+    const pendingRead = fetch(`${origin}/api/v1/workspaces/${w}/snapshot`, {
+      headers: { Authorization: `Bearer ${key1.token}` },
+    });
+    await lock1.waitForBlockedMetadataTouch(1);
+    await lock1.release(async (locker) => {
+      await locker.query(
+        "UPDATE api_keys SET last_used_at = clock_timestamp(), last_used_ip = '127.0.0.1' WHERE id = $1",
+        [key1.key.id],
+      );
+    });
+    harmlessRes = await pendingRead;
+  } finally {
+    await lock1.release();
+  }
+  assert.equal(harmlessRes.status, 200);
+  const harmlessSnap = (await harmlessRes.json()) as {
+    items: { id: string }[];
+  };
+  assert.ok(harmlessSnap.items.some((item) => item.id === secretItemId));
+
+  // 2. Concurrent revocation committing while snapshot, archived-list, and history reads wait on metadata UPDATE ->
+  // all return 401 invalid_token, disclose zero content, and do not touch last_used_at on the revoked row!
+  const preRevokeStamp = "2026-01-01T00:00:00.000Z";
+  await db.query(
+    "UPDATE api_keys SET last_used_at = $2::timestamptz, last_used_ip = '198.51.100.1' WHERE id = $1",
+    [key1.key.id, preRevokeStamp],
+  );
+  const lock2 = await holdApiKeyRowLock(key1.key.id);
+  let revokedResponses!: Response[];
+  try {
+    const pendingReads = [
+      fetch(`${origin}/api/v1/workspaces/${w}/snapshot`, {
+        headers: { Authorization: `Bearer ${key1.token}` },
+      }),
+      fetch(`${origin}/api/v1/workspaces/${w}/archived`, {
+        headers: { Authorization: `Bearer ${key1.token}` },
+      }),
+      fetch(
+        `${origin}/api/v1/workspaces/${w}/items/${secretItemId}/history/1`,
+        {
+          headers: { Authorization: `Bearer ${key1.token}` },
+        },
+      ),
+    ];
+    await lock2.waitForBlockedMetadataTouch(3);
+    await lock2.release(async (locker) => {
+      await locker.query(
+        "UPDATE api_keys SET revoked_at = clock_timestamp() WHERE id = $1",
+        [key1.key.id],
+      );
+    });
+    revokedResponses = await Promise.all(pendingReads);
+  } finally {
+    await lock2.release();
+  }
+
+  for (const res of revokedResponses) {
+    assert.equal(res.status, 401);
+    const text = await res.text();
+    assert.doesNotMatch(text, /CONFIDENTIAL-/);
+    assert.deepEqual(JSON.parse(text), { code: "invalid_token" });
+  }
+  const afterRevokeRow = (
+    await db.query<{
+      lastUsedAt: string;
+      lastUsedIp: string;
+      revoked: boolean;
+    }>(
+      `SELECT last_used_at AS "lastUsedAt", last_used_ip AS "lastUsedIp", revoked_at IS NOT NULL AS revoked
+       FROM api_keys WHERE id = $1`,
+      [key1.key.id],
+    )
+  ).rows[0];
+  assert.equal(afterRevokeRow.revoked, true);
+  assert.equal(afterRevokeRow.lastUsedAt, preRevokeStamp);
+  assert.equal(afterRevokeRow.lastUsedIp, "198.51.100.1");
+
+  // 3. Key deadline expiring against clock_timestamp() while waiting on metadata UPDATE -> 401 invalid_token!
+  const key2 = (await paul.call(
+    "/api-keys",
+    {
+      name: "Expiring Metadata Wait Key",
+      scope: "read",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      expiresInDays: 7,
+      currentPassword: password,
+    },
+    201,
+  )) as { key: { id: string }; token: string };
+  await db.query(
+    "UPDATE api_keys SET expires_at = clock_timestamp() + interval '550 milliseconds' WHERE id = $1",
+    [key2.key.id],
+  );
+
+  const lock3 = await holdApiKeyRowLock(key2.key.id);
+  let expiredReadRes!: Response;
+  try {
+    const pendingExpiredRead = fetch(
+      `${origin}/api/v1/workspaces/${w}/snapshot`,
+      {
+        headers: { Authorization: `Bearer ${key2.token}` },
+      },
+    );
+    await lock3.waitForBlockedMetadataTouch(1);
+    await wait(650);
+    await lock3.release();
+    expiredReadRes = await pendingExpiredRead;
+  } finally {
+    await lock3.release();
+  }
+  assert.equal(expiredReadRes.status, 401);
+  const expiredBody = await expiredReadRes.text();
+  assert.doesNotMatch(expiredBody, /CONFIDENTIAL-/);
+  assert.deepEqual(JSON.parse(expiredBody), { code: "invalid_token" });
+});

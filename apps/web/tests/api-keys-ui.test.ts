@@ -3578,3 +3578,316 @@ test("pre-commit interrupted same-key rotation restores the uncopied plaintext b
     .getByRole("button", { name: "Reload page", exact: true })
     .waitFor();
 });
+
+test("delayed 201 key creation and rotation responses arriving after subtree 401 or wrong_account never republish plaintext tokens, curl snippets, or stale inventory actions across failed or successful refreshes", async (t) => {
+  const { origin, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const secondSpaceId = randomUUID();
+  await paul.call("/workspaces", { id: secondSpaceId, name: "Operations" });
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  const dialog = p.getByRole("dialog", { name: "API keys" });
+
+  async function assertNoSensitiveStateOrControls(
+    mode: "401" | "wrong_account",
+  ) {
+    if (mode === "401") {
+      await dialog
+        .getByRole("button", { name: "Sign in again", exact: true })
+        .waitFor();
+    } else {
+      await dialog
+        .getByRole("button", { name: "Reload page", exact: true })
+        .waitFor();
+    }
+    assert.equal(await dialog.locator("input.key-secret").count(), 0);
+    assert.equal(await dialog.locator("pre.key-snippet").count(), 0);
+    assert.equal(await dialog.getByText(/Copy this API key now/).count(), 0);
+    assert.equal(
+      await dialog.getByRole("heading", { name: "Create API key" }).count(),
+      0,
+    );
+    assert.equal(
+      await dialog
+        .getByRole("button", { name: "Reload keys", exact: true })
+        .count(),
+      0,
+    );
+    assert.equal(
+      await dialog
+        .getByRole("button", { name: "Revoke all API keys", exact: true })
+        .count(),
+      0,
+    );
+    assert.equal(
+      await dialog.getByRole("button", { name: "Rotate", exact: true }).count(),
+      0,
+    );
+    assert.equal(
+      await dialog.getByRole("button", { name: "Revoke", exact: true }).count(),
+      0,
+    );
+  }
+
+  // --- 1. Delayed 201 key creation racing concurrent subtree 401 (with 503 GET /api-keys) AND wrong_account (with 200 GET /api-keys) ---
+  for (const [idx, permutation] of [
+    { authStatus: 401, authCode: "unauthenticated", refreshFails: true },
+    { authStatus: 403, authCode: "wrong_account", refreshFails: false },
+  ].entries()) {
+    await click(p, "API keys");
+    await dialog.getByRole("heading", { name: "Create API key" }).waitFor();
+    await dialog.getByLabel("All workspaces in this account").check();
+
+    let releaseCreate!: () => void;
+    let markCreateCommitted!: () => void;
+    const createCommitted = new Promise<void>((r) => {
+      markCreateCommitted = r;
+    });
+    const createGate = new Promise<void>((r) => {
+      releaseCreate = r;
+    });
+    await p.route("**/api/v1/api-keys", async (route) => {
+      if (route.request().method() === "POST") {
+        const committed = await route.fetch();
+        assert.equal(committed.status(), 201);
+        markCreateCommitted();
+        await createGate;
+        await route.fulfill({ response: committed });
+        return;
+      }
+      if (permutation.refreshFails && route.request().method() === "GET") {
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await p.route(`**/api/v1${paul.path}/snapshot`, async (route) => {
+      await route.fulfill({
+        status: permutation.authStatus,
+        contentType: "application/json",
+        body: JSON.stringify({ code: permutation.authCode }),
+      });
+    });
+
+    await dialog.getByLabel("Key name").fill(`Delayed Create ${idx + 1}`);
+    await dialog.getByLabel("Current password").fill(password);
+    await dialog
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await createCommitted;
+
+    // Unchecking All workspaces selects single workspace Personal and triggers subtree GET W/snapshot -> auth loss!
+    await dialog.getByLabel("All workspaces in this account").uncheck();
+    await assertNoSensitiveStateOrControls(
+      permutation.authStatus === 401 ? "401" : "wrong_account",
+    );
+
+    // Release delayed 201 POST /api-keys response AFTER auth loss!
+    releaseCreate();
+    await dialog
+      .getByText(
+        new RegExp(
+          `API key "Delayed Create ${idx + 1}".*was created and remains active, but your session ended or changed accounts`,
+        ),
+      )
+      .waitFor();
+    await p.evaluate(() => new Promise((r) => setTimeout(r, 60)));
+    await assertNoSensitiveStateOrControls(
+      permutation.authStatus === 401 ? "401" : "wrong_account",
+    );
+
+    await p.unrouteAll({ behavior: "ignoreErrors" });
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+  }
+
+  // --- 2. Delayed 201 key rotation racing concurrent subtree 401 (with 503 GET /api-keys) AND wrong_account (with 200 GET /api-keys) ---
+  for (const [idx, permutation] of [
+    { authStatus: 401, authCode: "unauthenticated", refreshFails: true },
+    { authStatus: 403, authCode: "wrong_account", refreshFails: false },
+  ].entries()) {
+    const targetName = `Delayed Create ${idx + 1}`;
+    let releaseSubtree!: () => void;
+    let markSubtreeStarted!: () => void;
+    const subtreeStarted = new Promise<void>((r) => {
+      markSubtreeStarted = r;
+    });
+    const subtreeGate = new Promise<void>((r) => {
+      releaseSubtree = r;
+    });
+    await p.route(`**/api/v1${paul.path}/snapshot`, async (route) => {
+      markSubtreeStarted();
+      await subtreeGate;
+      await route.fulfill({
+        status: permutation.authStatus,
+        contentType: "application/json",
+        body: JSON.stringify({ code: permutation.authCode }),
+      });
+    });
+
+    await click(p, "API keys");
+    await subtreeStarted;
+    const targetRow = dialog
+      .locator(".key-row")
+      .filter({ hasText: targetName });
+    await targetRow.waitFor();
+
+    let releaseRotate!: () => void;
+    let markRotateCommitted!: () => void;
+    const rotateCommitted = new Promise<void>((r) => {
+      markRotateCommitted = r;
+    });
+    const rotateGate = new Promise<void>((r) => {
+      releaseRotate = r;
+    });
+    await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+      const committed = await route.fetch();
+      assert.equal(committed.status(), 201);
+      markRotateCommitted();
+      await rotateGate;
+      await route.fulfill({ response: committed });
+    });
+    if (permutation.refreshFails) {
+      await p.route("**/api/v1/api-keys", async (route) => {
+        if (route.request().method() === "GET") {
+          await route.fulfill({
+            status: 503,
+            contentType: "application/json",
+            body: JSON.stringify({ code: "unavailable" }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+    }
+
+    await targetRow
+      .getByRole("button", { name: "Rotate", exact: true })
+      .click();
+    await targetRow
+      .getByLabel(`Confirm password to rotate ${targetName}`)
+      .fill(password);
+    await targetRow
+      .getByRole("button", { name: "Confirm rotate", exact: true })
+      .click();
+    await rotateCommitted;
+
+    // Concurrent subtree request fails with 401 or wrong_account while rotation response is still in flight!
+    releaseSubtree();
+    await assertNoSensitiveStateOrControls(
+      permutation.authStatus === 401 ? "401" : "wrong_account",
+    );
+
+    // Release delayed 201 rotation response -> must NEVER republish replacement token, curl snippet, or key controls!
+    releaseRotate();
+    await dialog
+      .getByText(
+        new RegExp(
+          `API key "${targetName}".*was rotated and the replacement remains active, but your session ended or changed accounts`,
+        ),
+      )
+      .waitFor();
+    await p.evaluate(() => new Promise((r) => setTimeout(r, 60)));
+    await assertNoSensitiveStateOrControls(
+      permutation.authStatus === 401 ? "401" : "wrong_account",
+    );
+
+    await p.unrouteAll({ behavior: "ignoreErrors" });
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+  }
+
+  // --- 3. Suspended uncopied token (after failed pre-commit rotation + failed 503 refresh) stays permanently cleared once a retry encounters 401 ---
+  await click(p, "API keys");
+  await dialog.getByLabel("Subtree scope").waitFor();
+  await dialog.getByLabel("Key name").fill("Suspended Auth-Loss Key");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByLabel("API key for Suspended Auth-Loss Key").waitFor();
+
+  await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    await route.abort("connectionreset");
+  });
+  let nextRefreshMode: "503" | "401" | "200" = "503";
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "GET") {
+      if (nextRefreshMode === "503") {
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      if (nextRefreshMode === "401") {
+        await route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unauthenticated" }),
+        });
+        return;
+      }
+    }
+    await route.continue();
+  });
+
+  const suspRow = dialog
+    .locator(".key-row")
+    .filter({ hasText: "Suspended Auth-Loss Key" });
+  await suspRow.getByRole("button", { name: "Rotate", exact: true }).click();
+  await suspRow
+    .getByLabel("Confirm password to rotate Suspended Auth-Loss Key")
+    .fill(password);
+  await suspRow
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /The rotation response was interrupted and active keys couldn’t be reloaded/i,
+    )
+    .waitFor();
+  assert.equal(await dialog.locator("input.key-secret").count(), 0);
+
+  // Retry via Reload keys encounters 401 -> permanently wipes suspended token; closing requires NO discard confirmation!
+  nextRefreshMode = "401";
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await assertNoSensitiveStateOrControls("401");
+  nextRefreshMode = "200";
+  await p.evaluate(() => new Promise((r) => setTimeout(r, 60)));
+  await assertNoSensitiveStateOrControls("401");
+
+  let discardPrompts = 0;
+  p.on("dialog", (d) => {
+    discardPrompts += 1;
+    void d.accept();
+  });
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(discardPrompts, 0);
+});

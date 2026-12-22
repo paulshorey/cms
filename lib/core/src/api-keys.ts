@@ -619,12 +619,12 @@ export async function authenticateApiKey(
     }>(
       `SELECT k.id, k.account_id "accountId", k.scope, k.all_workspaces "allWorkspaces",
          k.root_item_id "rootItemId", k.last_used_ip "lastUsedIp",
-         (k.last_used_at IS NULL OR k.last_used_at < now() - interval '5 minutes') "needsTouch",
+         (k.last_used_at IS NULL OR k.last_used_at < clock_timestamp() - interval '5 minutes') "needsTouch",
          ARRAY(SELECT workspace_id FROM api_key_workspaces WHERE api_key_id = k.id ORDER BY workspace_id) "workspaceIds"
        FROM api_keys k
        WHERE k.token_hash = $1
          AND k.revoked_at IS NULL
-         AND (k.expires_at IS NULL OR k.expires_at > now())`,
+         AND (k.expires_at IS NULL OR k.expires_at > clock_timestamp())`,
       [hashToken(token)],
     )
   ).rows[0];
@@ -633,17 +633,37 @@ export async function authenticateApiKey(
   if (isSubtreeToken !== (row.rootItemId !== null)) return undefined;
 
   if (row.needsTouch || (safeIp && row.lastUsedIp !== safeIp)) {
-    await pool
-      .query(
+    const touched = await pool
+      .query<{ live: boolean }>(
         `UPDATE api_keys
-         SET last_used_at = now(), last_used_ip = COALESCE($2, last_used_ip)
+         SET last_used_at = clock_timestamp(), last_used_ip = COALESCE($2, last_used_ip)
          WHERE id = $1
+           AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > clock_timestamp())
            AND (last_used_at IS NULL
-             OR last_used_at < now() - interval '5 minutes'
-             OR ($2::text IS NOT NULL AND last_used_ip IS DISTINCT FROM $2::text))`,
+             OR last_used_at < clock_timestamp() - interval '5 minutes'
+             OR ($2::text IS NOT NULL AND last_used_ip IS DISTINCT FROM $2::text))
+         RETURNING (revoked_at IS NULL AND (expires_at IS NULL OR expires_at > clock_timestamp())) AS live`,
         [row.id, safeIp],
       )
-      .catch(() => {});
+      .catch(() => undefined);
+    if (touched && (touched.rowCount ?? 0) > 0) {
+      if (!touched.rows[0]?.live) return undefined;
+    } else {
+      // Distinguish a harmless concurrent metadata refresh from a revocation,
+      // rotation, or expiration that committed while UPDATE waited on the row lock.
+      const stillValid = (
+        await pool.query<{ ok: number }>(
+          `SELECT 1 AS ok
+           FROM api_keys
+           WHERE id = $1
+             AND revoked_at IS NULL
+             AND (expires_at IS NULL OR expires_at > clock_timestamp())`,
+          [row.id],
+        )
+      ).rows[0];
+      if (!stillValid) return undefined;
+    }
   }
   return {
     id: row.id,

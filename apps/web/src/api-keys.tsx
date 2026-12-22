@@ -182,8 +182,11 @@ export function ApiKeysModal({
   const [accountChanged, setAccountChanged] = useState(false);
   const [error, setError] = useState("");
   const subtreeGenRef = useRef(0);
+  const authGenRef = useRef(0);
   const copied = Boolean(created && copiedKeyId === created.key.id);
   const authLost = sessionLost || accountChanged;
+  const authLostRef = useRef(false);
+  authLostRef.current = authLost;
 
   function clearCreatedBanner() {
     createdRef.current = undefined;
@@ -194,6 +197,8 @@ export function ApiKeysModal({
   }
 
   function handleSessionAuthFailure(err: HttpError, updateError = true) {
+    authGenRef.current += 1;
+    authLostRef.current = true;
     keyList.invalidateRefreshes();
     subtreeGenRef.current += 1;
     markKeysUnverified();
@@ -211,7 +216,7 @@ export function ApiKeysModal({
     action: "close" | "dismiss" | "replace",
     replacingKeyId?: string,
   ): boolean {
-    if (!created || copied) return true;
+    if (authLostRef.current || !created || copied) return true;
     if (replacingKeyId && created.key.id === replacingKeyId) return true;
     const knownInactive = keys?.some(
       (k) => k.id === created.key.id && !isKeyActive(k),
@@ -246,9 +251,14 @@ export function ApiKeysModal({
   async function refresh(
     clearError = true,
   ): Promise<"ok" | "auth_failed" | "failed" | "stale"> {
+    if (authLostRef.current) return "auth_failed";
+    const authGen = authGenRef.current;
     const res = await keyList.runRefresh(() =>
       request<ApiKeySummary[]>("/api-keys", me.accountId),
     );
+    if (authGen !== authGenRef.current || authLostRef.current) {
+      return "auth_failed";
+    }
     if (!res.ok) {
       if (!res.stale) {
         if (isSessionAuthFailure(res.error)) {
@@ -284,7 +294,7 @@ export function ApiKeysModal({
   }
 
   async function reloadKeys() {
-    if (busy || reloading) return;
+    if (busy || reloading || authLostRef.current) return;
     setReloading(true);
     try {
       await refresh(true);
@@ -294,6 +304,11 @@ export function ApiKeysModal({
   }
 
   useEffect(() => {
+    authGenRef.current += 1;
+    authLostRef.current = false;
+    setSessionLost(false);
+    setAccountChanged(false);
+    clearCreatedBanner();
     void refresh();
   }, [me.accountId]);
 
@@ -418,6 +433,7 @@ export function ApiKeysModal({
     if (!confirmDiscardUncopiedToken("replace")) {
       return;
     }
+    const authGen = authGenRef.current;
     const submittedPassword = currentPassword;
     setCurrentPassword("");
     keyList.invalidateRefreshes();
@@ -437,6 +453,15 @@ export function ApiKeysModal({
         expiresInDays: expiresInDays ? Number(expiresInDays) : null,
         currentPassword: submittedPassword,
       });
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        clearCreatedBanner();
+        markKeysUnverified();
+        setName("");
+        setError(
+          `API key "${result.key.name}" (${result.key.keyPrefix}…) was created and remains active, but your session ended or changed accounts before verification finished, so its one-time token was cleared. Sign back in to the issuing account and rotate or revoke that key.`,
+        );
+        return;
+      }
       createdRef.current = result;
       setCreated(result);
       setCreatedPendingVerify(false);
@@ -466,6 +491,16 @@ export function ApiKeysModal({
         );
       }
     } catch (e) {
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        clearCreatedBanner();
+        markKeysUnverified();
+        if (!isDefinitePreCommitReject(e)) {
+          setError(
+            "The key-creation response was interrupted after your session ended or changed accounts. Sign back in to the issuing account—if the new key was created, rotate or revoke it before trying again.",
+          );
+        }
+        return;
+      }
       if (isDefinitePreCommitReject(e)) {
         await handleDefiniteKeyReject(e);
       } else {
@@ -500,6 +535,7 @@ export function ApiKeysModal({
     if (!confirmDiscardUncopiedToken("replace", key.id)) {
       return;
     }
+    const authGen = authGenRef.current;
     const submittedPassword = rotatePassword;
     setRotatePassword("");
     keyList.invalidateRefreshes();
@@ -512,6 +548,14 @@ export function ApiKeysModal({
         me.accountId,
         { currentPassword: submittedPassword },
       );
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        clearCreatedBanner();
+        markKeysUnverified();
+        setError(
+          `API key "${result.key.name}" (${result.key.keyPrefix}…) was rotated and the replacement remains active, but your session ended or changed accounts before verification finished, so its one-time token was cleared. Sign back in to the issuing account and rotate or revoke that replacement key.`,
+        );
+        return;
+      }
       const nextCreated = { key: result.key, token: result.token };
       createdRef.current = nextCreated;
       setCreated(nextCreated);
@@ -550,6 +594,18 @@ export function ApiKeysModal({
         e,
         "key_already_revoked",
       );
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        clearCreatedBanner();
+        markKeysUnverified();
+        if (!definitePreCommitReject) {
+          setError(
+            confirmedKeyRevoked
+              ? "That API key was already rotated or revoked, and your session ended or changed accounts before active keys could be reloaded. Sign back in to the issuing account and rotate or revoke any active replacement."
+              : "The rotation response was interrupted after your session ended or changed accounts. Sign back in to the issuing account—if this key moved to Revoked, rotate its active replacement to get a fresh token.",
+          );
+        }
+        return;
+      }
       if (confirmedKeyRevoked && created?.key.id === key.id) {
         clearCreatedBanner();
       } else if (!definitePreCommitReject && created?.key.id === key.id) {
@@ -608,6 +664,7 @@ export function ApiKeysModal({
       )
     )
       return;
+    const authGen = authGenRef.current;
     setCurrentPassword("");
     setRotatePassword("");
     keyList.invalidateRefreshes();
@@ -622,6 +679,14 @@ export function ApiKeysModal({
         undefined,
         "DELETE",
       );
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        clearCreatedBanner();
+        markKeysUnverified();
+        setError(
+          "API key revoked, but your session ended or changed accounts before remaining keys could be reloaded. Sign back in to review active keys.",
+        );
+        return;
+      }
       if (created?.key.id === key.id) {
         clearCreatedBanner();
       }
@@ -651,6 +716,16 @@ export function ApiKeysModal({
         e,
         "unavailable",
       );
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        clearCreatedBanner();
+        markKeysUnverified();
+        if (!definitePreCommitReject) {
+          setError(
+            "The revocation response was interrupted after your session ended or changed accounts. Sign back in to verify which keys remain active.",
+          );
+        }
+        return;
+      }
       if (confirmedGone && created?.key.id === key.id) {
         clearCreatedBanner();
       } else if (!definitePreCommitReject && created?.key.id === key.id) {
@@ -690,6 +765,7 @@ export function ApiKeysModal({
       )
     )
       return;
+    const authGen = authGenRef.current;
     setCurrentPassword("");
     setRotatePassword("");
     keyList.invalidateRefreshes();
@@ -698,6 +774,14 @@ export function ApiKeysModal({
     setError("");
     try {
       await request("/api-keys/revoke-all", me.accountId, {});
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        clearCreatedBanner();
+        markKeysUnverified();
+        setError(
+          "All active API keys were revoked, but your session ended or changed accounts before the key list could be reloaded. Sign back in to confirm.",
+        );
+        return;
+      }
       clearCreatedBanner();
       setRotatingId(undefined);
       setRotatePassword("");
@@ -716,6 +800,16 @@ export function ApiKeysModal({
         );
       }
     } catch (e) {
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        clearCreatedBanner();
+        markKeysUnverified();
+        if (!isDefinitePreCommitReject(e)) {
+          setError(
+            "The revoke-all response was interrupted after your session ended or changed accounts. Sign back in to verify that no active keys remain.",
+          );
+        }
+        return;
+      }
       if (isDefinitePreCommitReject(e)) {
         await handleDefiniteKeyReject(e);
       } else {
@@ -826,7 +920,7 @@ export function ApiKeysModal({
         keys.
       </p>
 
-      {created && !createdPendingVerify && (
+      {!authLost && created && !createdPendingVerify && (
         <section className="transfer-block" aria-label="New API key">
           <p className="note" role="status">
             Copy this API key now. You won’t be able to see it again.
@@ -1106,7 +1200,7 @@ export function ApiKeysModal({
       )}
 
       <div className="line">
-        <h2>Active keys{keys ? ` (${activeKeys.length})` : ""}</h2>
+        <h2>Active keys{!authLost && keys ? ` (${activeKeys.length})` : ""}</h2>
         {!authLost && (
           <button
             type="button"
@@ -1116,7 +1210,7 @@ export function ApiKeysModal({
             Reload keys
           </button>
         )}
-        {activeKeys.length > 0 && (
+        {!authLost && activeKeys.length > 0 && (
           <button
             type="button"
             disabled={busy}
@@ -1127,15 +1221,15 @@ export function ApiKeysModal({
         )}
       </div>
 
-      {keys !== undefined && keysState === "error" && (
+      {!authLost && keys !== undefined && keysState === "error" && (
         <p className="note">
           Showing locally updated credentials—click Reload keys to verify the
           full list from the server.
         </p>
       )}
 
-      {keys === undefined ? (
-        keysState === "error" ? (
+      {authLost || keys === undefined ? (
+        authLost || keysState === "error" ? (
           sessionLost ? (
             <p>Active API keys aren’t available until you sign in again.</p>
           ) : accountChanged ? (
@@ -1206,7 +1300,7 @@ export function ApiKeysModal({
         ))
       )}
 
-      {inactiveKeys.length > 0 && (
+      {!authLost && inactiveKeys.length > 0 && (
         <details>
           <summary>Revoked or expired keys ({inactiveKeys.length})</summary>
           {inactiveKeys.map((key) => (

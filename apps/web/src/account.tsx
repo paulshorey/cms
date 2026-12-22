@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { ApiKeySummary, Identity, SessionSummary } from "@cms/core/model";
 import { Modal } from "./guest-panel";
 import { isKeyActive } from "./api-keys";
@@ -84,13 +84,18 @@ export function AccountModal({
   const [accountChanged, setAccountChanged] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+  const authGenRef = useRef(0);
   const authLost = sessionLost || accountChanged;
+  const authLostRef = useRef(false);
+  authLostRef.current = authLost;
 
   function handleAccountAuthFailure(
     err: HttpError,
     updateError = true,
     customMessage?: string,
   ) {
+    authGenRef.current += 1;
+    authLostRef.current = true;
     sessionList.invalidateRefreshes();
     sessionList.markUnverified();
     setActiveKeyCount(undefined);
@@ -114,16 +119,27 @@ export function AccountModal({
   async function refresh(
     clearError = true,
   ): Promise<"ok" | "auth_failed" | "failed" | "stale"> {
+    if (authLostRef.current) return "auth_failed";
+    const authGen = authGenRef.current;
     const ticket = sessionList.beginRefresh();
     setActiveKeyCount(undefined);
     void request<ApiKeySummary[]>("/api-keys", me.accountId)
       .then((keys) => {
-        if (ticket.isCurrent()) {
+        if (
+          ticket.isCurrent() &&
+          authGen === authGenRef.current &&
+          !authLostRef.current
+        ) {
           setActiveKeyCount(keys.filter(isKeyActive).length);
         }
       })
       .catch((err) => {
-        if (!ticket.isCurrent()) return;
+        if (
+          !ticket.isCurrent() ||
+          authGen !== authGenRef.current ||
+          authLostRef.current
+        )
+          return;
         if (isSessionAuthFailure(err)) {
           handleAccountAuthFailure(err, clearError);
           return;
@@ -133,12 +149,18 @@ export function AccountModal({
 
     try {
       const loaded = await request<SessionSummary[]>("/sessions", me.accountId);
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        return "auth_failed";
+      }
       if (!ticket.succeed(loaded)) return "stale";
       setSessionLost(false);
       setAccountChanged(false);
       if (clearError) setError("");
       return "ok";
     } catch (err) {
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        return "auth_failed";
+      }
       if (!ticket.isCurrent()) return "stale";
       if (isSessionAuthFailure(err)) {
         handleAccountAuthFailure(err, clearError);
@@ -155,7 +177,7 @@ export function AccountModal({
   }
 
   async function reloadSessions() {
-    if (busy || reloading) return;
+    if (busy || reloading || authLostRef.current) return;
     setReloading(true);
     try {
       await refresh(true);
@@ -165,6 +187,10 @@ export function AccountModal({
   }
 
   useEffect(() => {
+    authGenRef.current += 1;
+    authLostRef.current = false;
+    setSessionLost(false);
+    setAccountChanged(false);
     void refresh();
   }, [me.accountId]);
 
@@ -266,6 +292,7 @@ export function AccountModal({
       setError("The new passwords must match.");
       return;
     }
+    const authGen = authGenRef.current;
     const submittedCurrent = currentPassword;
     const submittedNew = newPassword;
     setCurrentPassword("");
@@ -286,6 +313,14 @@ export function AccountModal({
         newPassword: submittedNew,
         revokeApiKeys,
       });
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        setRevokeApiKeys(false);
+        setStatus("");
+        setError(
+          "Password updated, but your session ended or this tab’s account changed before active sessions could be reloaded.",
+        );
+        return;
+      }
       setRevokeApiKeys(false);
       const parts = [
         "Password updated.",
@@ -311,6 +346,7 @@ export function AccountModal({
         );
       }
     } catch (e) {
+      if (authGen !== authGenRef.current || authLostRef.current) return;
       await handleAccountFailure("password", e);
     } finally {
       setBusy(false);
@@ -319,6 +355,7 @@ export function AccountModal({
 
   async function revokeOne(session: SessionSummary) {
     if (busy) return;
+    const authGen = authGenRef.current;
     sessionList.invalidateRefreshes();
     setReloading(false);
     setBusy(true);
@@ -332,6 +369,13 @@ export function AccountModal({
         undefined,
         "DELETE",
       );
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        setStatus("");
+        setError(
+          "Signed out that browser session, but your session ended or this tab’s account changed before active sessions could be reloaded.",
+        );
+        return;
+      }
       setStatus("Signed out that browser session.");
       const refreshOutcome = await refresh(false);
       if (refreshOutcome === "auth_failed") {
@@ -345,6 +389,7 @@ export function AccountModal({
         );
       }
     } catch (e) {
+      if (authGen !== authGenRef.current || authLostRef.current) return;
       await handleAccountFailure("revoke-one", e);
     } finally {
       setBusy(false);
@@ -359,6 +404,7 @@ export function AccountModal({
       )
     )
       return;
+    const authGen = authGenRef.current;
     sessionList.invalidateRefreshes();
     setReloading(false);
     setBusy(true);
@@ -370,6 +416,13 @@ export function AccountModal({
         me.accountId,
         {},
       );
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        setStatus("");
+        setError(
+          "Signed out other browser sessions, but your session ended or this tab’s account changed before active sessions could be reloaded.",
+        );
+        return;
+      }
       setStatus(
         result.revokedCount > 0
           ? `Signed out ${result.revokedCount} other browser session${result.revokedCount === 1 ? "" : "s"}.`
@@ -387,6 +440,7 @@ export function AccountModal({
         );
       }
     } catch (e) {
+      if (authGen !== authGenRef.current || authLostRef.current) return;
       await handleAccountFailure("revoke-others", e);
     } finally {
       setBusy(false);
