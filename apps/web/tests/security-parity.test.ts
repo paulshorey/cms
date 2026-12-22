@@ -4454,3 +4454,254 @@ test("single-command and batch individual receipts retain pre-007 reset hash for
     200,
   );
 });
+
+test("pre-007 legacy sessions past their original cookie deadline fail on their first request despite future DB expire, and per-command batch validation errors report commandIndex and mutationId", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const w = paul.w;
+
+  const signInWithUa = async (ua: string) => {
+    const res = await fetch(origin + "/api/v1/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "User-Agent": ua,
+      },
+      body: JSON.stringify({ username: "other", password }),
+    });
+    assert.equal(res.status, 200);
+    return {
+      cookie: res.headers.get("set-cookie")!.split(";")[0],
+      accountId: ((await res.json()) as { accountId: string }).accountId,
+    };
+  };
+
+  const control = await signInWithUa("Mozilla/5.0 ControlSession");
+  const expiredLegacy = await signInWithUa("Mozilla/5.0 ExpiredLegacyCookie");
+  const unexpiredLegacy = await signInWithUa(
+    "Mozilla/5.0 UnexpiredLegacyCookie",
+  );
+
+  const otherId = control.accountId;
+  const otherWorkspaceId = (
+    (await (
+      await fetch(origin + "/api/v1/me", {
+        headers: { cookie: control.cookie },
+      })
+    ).json()) as { workspaces: { id: string }[] }
+  ).workspaces[0].id;
+
+  const rows = (
+    await db.query<{ sid: string; sess: { userAgent?: string } }>(
+      "SELECT sid, sess FROM session WHERE sess->>'accountId' = $1",
+      [otherId],
+    )
+  ).rows;
+  const expiredLegacySid = rows.find((r) =>
+    r.sess.userAgent?.includes("ExpiredLegacyCookie"),
+  )!.sid;
+  const unexpiredLegacySid = rows.find((r) =>
+    r.sess.userAgent?.includes("UnexpiredLegacyCookie"),
+  )!.sid;
+
+  // 1. Construct two pre-007 legacy sessions (no createdAt, lastSeenAt, or sessionVersion) both having a future DB expire (+25 days):
+  // - expiredLegacy has cookie.expires 1 day in the PAST (original 30-day deadline already passed).
+  // - unexpiredLegacy has cookie.expires 10 days in the FUTURE (created 20 days ago, 10 days remaining).
+  const oneDayAgoIso = new Date(Date.now() - 86_400_000).toISOString();
+  const tenDaysAheadMs = Date.now() + 10 * 86_400_000;
+  const tenDaysAheadIso = new Date(tenDaysAheadMs).toISOString();
+
+  await db.query(
+    `UPDATE session
+     SET sess = jsonb_set(
+           (sess::jsonb - 'createdAt' - 'lastSeenAt' - 'sessionVersion'),
+           '{cookie,expires}',
+           to_jsonb($2::text)
+         )::json,
+         expire = now() + interval '25 days'
+     WHERE sid = $1`,
+    [expiredLegacySid, oneDayAgoIso],
+  );
+  await db.query(
+    `UPDATE session
+     SET sess = jsonb_set(
+           (sess::jsonb - 'createdAt' - 'lastSeenAt' - 'sessionVersion'),
+           '{cookie,expires}',
+           to_jsonb($2::text)
+         )::json,
+         expire = now() + interval '25 days'
+     WHERE sid = $1`,
+    [unexpiredLegacySid, tenDaysAheadIso],
+  );
+
+  // Expired legacy session is excluded from GET /sessions and rejected by transactional session guards BEFORE any request uses it!
+  const listedSessions = (await (
+    await fetch(origin + "/api/v1/sessions", {
+      headers: {
+        cookie: control.cookie,
+        "X-Expected-Account-Id": otherId,
+      },
+    })
+  ).json()) as { userAgent: string | null }[];
+  assert.equal(
+    listedSessions.some((s) => s.userAgent?.includes("ExpiredLegacyCookie")),
+    false,
+  );
+  assert.equal(
+    listedSessions.some((s) => s.userAgent?.includes("UnexpiredLegacyCookie")),
+    true,
+  );
+
+  await assert.rejects(
+    () =>
+      createApiKey(
+        db,
+        otherId,
+        { name: "Blocked Legacy Key", scope: "read", allWorkspaces: true },
+        {
+          expectedCredentialVersion: 0,
+          expectedSessionVersion: 0,
+          currentSessionId: expiredLegacySid,
+          maxAgeMs: 30 * 86_400_000,
+        },
+      ),
+    (e: unknown) => e instanceof Fault && e.status === 401,
+  );
+
+  // First authenticated request using expiredLegacy attempts an ordinary workspace write -> MUST fail 401 immediately with zero writes!
+  const attemptedItemId = randomUUID();
+  const firstWriteRes = await fetch(
+    `${origin}/api/v1/workspaces/${otherWorkspaceId}/commands`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie: expiredLegacy.cookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": otherId,
+      },
+      body: JSON.stringify({
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: attemptedItemId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Must never be created" },
+      }),
+    },
+  );
+  assert.equal(firstWriteRes.status, 401);
+  assert.equal((await firstWriteRes.json()).code, "unauthenticated");
+  assert.equal(
+    (await db.query("SELECT 1 FROM items WHERE id = $1", [attemptedItemId]))
+      .rowCount,
+    0,
+  );
+  assert.equal(
+    (await db.query("SELECT 1 FROM session WHERE sid = $1", [expiredLegacySid]))
+      .rowCount,
+    0,
+  );
+
+  // Subsequent retry remains rejected (401).
+  assert.equal(
+    (
+      await fetch(origin + "/api/v1/me", {
+        headers: { cookie: expiredLegacy.cookie },
+      })
+    ).status,
+    401,
+  );
+
+  // Otherwise identical unexpired legacy session upgrades cleanly on its first request and caps DB expire to cookie.expires (+10 days)!
+  const okLegacyWriteId = randomUUID();
+  const okLegacyRes = await fetch(
+    `${origin}/api/v1/workspaces/${otherWorkspaceId}/commands`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie: unexpiredLegacy.cookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": otherId,
+      },
+      body: JSON.stringify({
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: okLegacyWriteId,
+        baseVersion: "0",
+        data: {
+          parentId: null,
+          body: "Created by valid upgraded legacy session",
+        },
+      }),
+    },
+  );
+  assert.equal(okLegacyRes.status, 200);
+  const upgradedRow = (
+    await db.query<{
+      expire: Date;
+      sess: { createdAt?: string; lastSeenAt?: string };
+    }>("SELECT expire, sess FROM session WHERE sid = $1", [unexpiredLegacySid])
+  ).rows[0];
+  assert.equal(typeof upgradedRow.sess.createdAt, "string");
+  assert.equal(typeof upgradedRow.sess.lastSeenAt, "string");
+  assert.ok(Math.abs(upgradedRow.expire.getTime() - tenDaysAheadMs) < 5_000);
+
+  // 2. Per-command batch validation & duplicate_mutation report commandIndex and mutationId without leaking user input!
+  const dupMut = randomUUID();
+  const dupBatchErr = await paul.call(
+    `/workspaces/${w}/commands/batch`,
+    {
+      batchId: randomUUID(),
+      commands: [
+        {
+          op: "create",
+          mutationId: dupMut,
+          itemId: randomUUID(),
+          baseVersion: "0",
+          data: { parentId: null, body: "First" },
+        },
+        {
+          op: "create",
+          mutationId: dupMut,
+          itemId: randomUUID(),
+          baseVersion: "0",
+          data: { parentId: null, body: "Second" },
+        },
+      ],
+    },
+    422,
+  );
+  assert.equal(dupBatchErr.code, "duplicate_mutation");
+  assert.equal(dupBatchErr.commandIndex, 1);
+  assert.equal(dupBatchErr.mutationId, dupMut);
+
+  const badDateMut = randomUUID();
+  const badFieldErr = await paul.call(
+    `/workspaces/${w}/commands/batch`,
+    {
+      batchId: randomUUID(),
+      commands: [
+        {
+          op: "create",
+          mutationId: randomUUID(),
+          itemId: randomUUID(),
+          baseVersion: "0",
+          data: { parentId: null, body: "Valid 0" },
+        },
+        {
+          op: "create",
+          mutationId: badDateMut,
+          itemId: randomUUID(),
+          baseVersion: "0",
+          data: { parentId: null, dateValue: "not-a-date" },
+        },
+      ],
+    },
+    422,
+  );
+  assert.equal(badFieldErr.code, "invalid_request");
+  assert.equal(badFieldErr.commandIndex, 1);
+  assert.equal(badFieldErr.mutationId, badDateMut);
+});

@@ -324,6 +324,7 @@ type StoredSessionData = {
   lastSeenAt?: string;
   userAgent?: string;
   ip?: string;
+  cookie?: { expires?: string | Date | null };
 };
 
 type StoredSessionRow = {
@@ -337,8 +338,50 @@ export type SessionLifetimePolicy = {
   maxAgeMs?: number;
 };
 
+export type SessionTimingSource = {
+  createdAt?: string;
+  lastSeenAt?: string;
+  cookie?: { expires?: string | Date | null };
+};
+
+export function resolveSessionCreatedAt(
+  sess: SessionTimingSource | undefined,
+  nowMs: number,
+  maxAgeMs?: number,
+): string | undefined {
+  if (typeof sess?.createdAt === "string") return sess.createdAt;
+  if (maxAgeMs === undefined) return undefined;
+  const rawExpires = sess?.cookie?.expires;
+  const expiresMs = rawExpires ? new Date(rawExpires).getTime() : Number.NaN;
+  if (!Number.isNaN(expiresMs)) {
+    return new Date(Math.min(nowMs, expiresMs - maxAgeMs)).toISOString();
+  }
+  return undefined;
+}
+
+export function computeCappedSessionExpireMs(
+  sess: SessionTimingSource | undefined,
+  nowMs: number,
+  maxAgeMs: number,
+): number {
+  const rawExpires = sess?.cookie?.expires;
+  const parsedExpires = rawExpires
+    ? new Date(rawExpires).getTime()
+    : Number.NaN;
+  const rawExpireMs = Number.isNaN(parsedExpires)
+    ? nowMs + maxAgeMs
+    : parsedExpires;
+  const effectiveCreatedAt = resolveSessionCreatedAt(sess, nowMs, maxAgeMs);
+  const createdMs = effectiveCreatedAt
+    ? Date.parse(effectiveCreatedAt)
+    : Number.NaN;
+  return Number.isNaN(createdMs)
+    ? rawExpireMs
+    : Math.min(rawExpireMs, createdMs + maxAgeMs);
+}
+
 export function isSessionLifetimeExpired(
-  sess: { createdAt?: string; lastSeenAt?: string } | undefined,
+  sess: SessionTimingSource | undefined,
   nowMs: number,
   policy: SessionLifetimePolicy = {},
 ) {
@@ -350,10 +393,17 @@ export function isSessionLifetimeExpired(
     if (!Number.isNaN(seenMs) && nowMs - seenMs > policy.idleTimeoutMs)
       return true;
   }
-  if (policy.maxAgeMs !== undefined && typeof sess?.createdAt === "string") {
-    const createdMs = Date.parse(sess.createdAt);
-    if (!Number.isNaN(createdMs) && nowMs - createdMs > policy.maxAgeMs)
-      return true;
+  if (policy.maxAgeMs !== undefined) {
+    const effectiveCreatedAt = resolveSessionCreatedAt(
+      sess,
+      nowMs,
+      policy.maxAgeMs,
+    );
+    if (effectiveCreatedAt !== undefined) {
+      const createdMs = Date.parse(effectiveCreatedAt);
+      if (!Number.isNaN(createdMs) && nowMs - createdMs > policy.maxAgeMs)
+        return true;
+    }
   }
   return false;
 }
@@ -583,7 +633,7 @@ export async function listAccountSessions(
         row.expire instanceof Date ? row.expire : new Date(row.expire)
       ).getTime();
       const createdAt =
-        typeof row.sess.createdAt === "string" ? row.sess.createdAt : null;
+        resolveSessionCreatedAt(row.sess, nowMs, maxAgeMs) ?? null;
       const lastSeenAt =
         typeof row.sess.lastSeenAt === "string" ? row.sess.lastSeenAt : null;
       const createdMs = createdAt ? Date.parse(createdAt) : Number.NaN;

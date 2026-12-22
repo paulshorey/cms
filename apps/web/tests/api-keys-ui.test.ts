@@ -179,8 +179,74 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   );
   assert.equal(writeRes.status, 200);
 
-  // Rotate the key inline in the modal -> old token stops working, new token works
-  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  // Keep the plaintext banner open! First verify an incorrect-password rotation attempt preserves the still-valid token banner.
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await dialog
+    .getByLabel("Confirm password to rotate Blog Agent")
+    .fill("wrong-rotate-pass");
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog.getByText("Enter your current password correctly.").waitFor();
+  assert.equal(
+    await dialog.getByLabel("API key for Blog Agent").inputValue(),
+    firstToken,
+    "incorrect password must preserve a still-valid plaintext token banner",
+  );
+
+  // Now rotate that key from another session/tab while failing the immediate GET /api-keys refresh in this tab:
+  // 409 key_already_revoked MUST immediately clear the revoked plaintext banner and disable stale rotation!
+  const listedBefore409 = (await paul.call("/api-keys")) as { id: string }[];
+  const firstKeyId = listedBefore409[0].id;
+  const tab2Rotated = (await paul.call(
+    `/api-keys/${firstKeyId}/rotate`,
+    { currentPassword: password },
+    201,
+  )) as { token: string };
+
+  let fail409Refresh = true;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (fail409Refresh && route.request().method() === "GET") {
+      fail409Refresh = false;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+
+  await dialog
+    .getByLabel("Confirm password to rotate Blog Agent")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /already rotated or revoked, and active keys couldn’t be reloaded/i,
+    )
+    .waitFor();
+  assert.equal(
+    await dialog.getByText(/Copy this API key now/).count(),
+    0,
+    "confirmed 409 key_already_revoked must clear the revoked plaintext banner even when refresh fails",
+  );
+  assert.equal(
+    await dialog.getByRole("button", { name: "Copy key", exact: true }).count(),
+    0,
+  );
+  assert.equal(
+    await dialog.getByRole("button", { name: "Rotate", exact: true }).count(),
+    0,
+    "confirmed-revoked stale row must not remain rotatable while offline",
+  );
+
+  // Restore connectivity, click Reload keys to load Tab 2's active replacement, and rotate it into rotatedToken!
+  await p.unroute("**/api/v1/api-keys");
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog.getByText("Revoked or expired keys (1)").waitFor();
+
   await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
   await dialog
     .getByLabel("Confirm password to rotate Blog Agent")
@@ -194,14 +260,17 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
     .inputValue();
   assert.match(rotatedToken, /^cms_s1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
   assert.notEqual(rotatedToken, firstToken);
-  assert.equal(
-    (
-      await fetch(`${origin}/api/v1/me`, {
-        headers: { Authorization: `Bearer ${firstToken}` },
-      })
-    ).status,
-    401,
-  );
+  assert.notEqual(rotatedToken, tab2Rotated.token);
+  for (const old of [firstToken, tab2Rotated.token]) {
+    assert.equal(
+      (
+        await fetch(`${origin}/api/v1/me`, {
+          headers: { Authorization: `Bearer ${old}` },
+        })
+      ).status,
+      401,
+    );
+  }
   assert.equal(
     (
       await fetch(`${origin}/api/v1/me`, {
@@ -260,7 +329,7 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   await dialog
     .getByRole("button", { name: "Reload keys", exact: true })
     .click();
-  await dialog.getByText("Revoked or expired keys (2)").waitFor();
+  await dialog.getByText("Revoked or expired keys (3)").waitFor();
   assert.equal(
     await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
     true,
@@ -307,8 +376,8 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   await dialog
     .getByRole("button", { name: "Reload keys", exact: true })
     .click();
-  await dialog.getByText("Revoked or expired keys (4)").waitFor();
-  await dialog.getByText("Revoked or expired keys (4)").click();
+  await dialog.getByText("Revoked or expired keys (5)").waitFor();
+  await dialog.getByText("Revoked or expired keys (5)").click();
   assert.equal(
     await dialog.getByRole("button", { name: "Rotate", exact: true }).count(),
     1,

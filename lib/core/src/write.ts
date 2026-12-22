@@ -24,39 +24,35 @@ import {
   type Space,
 } from "./model.ts";
 
-// Individual command receipts (both single-command POST W/commands and per-item
-// receipts written by POST W/commands/batch) retain the pre-007 Object.entries
-// canonical hash so retries work in BOTH directions across 007 <-> pre-007
-// rolling deployments or rollbacks (including setSort/setRootSort data.reset).
-function canonical(value: unknown): string {
+function serializeCanonical(value: unknown, preserveArrays: boolean): string {
+  if (preserveArrays && Array.isArray(value))
+    return (
+      "[" + value.map((item) => serializeCanonical(item, true)).join(",") + "]"
+    );
   if (value && typeof value === "object")
     return (
       "{" +
       Object.entries(value)
         .sort(([a], [b]) => a.localeCompare(b))
-        .map(([key, v]) => JSON.stringify(key) + ":" + canonical(v))
+        .map(
+          ([key, v]) =>
+            JSON.stringify(key) + ":" + serializeCanonical(v, preserveArrays),
+        )
         .join(",") +
       "}"
     );
   return JSON.stringify(value);
 }
 
+// Individual command receipts (both single-command POST W/commands and per-item
+// receipts written by POST W/commands/batch) retain the pre-007 Object.entries
+// canonical hash so retries work in BOTH directions across 007 <-> pre-007
+// rolling deployments or rollbacks (including setSort/setRootSort data.reset).
+const canonical = (value: unknown) => serializeCanonical(value, false);
+
 // Array-aware canonical serializer for the new batch envelope receipt (which has
 // no pre-007 reader) and accepted as a read fallback on single-command retries.
-function batchCanonical(value: unknown): string {
-  if (Array.isArray(value))
-    return "[" + value.map((item) => batchCanonical(item)).join(",") + "]";
-  if (value && typeof value === "object")
-    return (
-      "{" +
-      Object.entries(value)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([key, v]) => JSON.stringify(key) + ":" + batchCanonical(v))
-        .join(",") +
-      "}"
-    );
-  return JSON.stringify(value);
-}
+const batchCanonical = (value: unknown) => serializeCanonical(value, true);
 
 // Structural operations (move, setSort, setRootSort, setArchived) cannot add or
 // remove qualifying item content, so they must never overwrite attribution for

@@ -285,14 +285,40 @@ export function ApiKeysModal({
       setRotatePassword("");
       await refresh();
     } catch (e) {
+      const confirmedKeyRevoked =
+        e instanceof HttpError && e.code === "key_already_revoked";
+      const confirmedKeyUnavailable =
+        e instanceof HttpError && e.code === "unavailable";
       const definitePreCommitReject = e instanceof HttpError && e.status < 500;
-      if (!definitePreCommitReject && created?.key.id === key.id) {
+      if (
+        (confirmedKeyRevoked ||
+          confirmedKeyUnavailable ||
+          !definitePreCommitReject) &&
+        created?.key.id === key.id
+      ) {
         setCreated(undefined);
         setCopied(false);
         setCopyError(false);
       }
+      if (confirmedKeyRevoked) {
+        setRotatingId((prev) => (prev === key.id ? undefined : prev));
+        setRotatePassword("");
+        setKeys((prev) =>
+          prev?.map((k) =>
+            k.id === key.id && !k.revokedAt
+              ? { ...k, revokedAt: new Date().toISOString() }
+              : k,
+          ),
+        );
+      }
       const refreshed = await refresh(false);
-      if (definitePreCommitReject) {
+      if (confirmedKeyRevoked) {
+        setError(
+          refreshed
+            ? keyError(e)
+            : "That API key was already rotated or revoked, and active keys couldn’t be reloaded. Once your connection returns, click Reload keys—if a replacement key was created, rotate that active key to get a fresh token.",
+        );
+      } else if (definitePreCommitReject) {
         setError(
           keyError(e) +
             (refreshed
@@ -615,7 +641,7 @@ export function ApiKeysModal({
                 : ""}
             </small>
             <small>
-              Created {new Date(key.createdAt).toLocaleDateString()} ·{" "}
+              Created {new Date(key.createdAt).toLocaleString()} ·{" "}
               {key.expiresAt
                 ? `Expires ${new Date(key.expiresAt).toLocaleDateString()}`
                 : "No expiration"}{" "}

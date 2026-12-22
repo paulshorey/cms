@@ -26,6 +26,7 @@ import {
   authenticateApiKey,
   changeAccountPassword,
   completeLoginAttempt,
+  computeCappedSessionExpireMs,
   createApiKey,
   createSpace,
   detail,
@@ -45,6 +46,7 @@ import {
   reserveLoginAttempt,
   reservePasswordReset,
   resetPasswordWithCode,
+  resolveSessionCreatedAt,
   revokeAccountSession,
   revokeAllApiKeys,
   revokeApiKey,
@@ -265,19 +267,10 @@ export function application({
   };
   const Store = connectPgSimple(session);
   const freshSessionIds = new Set<string>();
-  function cappedSessionExpireMs(sess: session.SessionData) {
-    const nowMs = Date.now();
-    const rawExpireMs = sess?.cookie?.expires
-      ? new Date(sess.cookie.expires).getTime()
-      : nowMs + sessionMaxAgeMs;
-    const createdMs =
-      typeof sess?.createdAt === "string"
-        ? Date.parse(sess.createdAt)
-        : Number.NaN;
-    return Number.isNaN(createdMs)
-      ? rawExpireMs
-      : Math.min(rawExpireMs, createdMs + sessionMaxAgeMs);
-  }
+  const cappedSessionExpireMs = (
+    sess: Partial<session.SessionData> | undefined,
+    nowMs = Date.now(),
+  ) => computeCappedSessionExpireMs(sess, nowMs, sessionMaxAgeMs);
   // Only newly regenerated login/register/rotation sessions may INSERT a row;
   // subsequent saves use conditional UPDATE so an in-flight request that
   // touched session metadata can never recreate an individually revoked row,
@@ -310,8 +303,16 @@ export function application({
       const expires = Math.ceil(cappedSessionExpireMs(sess) / 1000);
       void pool
         .query(
-          'UPDATE "session" SET expire = to_timestamp($1) WHERE sid = $2',
-          [expires, sid],
+          `UPDATE "session"
+           SET expire = LEAST(
+             to_timestamp($1),
+             COALESCE(
+               (sess->>'createdAt')::timestamptz + ($3::double precision * interval '1 millisecond'),
+               to_timestamp($1)
+             )
+           )
+           WHERE sid = $2`,
+          [expires, sid, sessionMaxAgeMs],
         )
         .then(
           () => fn?.(),
@@ -465,17 +466,6 @@ export function application({
     req.session.cookie.maxAge = Math.min(sessionMaxAgeMs, remainingMs);
   }
 
-  function deriveLegacyCreatedAt(req: Request, nowMs: number) {
-    const rawExpires = req.session.cookie?.expires;
-    const expiresMs = rawExpires ? new Date(rawExpires).getTime() : Number.NaN;
-    if (!Number.isNaN(expiresMs)) {
-      return new Date(
-        Math.min(nowMs, expiresMs - sessionMaxAgeMs),
-      ).toISOString();
-    }
-    return new Date(nowMs).toISOString();
-  }
-
   function stampSessionMetadata(req: Request, createdAt?: string) {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
@@ -527,9 +517,11 @@ export function application({
     sessionVersion: number,
     freshLifetime: boolean,
   ) {
+    const nowMs = Date.now();
     const preservedCreatedAt = freshLifetime
       ? undefined
-      : (req.session.createdAt ?? deriveLegacyCreatedAt(req, Date.now()));
+      : (resolveSessionCreatedAt(req.session, nowMs, sessionMaxAgeMs) ??
+        new Date(nowMs).toISOString());
     await establishSession(req, {
       accountId: actor,
       credentialVersion,
@@ -904,14 +896,8 @@ export function application({
       // a late Set-Cookie header that could overwrite a concurrent rotation.
       const nowIso = new Date(nowMs).toISOString();
       const effectiveCreatedAt =
-        req.session.createdAt ?? deriveLegacyCreatedAt(req, nowMs);
-      const createdAtMs = Date.parse(effectiveCreatedAt);
-      const rawExpireMs = req.session.cookie?.expires
-        ? new Date(req.session.cookie.expires).getTime()
-        : nowMs + sessionMaxAgeMs;
-      const cappedExpireMs = Number.isNaN(createdAtMs)
-        ? rawExpireMs
-        : Math.min(rawExpireMs, createdAtMs + sessionMaxAgeMs);
+        resolveSessionCreatedAt(req.session, nowMs, sessionMaxAgeMs) ?? nowIso;
+      const cappedExpireMs = cappedSessionExpireMs(req.session, nowMs);
       await touchAccountSession(pool, {
         sid: req.sessionID,
         accountId: actor,
@@ -1481,7 +1467,34 @@ export function application({
   api.post(W + "/commands/batch", async (req, res) => {
     const w = String(req.params.w);
     requireWorkspaceKeyAccess(res, w, "editor");
-    const batch = batchCommandSchema.parse(req.body);
+    const parsedBatch = batchCommandSchema.safeParse(req.body);
+    if (!parsedBatch.success) {
+      const dupIssue = parsedBatch.error.issues.find(
+        (i) => i.message === "duplicate_mutation",
+      );
+      const issue = dupIssue ?? parsedBatch.error.issues[0];
+      const code = dupIssue ? "duplicate_mutation" : "invalid_request";
+      const rawCommands = Array.isArray(req.body?.commands)
+        ? (req.body.commands as unknown[])
+        : undefined;
+      const commandIndex =
+        issue?.path[0] === "commands" && typeof issue.path[1] === "number"
+          ? issue.path[1]
+          : undefined;
+      const rawCmd =
+        commandIndex !== undefined && rawCommands
+          ? rawCommands[commandIndex]
+          : undefined;
+      const rawMut =
+        rawCmd && typeof rawCmd === "object" && "mutationId" in rawCmd
+          ? uuid.safeParse((rawCmd as { mutationId?: unknown }).mutationId)
+          : undefined;
+      throw new Fault(422, code, {
+        ...(commandIndex !== undefined ? { commandIndex } : {}),
+        ...(rawMut?.success ? { mutationId: rawMut.data } : {}),
+      });
+    }
+    const batch = parsedBatch.data;
     const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
     res.locals.mutation = batch.batchId;
     res.json(
