@@ -332,6 +332,10 @@ function App() {
   const [me, setMe] = useState<Identity | null>();
   const [ready, setReady] = useState(false);
   const [guest, allowGuest] = useState(false);
+  const [waitingWorker, setWaitingWorker] = useState<ServiceWorker | null>(
+    null,
+  );
+  const [updating, setUpdating] = useState(false);
 
   function update(i?: Identity) {
     allowGuest(false);
@@ -339,12 +343,64 @@ function App() {
     void remember(i, me?.accountId).catch(() => {});
   }
   useEffect(() => {
+    let cleanupSw: (() => void) | undefined;
     if ("serviceWorker" in navigator) {
+      let hadController = Boolean(navigator.serviceWorker.controller);
+      let reloading = false;
+      const onController = () => {
+        if (!hadController) {
+          hadController = true;
+          return;
+        }
+        if (reloading) return;
+        reloading = true;
+        location.reload();
+      };
+      navigator.serviceWorker.addEventListener(
+        "controllerchange",
+        onController,
+      );
+      let registration: ServiceWorkerRegistration | undefined;
+      const track = (
+        reg: ServiceWorkerRegistration,
+        worker: ServiceWorker | null,
+      ) => {
+        if (!worker) return;
+        worker.addEventListener("statechange", () => {
+          if (
+            worker.state === "installed" &&
+            navigator.serviceWorker.controller
+          )
+            setWaitingWorker(reg.waiting ?? worker);
+        });
+      };
+      const onUpdateFound = () => {
+        if (registration) track(registration, registration.installing);
+      };
       navigator.serviceWorker
         .register("/sw.js")
-        .then(() => navigator.serviceWorker.ready)
+        .then((reg) => {
+          registration = reg;
+          if (reg.waiting && navigator.serviceWorker.controller)
+            setWaitingWorker(reg.waiting);
+          track(reg, reg.installing);
+          reg.addEventListener("updatefound", onUpdateFound);
+          return navigator.serviceWorker.ready;
+        })
         .then(() => setReady(true))
         .catch(() => {});
+      const checkUpdate = () => void registration?.update().catch(() => {});
+      window.addEventListener("focus", checkUpdate);
+      window.addEventListener("online", checkUpdate);
+      cleanupSw = () => {
+        navigator.serviceWorker.removeEventListener(
+          "controllerchange",
+          onController,
+        );
+        registration?.removeEventListener("updatefound", onUpdateFound);
+        window.removeEventListener("focus", checkUpdate);
+        window.removeEventListener("online", checkUpdate);
+      };
     }
     void navigator.storage?.persist?.().catch(() => {});
     void (async () => {
@@ -377,29 +433,54 @@ function App() {
         }
       }
     })();
+    return cleanupSw;
   }, []);
+  const updateNotice = waitingWorker && (
+    <div className="notice update-banner" role="status">
+      <span>A newer version of Outline is available.</span>
+      <button
+        type="button"
+        className="primary"
+        disabled={updating}
+        onClick={() => {
+          setUpdating(true);
+          waitingWorker.postMessage("skipWaiting");
+        }}
+      >
+        {updating ? "Updating…" : "Update now"}
+      </button>
+    </div>
+  );
   if (me === undefined) return <main>Opening Outline…</main>;
   if (!me)
-    return guest ? (
-      <Temporary enter={update} offlineReady={ready} />
-    ) : (
-      <Auth
-        enter={update}
-        initialMode={location.pathname === "/signup" ? "signup" : "signin"}
-      />
+    return (
+      <>
+        {updateNotice}
+        {guest ? (
+          <Temporary enter={update} offlineReady={ready} />
+        ) : (
+          <Auth
+            enter={update}
+            initialMode={location.pathname === "/signup" ? "signup" : "signin"}
+          />
+        )}
+      </>
     );
   const space =
     me.workspaces.find((s) => s.id === location.pathname.split("/")[2]) ??
     me.workspaces[0];
   if (!space) return <p>No accessible workspaces</p>;
   return (
-    <Workspace
-      key={me.accountId + space.id}
-      me={me}
-      space={space}
-      update={update}
-      offlineReady={ready}
-    />
+    <>
+      {updateNotice}
+      <Workspace
+        key={me.accountId + space.id}
+        me={me}
+        space={space}
+        update={update}
+        offlineReady={ready}
+      />
+    </>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

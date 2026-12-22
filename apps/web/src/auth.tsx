@@ -117,6 +117,14 @@ export function Auth({
       setRequestId(saved);
       setResetStep(saved ? "complete" : "request");
     }
+    if (
+      !dialog &&
+      (location.pathname === "/login" || location.pathname === "/signup")
+    ) {
+      if (next === "signup") window.history.replaceState(null, "", "/signup");
+      else if (next === "signin")
+        window.history.replaceState(null, "", "/login");
+    }
     onModeChange?.(next);
   }
 
@@ -158,6 +166,7 @@ export function Auth({
       await remember(i).catch(() => {});
       if (
         dialog ||
+        kind === "signup" ||
         location.pathname === "/login" ||
         location.pathname === "/signup"
       )
@@ -239,7 +248,31 @@ export function Auth({
 
   return (
     <main className={dialog ? "guest-login" : "login"}>
-      <div className="brand">✳ Outline</div>
+      {!dialog && <div className="brand">✳ Outline</div>}
+      <div
+        className="view-switch auth-switch"
+        role="tablist"
+        aria-label="Account"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === "signin"}
+          disabled={waiting}
+          onClick={() => switchMode("signin")}
+        >
+          Sign in
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === "signup"}
+          disabled={waiting}
+          onClick={() => switchMode("signup")}
+        >
+          Create account
+        </button>
+      </div>
       {mode === "signin" && (
         <>
           {!dialog && <h1>Welcome back</h1>}
@@ -284,14 +317,6 @@ export function Auth({
                 onClick={() => switchMode("reset")}
               >
                 Forgot password?
-              </button>
-              <button
-                type="button"
-                className="quiet"
-                disabled={waiting}
-                onClick={() => switchMode("signup")}
-              >
-                Create account
               </button>
               {!dialog && <a href="/">Write without signing in</a>}
             </div>
@@ -340,17 +365,11 @@ export function Auth({
             <button disabled={waiting} className="primary">
               Create account
             </button>
-            <div className="auth-actions">
-              <button
-                type="button"
-                className="quiet"
-                disabled={waiting}
-                onClick={() => switchMode("signin")}
-              >
-                I already have an account
-              </button>
-              {!dialog && <a href="/">Write without signing in</a>}
-            </div>
+            {!dialog && (
+              <div className="auth-actions">
+                <a href="/">Write without signing in</a>
+              </div>
+            )}
             <p role="alert">{error}</p>
           </form>
         </>

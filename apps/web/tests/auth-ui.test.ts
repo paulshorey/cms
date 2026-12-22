@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import http from "node:http";
+import { once } from "node:events";
 import { test, type TestContext } from "node:test";
 import { chromium, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
@@ -331,9 +333,7 @@ test("create account auto-merge falls back to banner for invalid file repair and
     .getByRole("button", { name: "Create account", exact: true })
     .click();
   await dialog4.getByText(/already taken/i).waitFor();
-  await dialog4
-    .getByRole("button", { name: "I already have an account", exact: true })
-    .click();
+  await dialog4.getByRole("tab", { name: "Sign in", exact: true }).click();
   await dialog4.getByLabel("Username").fill("other");
   await dialog4.getByLabel("Password").fill(password);
   await dialog4.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -442,4 +442,130 @@ test("forgot password flow sends operator SMS, resets password, revokes existing
   await load(r);
   await click(r, "Keep safe");
   assert.equal(await text(r).inputValue(), "Keep safe");
+});
+
+test("Sign in / Create account tab switcher works on /login, workspace gate and Temporary modal", async (t) => {
+  const { origin, p, client, apiSnapshot } = await setup(t);
+  const paul = await client("paul");
+
+  // 1. Standalone /login switches quickly to Create account (syncing URL and preserving username) and back.
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("switchuser");
+  await p.getByRole("tab", { name: "Create account", exact: true }).click();
+  assert.equal(new URL(p.url()).pathname, "/signup");
+  assert.equal(await p.getByLabel("Username").inputValue(), "switchuser");
+  await p.getByRole("tab", { name: "Sign in", exact: true }).click();
+  assert.equal(new URL(p.url()).pathname, "/login");
+  assert.equal(await p.getByLabel("Username").inputValue(), "switchuser");
+
+  // 2. Signed-out direct workspace link (/w/:id) exposes the Create account tab and lands cleanly on /.
+  await p.goto(origin + "/w/" + paul.w);
+  await p.getByRole("tab", { name: "Create account", exact: true }).click();
+  await p.getByLabel("Username").fill("gateuser");
+  await p.getByLabel("Password").fill("gate pass!");
+  await click(p, "Create account");
+  await load(p);
+  assert.equal(new URL(p.url()).pathname, "/");
+  assert.equal(
+    await p
+      .getByLabel("Workspace", { exact: true })
+      .locator("option")
+      .textContent(),
+    "Personal",
+  );
+  await click(p, "Sign out");
+  await p.getByRole("link", { name: "Write without signing in" }).click();
+
+  // 3. Mobile Temporary modal opened via Sign in switches in one tap to Create account and auto-merges.
+  await p.setViewportSize({ width: 390, height: 840 });
+  await text(p).waitFor();
+  await text(p).fill("Quick switch note");
+  await count(p, "1 item, 0 files");
+  await click(p, "Sign in");
+  const dialog = p.getByRole("dialog");
+  await dialog.getByLabel("Username").fill("modalswitch");
+  await dialog
+    .getByRole("tab", { name: "Create account", exact: true })
+    .click();
+  await dialog
+    .getByRole("heading", { name: "Create account", exact: true })
+    .waitFor();
+  assert.equal(await dialog.getByLabel("Username").inputValue(), "modalswitch");
+  await dialog.getByText(/1 item, 0 files/).waitFor();
+  await dialog.getByLabel("Password").fill("modal pass!");
+  await dialog
+    .getByRole("button", { name: "Create account", exact: true })
+    .click();
+  await p.getByText(/Merged 1 item/).waitFor();
+  await banner(p).waitFor({ state: "detached" });
+  const created = await apiSnapshot("modalswitch", "modal pass!");
+  assert.equal(created.snap.items.length, 1);
+  assert.equal(created.snap.items[0].body, "Quick switch note");
+});
+
+test("service worker update banner activates a waiting shell on Update now", async (t) => {
+  const { origin, browser } = await setup(t);
+  let updated = false;
+  const proxy = http.createServer(async (req, res) => {
+    const upstream = await fetch(origin + (req.url ?? "/"), {
+      method: req.method,
+      headers: {
+        ...(req.headers["x-cms"]
+          ? { "x-cms": String(req.headers["x-cms"]) }
+          : {}),
+        ...(req.headers.cookie ? { cookie: req.headers.cookie } : {}),
+      },
+    });
+    const headers: Record<string, string> = {};
+    upstream.headers.forEach((value, key) => {
+      if (key !== "content-length" && key !== "etag") headers[key] = value;
+    });
+    if (updated && req.url === "/sw.js") {
+      const source = (await upstream.text()).replace(
+        /const shell='[^']+'/,
+        "const shell='cms-updated'",
+      );
+      res.writeHead(upstream.status, headers);
+      res.end(source);
+      return;
+    }
+    res.writeHead(upstream.status, headers);
+    res.end(Buffer.from(await upstream.arrayBuffer()));
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  t.after(() => {
+    proxy.close();
+    proxy.closeAllConnections();
+  });
+  const addr = proxy.address();
+  assert(addr && typeof addr === "object");
+  const proxyOrigin = "http://127.0.0.1:" + addr.port;
+
+  const ctx = await browser.newContext();
+  ctx.setDefaultTimeout(10000);
+  const page = await ctx.newPage();
+  t.after(() => ctx.close());
+
+  await page.goto(proxyOrigin);
+  await page
+    .getByRole("status")
+    .filter({ hasText: "Available offline" })
+    .waitFor();
+  assert.equal(await button(page, "Update now").count(), 0);
+
+  // Flip the proxy to serve a newer sw.js and trigger an update check on window focus.
+  updated = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.getByText("A newer version of Outline is available.").waitFor();
+  await Promise.all([
+    page.waitForNavigation({ waitUntil: "load" }),
+    click(page, "Update now"),
+  ]);
+  await page
+    .getByRole("status")
+    .filter({ hasText: "Available offline" })
+    .waitFor();
+  assert.equal(await button(page, "Update now").count(), 0);
+  assert.deepEqual(await page.evaluate(() => caches.keys()), ["cms-updated"]);
 });
