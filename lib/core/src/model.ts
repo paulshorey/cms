@@ -285,7 +285,10 @@ export function applyFields(item: Item, patch: Fields) {
   if (next.taskStatus !== "done") next.completedAt = null;
   return next;
 }
-export function label(i: Item, files: FileInfo[] = []) {
+export function label(
+  i: Pick<Item, "body">,
+  files: readonly Pick<FileInfo, "originalName">[] = [],
+) {
   return (
     i.body.trim().split(/\r?\n/, 1)[0].slice(0, 90) ||
     files[0]?.originalName ||

@@ -373,21 +373,17 @@ export async function listApiKeys(
         list.push({ id: m.id, name: m.name });
         byKey.set(m.apiKeyId, list);
       }
-      return rows.map(({ rootAccessible, rootBody, rootFile, ...r }) => {
-        let rootItemLabel: string | null = null;
-        if (r.rootItemId && rootAccessible) {
-          const line = (rootBody ?? "")
-            .trim()
-            .split(/\r?\n/, 1)[0]
-            .slice(0, 90);
-          rootItemLabel = line || rootFile || "Untitled";
-        }
-        return {
-          ...r,
-          workspaces: byKey.get(r.id) ?? [],
-          rootItemLabel,
-        };
-      });
+      return rows.map(({ rootAccessible, rootBody, rootFile, ...r }) => ({
+        ...r,
+        workspaces: byKey.get(r.id) ?? [],
+        rootItemLabel:
+          r.rootItemId && rootAccessible
+            ? label(
+                { body: rootBody ?? "" },
+                rootFile ? [{ originalName: rootFile }] : [],
+              )
+            : null,
+      }));
     },
     true,
   );

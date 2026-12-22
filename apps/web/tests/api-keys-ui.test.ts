@@ -326,12 +326,17 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
       /rotation response was interrupted and active keys couldn’t be reloaded/i,
     )
     .waitFor();
+  await dialog
+    .getByText(/Active API keys couldn’t be verified\. Use Reload keys/i)
+    .waitFor();
   assert.equal(
-    await dialog
-      .getByLabel("Confirm password to rotate Blog Agent")
-      .inputValue(),
-    "",
-    "interrupted rotation + failed refresh must consume rotatePassword so an unattended tab cannot replay it",
+    await dialog.getByLabel("Confirm password to rotate Blog Agent").count(),
+    0,
+    "interrupted rotation + failed refresh must suppress unverified active list and stale rotation form",
+  );
+  assert.equal(
+    await dialog.getByRole("button", { name: "Rotate", exact: true }).count(),
+    0,
   );
   assert.equal(
     await dialog.getByText(/Copy this API key now/).count(),
@@ -352,6 +357,13 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   );
 
   await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  assert.equal(
+    await dialog
+      .getByLabel("Confirm password to rotate Blog Agent")
+      .inputValue(),
+    "",
+    "opening Rotate on the reloaded replacement starts with an empty password field",
+  );
   await dialog
     .getByLabel("Confirm password to rotate Blog Agent")
     .fill(password);
@@ -1082,12 +1094,18 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
     )
     .waitFor();
 
-  // Select docsId explicitly and inspect the actual POST /api-keys payload!
+  // Select docsId explicitly, fail the post-creation GET /api-keys refresh on this first-ever key creation,
+  // and verify the issued credential is acknowledged, copyable, and never reported as zero active keys!
   await dialog.getByLabel("Subtree scope").selectOption(docsId);
   let capturedCreatePayload: Record<string, unknown> | undefined;
+  let failGetAfterFirstCreate = true;
   await p.route("**/api/v1/api-keys", async (route) => {
     if (route.request().method() === "POST") {
       capturedCreatePayload = JSON.parse(route.request().postData() ?? "{}");
+    } else if (failGetAfterFirstCreate && route.request().method() === "GET") {
+      failGetAfterFirstCreate = false;
+      await route.abort("failed");
+      return;
     }
     await route.continue();
   });
@@ -1097,7 +1115,126 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
     .click();
   await dialog.getByText(/Copy this API key now/).waitFor();
   assert.equal(capturedCreatePayload?.rootItemId, docsId);
+  const firstCreatedToken = await dialog
+    .getByLabel("API key for Preserved Subtree Key")
+    .inputValue();
+  assert.match(firstCreatedToken, /^cms_s1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+  const firstPrefix = firstCreatedToken.slice(0, 15);
+  await dialog
+    .getByText(
+      /API key created—copy it above now\. The full key list couldn’t be reloaded/i,
+    )
+    .waitFor();
+  await dialog
+    .getByText(/Showing locally updated credentials—click Reload keys/i)
+    .waitFor();
+  await dialog.getByText("Active keys (1)").waitFor();
+  assert.equal(await dialog.getByText("No active API keys.").count(), 0);
+  await dialog.getByText(`${firstPrefix}…`).waitFor();
   await p.unroute("**/api/v1/api-keys");
+
+  // Successful rotation (201) while follow-up GET /api-keys fails ->
+  // previous key disappears from Active keys immediately and replacement token remains copyable!
+  let failGetAfterRotate = true;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failGetAfterRotate && route.request().method() === "GET") {
+      failGetAfterRotate = false;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await dialog
+    .getByLabel("Confirm password to rotate Preserved Subtree Key")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /API key rotated—copy the replacement key above now\. The full key list couldn’t be reloaded/i,
+    )
+    .waitFor();
+  const rotatedSuccessToken = await dialog
+    .getByLabel("API key for Preserved Subtree Key")
+    .inputValue();
+  assert.notEqual(rotatedSuccessToken, firstCreatedToken);
+  const replacementPrefix = rotatedSuccessToken.slice(0, 15);
+  await dialog.getByText("Active keys (1)").waitFor();
+  await dialog.getByText("Revoked or expired keys (1)").waitFor();
+  assert.equal(
+    await dialog
+      .locator(".key-row")
+      .filter({ hasText: `${replacementPrefix}…` })
+      .count(),
+    1,
+  );
+  assert.equal(
+    await dialog
+      .locator(".key-row")
+      .filter({ hasText: `${firstPrefix}…` })
+      .getByRole("button", { name: "Rotate", exact: true })
+      .count(),
+    0,
+    "previous rotated key must not remain in verified Active keys when post-rotation refresh fails",
+  );
+  await p.unroute("**/api/v1/api-keys");
+
+  // Interrupted rotation (committed 201 aborted) + failed refresh -> inventory marked unverified;
+  // first manual Reload keys fails (warning persists); second manual Reload keys succeeds (clears warning & shows replacement)!
+  let failRotateReloads = 2;
+  await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    const committed = await route.fetch();
+    assert.equal(committed.status(), 201);
+    await route.abort("connectionreset");
+  });
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failRotateReloads > 0 && route.request().method() === "GET") {
+      failRotateReloads -= 1;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await dialog
+    .getByLabel("Confirm password to rotate Preserved Subtree Key")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /The rotation response was interrupted and active keys couldn’t be reloaded/i,
+    )
+    .waitFor();
+  await dialog
+    .getByText(/Active API keys couldn’t be verified\. Use Reload keys/i)
+    .waitFor();
+  assert.equal(await dialog.getByText(/Copy this API key now/).count(), 0);
+  assert.equal(
+    await dialog.getByRole("button", { name: "Rotate", exact: true }).count(),
+    0,
+  );
+  // First manual Reload keys fails -> warning & unverified inventory persist!
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog
+    .getByText(/Couldn’t load API keys\. Check your connection/i)
+    .waitFor();
+  await dialog
+    .getByText(/Active API keys couldn’t be verified\. Use Reload keys/i)
+    .waitFor();
+  // Second manual Reload keys succeeds -> warning clears and authoritative replacement is displayed!
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog.getByText("Active keys (1)").waitFor();
+  await dialog.getByText("Revoked or expired keys (2)").waitFor();
+  assert.equal(await dialog.locator('[role="alert"]').count(), 0);
 
   // Mint two more keys so we can test individual revocation + failed refresh, bulk revocation + failed refresh, and interrupted bulk revocation!
   for (const extraName of ["Extra Key One", "Extra Key Two"]) {
@@ -1156,7 +1293,7 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
   await dialog
     .getByRole("button", { name: "Reload keys", exact: true })
     .click();
-  await dialog.getByText("Revoked or expired keys (3)").waitFor();
+  await dialog.getByText("Revoked or expired keys (5)").waitFor();
 
   // 6. Create one more key, then interrupt POST /api-keys/revoke-all AFTER server commits AND fail two GET /api-keys reloads before succeeding!
   await dialog.getByLabel("Key name").fill("Uncertain Revoke Target");
@@ -1209,13 +1346,13 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
     .getByText(/Active API keys couldn’t be verified\. Use Reload keys/i)
     .waitFor();
 
-  // Second manual Reload keys succeeds -> warning clears and authoritative Active keys (0) / Revoked (4) displays!
+  // Second manual Reload keys succeeds -> warning clears and authoritative Active keys (0) / Revoked (6) displays!
   await p.unrouteAll({ behavior: "ignoreErrors" });
   await dialog
     .getByRole("button", { name: "Reload keys", exact: true })
     .click();
   await dialog.getByText("Active keys (0)").waitFor();
-  await dialog.getByText("Revoked or expired keys (4)").waitFor();
+  await dialog.getByText("Revoked or expired keys (6)").waitFor();
   assert.equal(await dialog.locator('[role="alert"]').count(), 0);
 });
 
@@ -1402,6 +1539,11 @@ test("Account password change recovers cleanly from a post-commit session save o
     .getByLabel("New password", { exact: true })
     .fill(viewerResetPass);
   await pReset.getByLabel("Confirm new password").fill(viewerResetPass);
+  await pReset.getByLabel("Also revoke all active API keys").check();
+  const viewerRequestId = await pReset
+    .getByLabel("Request reference")
+    .inputValue();
+  assert.ok(viewerRequestId);
   await click(pReset, "Reset password");
 
   await pReset
@@ -1410,7 +1552,33 @@ test("Account password change recovers cleanly from a post-commit session save o
     )
     .waitFor();
 
-  // Retry the same reset code -> receives 422 invalid_reset_code and explains that the interrupted attempt may have already activated the new password!
+  // Verify only the public requestId + ambiguity marker are persisted in sessionStorage (never passwords or reset codes).
+  const storedSessionEntries = await pReset.evaluate(() =>
+    Object.entries(sessionStorage),
+  );
+  const storedDump = JSON.stringify(storedSessionEntries);
+  assert.equal(storedDump.includes(viewerCode), false);
+  assert.equal(storedDump.includes(viewerResetPass), false);
+
+  // Follow the recommended sign-in flow, encounter an unsuccessful sign-in (mistyped password), and return to recovery!
+  await click(pReset, "Back to sign in");
+  await pReset.getByLabel("Username").fill("viewer");
+  await pReset.getByLabel("Password").fill("mistyped-new-password");
+  await click(pReset, "Sign in");
+  await pReset
+    .getByText("Couldn’t sign in. Check your username and password.")
+    .waitFor();
+
+  await click(pReset, "Forgot password?");
+  assert.equal(
+    await pReset.getByLabel("Request reference").inputValue(),
+    viewerRequestId,
+  );
+  await pReset.getByLabel("Reset code").fill(viewerCode);
+  await pReset
+    .getByLabel("New password", { exact: true })
+    .fill(viewerResetPass);
+  await pReset.getByLabel("Confirm new password").fill(viewerResetPass);
   await click(pReset, "Reset password");
   await pReset
     .getByText(
@@ -1418,10 +1586,65 @@ test("Account password change recovers cleanly from a post-commit session save o
     )
     .waitFor();
 
-  // Switch to Sign in and sign in with viewerResetPass!
+  // Reload the page completely and confirm interrupted-reset ambiguity still survives for viewerRequestId!
+  await pReset.reload();
+  await click(pReset, "Forgot password?");
+  assert.equal(
+    await pReset.getByLabel("Request reference").inputValue(),
+    viewerRequestId,
+  );
+  await pReset.getByLabel("Reset code").fill(viewerCode);
+  await pReset
+    .getByLabel("New password", { exact: true })
+    .fill(viewerResetPass);
+  await pReset.getByLabel("Confirm new password").fill(viewerResetPass);
+  await click(pReset, "Reset password");
+  await pReset
+    .getByText(
+      /Because the previous response was interrupted, your new password may already be active—try signing in with your new password/i,
+    )
+    .waitFor();
+
+  // Re-check revocation toggle, click Start over, and start a different recovery request ->
+  // verify both the optional revocation choice and the previous request's ambiguity are cleared!
+  await pReset.getByLabel("Also revoke all active API keys").check();
+  await click(pReset, "Start over");
+  await pReset.getByLabel("Username").fill("editor");
+  await click(pReset, "Request reset code");
+  await pReset.getByLabel("Reset code").waitFor();
+  assert.equal(
+    await pReset.getByLabel("Also revoke all active API keys").isChecked(),
+    false,
+    "starting over into a different recovery request must reset revokeKeysOnReset",
+  );
+  await pReset.getByLabel("Reset code").fill("0".repeat(32));
+  await pReset
+    .getByLabel("New password", { exact: true })
+    .fill("another-valid-pass-2027!");
+  await pReset
+    .getByLabel("Confirm new password")
+    .fill("another-valid-pass-2027!");
+  await click(pReset, "Reset password");
+  await pReset
+    .getByText("That reset code is invalid or has expired.")
+    .waitFor();
+  assert.equal(
+    await pReset
+      .getByText(/Because the previous response was interrupted/i)
+      .count(),
+    0,
+  );
+
+  // Switch to Sign in and sign in with viewerResetPass (clearing sessionStorage recovery state)!
   await click(pReset, "Back to sign in");
   await pReset.getByLabel("Username").fill("viewer");
   await pReset.getByLabel("Password").fill(viewerResetPass);
   await click(pReset, "Sign in");
   await load(pReset);
+  assert.equal(
+    await pReset.evaluate(() =>
+      sessionStorage.getItem("cms-password-reset-ambiguous"),
+    ),
+    null,
+  );
 });

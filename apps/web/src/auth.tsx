@@ -7,13 +7,19 @@ import {
   type KeyboardEvent,
 } from "react";
 import type { Identity, RegistrationMode } from "@cms/core/model";
-import { request, rateLimitMessage, HttpError } from "./http";
+import {
+  HttpError,
+  isDefinitePreCommitReject,
+  rateLimitMessage,
+  request,
+} from "./http";
 import { remember, quarantine } from "./sync";
 import { signIn } from "./guest-sync";
 import { pendingSets } from "./guest-store";
 import { counts } from "./guest-panel";
 
 const resetStorageKey = "cms-password-reset-request";
+const ambiguousResetStorageKey = "cms-password-reset-ambiguous";
 
 function readSavedResetRequest() {
   try {
@@ -27,6 +33,21 @@ function saveResetRequest(id: string) {
   try {
     if (id) sessionStorage.setItem(resetStorageKey, id);
     else sessionStorage.removeItem(resetStorageKey);
+  } catch {}
+}
+
+function readAmbiguousResetRequest() {
+  try {
+    return sessionStorage.getItem(ambiguousResetStorageKey) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveAmbiguousResetRequest(id: string) {
+  try {
+    if (id) sessionStorage.setItem(ambiguousResetStorageKey, id);
+    else sessionStorage.removeItem(ambiguousResetStorageKey);
   } catch {}
 }
 
@@ -136,7 +157,9 @@ export function Auth({
   const [revokeKeysOnReset, setRevokeKeysOnReset] = useState(false);
   const [revokedKeysOnComplete, setRevokedKeysOnComplete] = useState(false);
   const [resetComplete, setResetComplete] = useState(false);
-  const [hadAmbiguousReset, setHadAmbiguousReset] = useState(false);
+  const [ambiguousRequestId, setAmbiguousRequestId] = useState(() =>
+    readAmbiguousResetRequest(),
+  );
   const [localTemporary, setLocalTemporary] = useState<string>();
   const baseId = useId();
   const signinTabId = baseId + "-signin-tab";
@@ -179,10 +202,10 @@ export function Auth({
     setMode(next);
     setError("");
     setResetComplete(false);
-    setHadAmbiguousReset(false);
     if (next === "reset") {
       const saved = readSavedResetRequest();
       setRequestId(saved);
+      setAmbiguousRequestId(readAmbiguousResetRequest());
       setResetStep(saved ? "complete" : "request");
     }
     if (
@@ -272,6 +295,8 @@ export function Auth({
         },
         { autoMerge: kind === "signup" },
       );
+      saveResetRequest("");
+      saveAmbiguousResetRequest("");
       await quarantine(i).catch(() => {});
       await remember(i).catch(() => {});
       if (
@@ -312,8 +337,10 @@ export function Auth({
           { username: trimmed },
         );
         saveResetRequest(result.requestId);
+        saveAmbiguousResetRequest("");
         setRequestId(result.requestId);
-        setHadAmbiguousReset(false);
+        setAmbiguousRequestId("");
+        setRevokeKeysOnReset(false);
         setResetStep("complete");
       } catch (e) {
         setError(resetError(e, "request"));
@@ -352,16 +379,21 @@ export function Auth({
         revokeApiKeys: revokeKeysOnReset,
       });
       saveResetRequest("");
+      saveAmbiguousResetRequest("");
       setRequestId("");
-      setHadAmbiguousReset(false);
+      setAmbiguousRequestId("");
       setRevokedKeysOnComplete(revokeKeysOnReset);
       setRevokeKeysOnReset(false);
       setResetStep("request");
       setResetComplete(true);
     } catch (e) {
-      const definitePreCommitReject = e instanceof HttpError && e.status < 500;
-      const wasAmbiguous = hadAmbiguousReset;
-      if (!definitePreCommitReject) setHadAmbiguousReset(true);
+      const wasAmbiguous = Boolean(
+        trimmedRequestId && ambiguousRequestId === trimmedRequestId,
+      );
+      if (!isDefinitePreCommitReject(e) && trimmedRequestId) {
+        saveAmbiguousResetRequest(trimmedRequestId);
+        setAmbiguousRequestId(trimmedRequestId);
+      }
       setError(resetError(e, "complete", wasAmbiguous));
     } finally {
       wait(false);
@@ -584,9 +616,13 @@ export function Auth({
                       value={requestId}
                       onChange={(e) => {
                         const next = e.target.value;
+                        const trimmedNext = next.trim();
                         setRequestId(next);
-                        setHadAmbiguousReset(false);
-                        saveResetRequest(next.trim());
+                        saveResetRequest(trimmedNext);
+                        if (!trimmedNext) {
+                          saveAmbiguousResetRequest("");
+                          setAmbiguousRequestId("");
+                        }
                       }}
                       onFocus={(e) => {
                         if (e.currentTarget.value) e.currentTarget.select();
@@ -647,8 +683,10 @@ export function Auth({
                       disabled={waiting}
                       onClick={() => {
                         saveResetRequest("");
+                        saveAmbiguousResetRequest("");
                         setRequestId("");
-                        setHadAmbiguousReset(false);
+                        setAmbiguousRequestId("");
+                        setRevokeKeysOnReset(false);
                         setResetStep("request");
                         setError("");
                       }}

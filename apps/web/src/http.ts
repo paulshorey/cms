@@ -9,6 +9,16 @@ export class HttpError extends Error {
     super(code);
   }
 }
+export function isDefinitePreCommitReject(
+  error: unknown,
+  ...excludedCodes: string[]
+): error is HttpError {
+  return (
+    error instanceof HttpError &&
+    error.status < 500 &&
+    !excludedCodes.includes(error.code)
+  );
+}
 export function rateLimitMessage(error: HttpError, noun = "attempts") {
   const secs = error.delay ? Math.max(1, Math.ceil(error.delay / 1000)) : 0;
   return secs

@@ -1,8 +1,14 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { ApiKeySummary, Identity, SessionSummary } from "@cms/core/model";
 import { Modal } from "./guest-panel";
 import { isKeyActive } from "./api-keys";
-import { HttpError, rateLimitMessage, request } from "./http";
+import {
+  HttpError,
+  isDefinitePreCommitReject,
+  rateLimitMessage,
+  request,
+} from "./http";
+import { useVerifiedList } from "./verified-list";
 
 function summarizeUserAgent(ua: string | null) {
   if (!ua) return "Browser session";
@@ -63,10 +69,9 @@ export function AccountModal({
   close: () => void;
   onSessionExpired?: () => void;
 }) {
-  const [sessions, setSessions] = useState<SessionSummary[]>();
-  const [sessionsState, setSessionsState] = useState<
-    "loading" | "ready" | "error"
-  >("loading");
+  const sessionList = useVerifiedList<SessionSummary>();
+  const sessions = sessionList.items;
+  const sessionsState = sessionList.state;
   const [activeKeyCount, setActiveKeyCount] = useState<number>();
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -77,23 +82,14 @@ export function AccountModal({
   const [sessionLost, setSessionLost] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
-  const refreshGen = useRef(0);
-
-  useEffect(
-    () => () => {
-      refreshGen.current += 1;
-    },
-    [],
-  );
 
   async function refresh(clearError = true): Promise<boolean> {
-    const gen = ++refreshGen.current;
-    setSessionsState((prev) => (prev === "ready" ? prev : "loading"));
+    const ticket = sessionList.beginRefresh();
     const [sessionsRes, keysRes] = await Promise.allSettled([
       request<SessionSummary[]>("/sessions", me.accountId),
       request<ApiKeySummary[]>("/api-keys", me.accountId),
     ]);
-    if (gen !== refreshGen.current) return false;
+    if (!ticket.isCurrent()) return false;
 
     if (keysRes.status === "fulfilled") {
       setActiveKeyCount(keysRes.value.filter(isKeyActive).length);
@@ -102,8 +98,7 @@ export function AccountModal({
     }
 
     if (sessionsRes.status === "fulfilled") {
-      setSessions(sessionsRes.value);
-      setSessionsState("ready");
+      ticket.succeed(sessionsRes.value);
       setSessionLost(false);
       if (clearError) setError("");
       return true;
@@ -113,8 +108,7 @@ export function AccountModal({
       sessionsRes.reason instanceof HttpError &&
       sessionsRes.reason.status === 401
     ) {
-      setSessions(undefined);
-      setSessionsState("error");
+      sessionList.markUnverified();
       setSessionLost(true);
       if (clearError) {
         setError(
@@ -124,7 +118,7 @@ export function AccountModal({
       return false;
     }
 
-    setSessionsState("error");
+    ticket.fail();
     if (clearError) {
       setError(
         "Couldn’t load active sessions. Check your connection and try again.",
@@ -151,13 +145,8 @@ export function AccountModal({
     kind: "password" | "revoke-one" | "revoke-others",
     e: unknown,
   ) {
-    const definitePreCommitReject = e instanceof HttpError && e.status < 500;
-    if (definitePreCommitReject) {
-      if (
-        e instanceof HttpError &&
-        e.status === 401 &&
-        e.code !== "invalid_current_password"
-      ) {
+    if (isDefinitePreCommitReject(e)) {
+      if (e.status === 401 && e.code !== "invalid_current_password") {
         setSessionLost(true);
       }
       setError(accountError(e));
@@ -171,8 +160,7 @@ export function AccountModal({
       await request<Identity>("/me", me.accountId);
       const refreshed = await refresh(false);
       if (!refreshed) {
-        setSessions(undefined);
-        setSessionsState("error");
+        sessionList.markUnverified();
       }
       if (kind === "password") {
         setError(
@@ -186,8 +174,7 @@ export function AccountModal({
         );
       }
     } catch (probeErr) {
-      setSessions(undefined);
-      setSessionsState("error");
+      sessionList.markUnverified();
       if (probeErr instanceof HttpError && probeErr.status === 401) {
         setSessionLost(true);
         setError(
@@ -229,7 +216,7 @@ export function AccountModal({
     setCurrentPassword("");
     setNewPassword("");
     setConfirmPassword("");
-    refreshGen.current += 1;
+    sessionList.invalidateRefreshes();
     setReloading(false);
     setBusy(true);
     setError("");
@@ -259,8 +246,7 @@ export function AccountModal({
       setStatus(parts.join(" "));
       const refreshed = await refresh(false);
       if (!refreshed) {
-        setSessions(undefined);
-        setSessionsState("error");
+        sessionList.markUnverified();
         setError(
           "Couldn’t reload active sessions—click Reload sessions to verify the updated list.",
         );
@@ -274,7 +260,7 @@ export function AccountModal({
 
   async function revokeOne(session: SessionSummary) {
     if (busy) return;
-    refreshGen.current += 1;
+    sessionList.invalidateRefreshes();
     setReloading(false);
     setBusy(true);
     setError("");
@@ -290,8 +276,7 @@ export function AccountModal({
       setStatus("Signed out that browser session.");
       const refreshed = await refresh(false);
       if (!refreshed) {
-        setSessions(undefined);
-        setSessionsState("error");
+        sessionList.markUnverified();
         setError(
           "Couldn’t reload active sessions—click Reload sessions to verify the updated list.",
         );
@@ -311,7 +296,7 @@ export function AccountModal({
       )
     )
       return;
-    refreshGen.current += 1;
+    sessionList.invalidateRefreshes();
     setReloading(false);
     setBusy(true);
     setError("");
@@ -329,8 +314,7 @@ export function AccountModal({
       );
       const refreshed = await refresh(false);
       if (!refreshed) {
-        setSessions(undefined);
-        setSessionsState("error");
+        sessionList.markUnverified();
         setError(
           "Couldn’t reload active sessions—click Reload sessions to verify the updated list.",
         );

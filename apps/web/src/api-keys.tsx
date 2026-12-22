@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   label,
   type ApiKeyScope,
@@ -9,7 +9,13 @@ import {
   type Snapshot,
 } from "@cms/core/model";
 import { Modal } from "./guest-panel";
-import { HttpError, rateLimitMessage, request } from "./http";
+import {
+  HttpError,
+  isDefinitePreCommitReject,
+  rateLimitMessage,
+  request,
+} from "./http";
+import { useVerifiedList } from "./verified-list";
 
 type CreatedKey = { key: ApiKeySummary; token: string };
 type SubtreeOption = { id: string; text: string };
@@ -88,10 +94,9 @@ export function ApiKeysModal({
   activeWorkspaceId: string;
   close: () => void;
 }) {
-  const [keys, setKeys] = useState<ApiKeySummary[]>();
-  const [keysState, setKeysState] = useState<"loading" | "ready" | "error">(
-    "loading",
-  );
+  const keyList = useVerifiedList<ApiKeySummary>();
+  const keys = keyList.items;
+  const keysState = keyList.state;
   const [name, setName] = useState("");
   const [scope, setScope] = useState<ApiKeyScope>("read");
   const [allWorkspaces, setAllWorkspaces] = useState(false);
@@ -116,44 +121,44 @@ export function ApiKeysModal({
   const [busy, setBusy] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [error, setError] = useState("");
-  const refreshGen = useRef(0);
 
-  useEffect(
-    () => () => {
-      refreshGen.current += 1;
-    },
-    [],
-  );
+  function clearCreatedBanner() {
+    setCreated(undefined);
+    setCopied(false);
+    setCopyError(false);
+  }
+
+  function markKeysUnverified() {
+    keyList.markUnverified();
+    setRotatingId(undefined);
+    setRotatePassword("");
+  }
 
   async function refresh(clearError = true): Promise<boolean> {
-    const gen = ++refreshGen.current;
-    setKeysState((prev) => (prev === "ready" ? prev : "loading"));
-    try {
-      const loaded = await request<ApiKeySummary[]>("/api-keys", me.accountId);
-      if (gen !== refreshGen.current) return false;
-      setKeys(loaded);
-      setKeysState("ready");
-      setCreated((prev) =>
-        prev && loaded.some((k) => k.id === prev.key.id && isKeyActive(k))
-          ? prev
-          : undefined,
-      );
-      setRotatingId((prev) =>
-        prev && loaded.some((k) => k.id === prev && !k.revokedAt)
-          ? prev
-          : undefined,
-      );
-      if (clearError) setError("");
-      return true;
-    } catch {
-      if (gen !== refreshGen.current) return false;
-      setKeysState("error");
-      if (clearError)
+    const res = await keyList.runRefresh(() =>
+      request<ApiKeySummary[]>("/api-keys", me.accountId),
+    );
+    if (!res.ok) {
+      if (!res.stale && clearError) {
         setError(
           "Couldn’t load API keys. Check your connection and try again.",
         );
+      }
       return false;
     }
+    const loaded = res.items;
+    setCreated((prev) =>
+      prev && loaded.some((k) => k.id === prev.key.id && isKeyActive(k))
+        ? prev
+        : undefined,
+    );
+    setRotatingId((prev) =>
+      prev && loaded.some((k) => k.id === prev && !k.revokedAt)
+        ? prev
+        : undefined,
+    );
+    if (clearError) setError("");
+    return true;
   }
 
   async function reloadKeys() {
@@ -286,7 +291,7 @@ export function ApiKeysModal({
     }
     const submittedPassword = currentPassword;
     setCurrentPassword("");
-    refreshGen.current += 1;
+    keyList.invalidateRefreshes();
     setReloading(false);
     setBusy(true);
     setError("");
@@ -315,18 +320,31 @@ export function ApiKeysModal({
         });
       }
       setConfirmFullOnSubtreeError(false);
-      await refresh();
+      keyList.setItems((prev) => [
+        result.key,
+        ...(prev ?? []).filter((k) => k.id !== result.key.id),
+      ]);
+      const refreshed = await refresh(false);
+      if (!refreshed) {
+        setError(
+          "API key created—copy it above now. The full key list couldn’t be reloaded; click Reload keys once your connection returns to verify all keys.",
+        );
+      }
     } catch (e) {
-      const definitePreCommitReject = e instanceof HttpError && e.status < 500;
-      if (definitePreCommitReject) {
+      if (isDefinitePreCommitReject(e)) {
         setError(keyError(e));
       } else {
         const refreshed = await refresh(false);
-        setError(
-          refreshed
-            ? "The key-creation response was interrupted, so Active keys were reloaded. If the new key appeared below, rotate it to get a fresh token or revoke it before creating another."
-            : "The key-creation response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys—if the new key was created, rotate or revoke it before trying again.",
-        );
+        if (!refreshed) {
+          markKeysUnverified();
+          setError(
+            "The key-creation response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys—if the new key was created, rotate or revoke it before trying again.",
+          );
+        } else {
+          setError(
+            "The key-creation response was interrupted, so Active keys were reloaded. If the new key appeared below, rotate it to get a fresh token or revoke it before creating another.",
+          );
+        }
       }
     } finally {
       setBusy(false);
@@ -342,7 +360,7 @@ export function ApiKeysModal({
     }
     const submittedPassword = rotatePassword;
     setRotatePassword("");
-    refreshGen.current += 1;
+    keyList.invalidateRefreshes();
     setReloading(false);
     setBusy(true);
     setError("");
@@ -356,55 +374,65 @@ export function ApiKeysModal({
       setCopied(false);
       setCopyError(false);
       setRotatingId(undefined);
-      await refresh();
+      const nowIso = new Date().toISOString();
+      keyList.setItems((prev) => [
+        result.key,
+        ...(prev ?? [])
+          .filter((k) => k.id !== result.key.id)
+          .map((k) =>
+            k.id === result.revokedKeyId && !k.revokedAt
+              ? { ...k, revokedAt: nowIso }
+              : k,
+          ),
+      ]);
+      const refreshed = await refresh(false);
+      if (!refreshed) {
+        setError(
+          "API key rotated—copy the replacement key above now. The full key list couldn’t be reloaded; click Reload keys once your connection returns to verify all keys.",
+        );
+      }
     } catch (e) {
       const confirmedKeyRevoked =
         e instanceof HttpError && e.code === "key_already_revoked";
       const confirmedKeyUnavailable =
         e instanceof HttpError && e.code === "unavailable";
-      const definitePreCommitReject = e instanceof HttpError && e.status < 500;
-      if (
-        (confirmedKeyRevoked ||
-          confirmedKeyUnavailable ||
-          !definitePreCommitReject) &&
-        created?.key.id === key.id
-      ) {
-        setCreated(undefined);
-        setCopied(false);
-        setCopyError(false);
+      const definitePreCommitReject = isDefinitePreCommitReject(
+        e,
+        "key_already_revoked",
+        "unavailable",
+      );
+      if (!definitePreCommitReject && created?.key.id === key.id) {
+        clearCreatedBanner();
       }
-      if (confirmedKeyRevoked) {
-        setRotatingId((prev) => (prev === key.id ? undefined : prev));
-        setKeys((prev) =>
-          prev?.map((k) =>
-            k.id === key.id && !k.revokedAt
-              ? { ...k, revokedAt: new Date().toISOString() }
-              : k,
-          ),
-        );
-      }
-      const refreshed = await refresh(false);
-      if (confirmedKeyRevoked) {
-        setError(
-          refreshed
-            ? keyError(e)
-            : "That API key was already rotated or revoked, and active keys couldn’t be reloaded. Once your connection returns, click Reload keys—if a replacement key was created, rotate that active key to get a fresh token.",
-        );
-      } else if (definitePreCommitReject) {
-        setError(
-          keyError(e) +
-            (refreshed
-              ? ""
-              : " Couldn’t reload the key list—click Reload keys once your connection returns."),
-        );
-      } else if (refreshed) {
-        setError(
-          "The rotation response was interrupted, so Active keys were reloaded. If the previous key moved to Revoked and a replacement key appeared below, rotate that replacement key to get a fresh token.",
-        );
+      if (definitePreCommitReject) {
+        setError(keyError(e));
       } else {
-        setError(
-          "The rotation response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys—if this key moved to Revoked, rotate its active replacement to get a fresh token.",
-        );
+        setRotatingId((prev) => (prev === key.id ? undefined : prev));
+        if (confirmedKeyRevoked) {
+          const nowIso = new Date().toISOString();
+          keyList.setItems((prev) =>
+            prev?.map((k) =>
+              k.id === key.id && !k.revokedAt ? { ...k, revokedAt: nowIso } : k,
+            ),
+          );
+        } else if (confirmedKeyUnavailable) {
+          keyList.setItems((prev) => prev?.filter((k) => k.id !== key.id));
+        }
+        const refreshed = await refresh(false);
+        if (!refreshed) {
+          markKeysUnverified();
+          setError(
+            confirmedKeyRevoked
+              ? "That API key was already rotated or revoked, and active keys couldn’t be reloaded. Once your connection returns, click Reload keys—if a replacement key was created, rotate that active key to get a fresh token."
+              : "The rotation response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys—if this key moved to Revoked, rotate its active replacement to get a fresh token.",
+          );
+        } else {
+          setError(
+            confirmedKeyRevoked || confirmedKeyUnavailable
+              ? keyError(e)
+              : "The rotation response was interrupted, so Active keys were reloaded. If the previous key moved to Revoked and a replacement key appeared below, rotate that replacement key to get a fresh token.",
+          );
+        }
       }
     } finally {
       setBusy(false);
@@ -421,7 +449,7 @@ export function ApiKeysModal({
       return;
     setCurrentPassword("");
     setRotatePassword("");
-    refreshGen.current += 1;
+    keyList.invalidateRefreshes();
     setReloading(false);
     setBusy(true);
     setError("");
@@ -434,16 +462,14 @@ export function ApiKeysModal({
         "DELETE",
       );
       if (created?.key.id === key.id) {
-        setCreated(undefined);
-        setCopied(false);
-        setCopyError(false);
+        clearCreatedBanner();
       }
       if (rotatingId === key.id) {
         setRotatingId(undefined);
         setRotatePassword("");
       }
       const nowIso = new Date().toISOString();
-      setKeys((prev) =>
+      keyList.setItems((prev) =>
         prev?.map((k) =>
           k.id === key.id && !k.revokedAt ? { ...k, revokedAt: nowIso } : k,
         ),
@@ -456,21 +482,19 @@ export function ApiKeysModal({
       }
     } catch (e) {
       const confirmedGone = e instanceof HttpError && e.code === "unavailable";
-      const definitePreCommitReject =
-        e instanceof HttpError && e.status < 500 && !confirmedGone;
+      const definitePreCommitReject = isDefinitePreCommitReject(
+        e,
+        "unavailable",
+      );
       if (!definitePreCommitReject && created?.key.id === key.id) {
-        setCreated(undefined);
-        setCopied(false);
-        setCopyError(false);
+        clearCreatedBanner();
       }
       if (definitePreCommitReject) {
         setError(keyError(e));
       } else {
         const refreshed = await refresh(false);
         if (!refreshed) {
-          setKeys(undefined);
-          setKeysState("error");
-          setRotatingId(undefined);
+          markKeysUnverified();
           setError(
             "The revocation response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys to verify which keys remain active.",
           );
@@ -497,19 +521,17 @@ export function ApiKeysModal({
       return;
     setCurrentPassword("");
     setRotatePassword("");
-    refreshGen.current += 1;
+    keyList.invalidateRefreshes();
     setReloading(false);
     setBusy(true);
     setError("");
     try {
       await request("/api-keys/revoke-all", me.accountId, {});
-      setCreated(undefined);
-      setCopied(false);
-      setCopyError(false);
+      clearCreatedBanner();
       setRotatingId(undefined);
       setRotatePassword("");
       const nowIso = new Date().toISOString();
-      setKeys((prev) =>
+      keyList.setItems((prev) =>
         prev?.map((k) => (isKeyActive(k) ? { ...k, revokedAt: nowIso } : k)),
       );
       const refreshed = await refresh(false);
@@ -519,18 +541,13 @@ export function ApiKeysModal({
         );
       }
     } catch (e) {
-      const definitePreCommitReject = e instanceof HttpError && e.status < 500;
-      if (definitePreCommitReject) {
+      if (isDefinitePreCommitReject(e)) {
         setError(keyError(e));
       } else {
-        setCreated(undefined);
-        setCopied(false);
-        setCopyError(false);
-        setRotatingId(undefined);
+        clearCreatedBanner();
         const refreshed = await refresh(false);
         if (!refreshed) {
-          setKeys(undefined);
-          setKeysState("error");
+          markKeysUnverified();
           setError(
             "The revoke-all response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys to verify that no active keys remain.",
           );
@@ -829,6 +846,13 @@ export function ApiKeysModal({
           </button>
         )}
       </div>
+
+      {keys !== undefined && keysState === "error" && (
+        <p className="note">
+          Showing locally updated credentials—click Reload keys to verify the
+          full list from the server.
+        </p>
+      )}
 
       {keys === undefined ? (
         keysState === "error" ? (
