@@ -105,15 +105,38 @@ export function ApiKeysModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  async function refresh(clearError = true) {
+  async function refresh(clearError = true): Promise<boolean> {
     try {
-      setKeys(await request<ApiKeySummary[]>("/api-keys", me.accountId));
+      const loaded = await request<ApiKeySummary[]>("/api-keys", me.accountId);
+      setKeys(loaded);
+      setCreated((prev) =>
+        prev && loaded.some((k) => k.id === prev.key.id && isKeyActive(k))
+          ? prev
+          : undefined,
+      );
+      setRotatingId((prev) =>
+        prev && loaded.some((k) => k.id === prev && isKeyActive(k))
+          ? prev
+          : undefined,
+      );
       if (clearError) setError("");
+      return true;
     } catch {
       if (clearError)
         setError(
           "Couldn’t load API keys. Check your connection and try again.",
         );
+      return false;
+    }
+  }
+
+  async function reloadKeys() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await refresh(true);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -229,12 +252,32 @@ export function ApiKeysModal({
       setRotatePassword("");
       await refresh();
     } catch (e) {
-      await refresh(false);
+      const definitePreCommitReject =
+        e instanceof HttpError &&
+        ((e.status === 401 && e.code === "invalid_current_password") ||
+          e.status === 429 ||
+          e.status === 422);
+      if (!definitePreCommitReject && created?.key.id === key.id) {
+        setCreated(undefined);
+        setCopied(false);
+        setCopyError(false);
+      }
+      const refreshed = await refresh(false);
       if (e instanceof HttpError) {
-        setError(keyError(e));
+        setError(
+          keyError(e) +
+            (refreshed
+              ? ""
+              : " Couldn’t reload the key list—click Reload keys once your connection returns."),
+        );
+      } else if (refreshed) {
+        setRotatePassword("");
+        setError(
+          "The rotation response was interrupted, so Active keys were reloaded. If the previous key moved to Revoked and a replacement key appeared below, rotate that replacement key to get a fresh token.",
+        );
       } else {
         setError(
-          "Connection interrupted during key rotation. Active keys were refreshed—if the previous key moved to Revoked and a new replacement key appeared, rotate that replacement key to get a fresh token.",
+          "The rotation response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys—if this key moved to Revoked, rotate its active replacement to get a fresh token.",
         );
       }
     } finally {
@@ -469,6 +512,9 @@ export function ApiKeysModal({
 
       <div className="line">
         <h2>Active keys ({activeKeys.length})</h2>
+        <button type="button" disabled={busy} onClick={() => void reloadKeys()}>
+          Reload keys
+        </button>
         {activeKeys.length > 0 && (
           <button
             type="button"
@@ -500,7 +546,7 @@ export function ApiKeysModal({
                 : key.workspaces.map((w) => w.name).join(", ") ||
                   "No accessible workspaces"}
               {key.rootItemId
-                ? ` · Subtree: ${key.rootItemLabel ?? key.rootItemId.slice(0, 8)}`
+                ? ` · Subtree: ${key.rootItemLabel ?? `unavailable (${key.rootItemId.slice(0, 8)})`}`
                 : ""}
             </small>
             <small>
@@ -581,7 +627,11 @@ export function ApiKeysModal({
               </div>
               <small>
                 <code>{key.keyPrefix}…</code> ·{" "}
-                {key.scope === "write" ? "Read & write" : "Read only"} ·{" "}
+                {key.scope === "write" ? "Read & write" : "Read only"}
+                {key.rootItemId
+                  ? ` · Subtree: ${key.rootItemLabel ?? `unavailable (${key.rootItemId.slice(0, 8)})`}`
+                  : ""}{" "}
+                ·{" "}
                 {key.revokedAt
                   ? `Revoked ${new Date(key.revokedAt).toLocaleString()}`
                   : `Expired ${new Date(key.expiresAt!).toLocaleDateString()}`}

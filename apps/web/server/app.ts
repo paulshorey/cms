@@ -22,6 +22,7 @@ import {
   active,
   archivedSnapshot,
   assertInSubtree,
+  assertReceiptInSubtree,
   authenticateApiKey,
   changeAccountPassword,
   completeLoginAttempt,
@@ -1314,18 +1315,13 @@ export function application({
         )
       ).rows[0]?.result as (Ack | BatchAck) | undefined;
       if (!saved) return undefined;
-      if (apiKey?.rootItemId) {
-        await active(db, w, apiKey.rootItemId);
-        if ("results" in saved) {
-          for (const entry of saved.results) {
-            if (entry.itemId === w) return undefined;
-            await assertInSubtree(db, w, entry.itemId, apiKey.rootItemId, true);
-          }
-        } else {
-          if (saved.itemId === w) return undefined;
-          await assertInSubtree(db, w, saved.itemId, apiKey.rootItemId, true);
-        }
-      }
+      await assertReceiptInSubtree(
+        db,
+        w,
+        saved,
+        apiKey?.rootItemId,
+        "unavailable",
+      );
       return saved;
     });
     requireThat(result);

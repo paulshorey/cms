@@ -11,15 +11,21 @@ import {
 } from "./model.ts";
 
 export const MAX_ACTIVE_API_KEYS = 25;
-export const API_KEY_PATTERN = /^cms_k1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/;
+export const WORKSPACE_API_KEY_PATTERN =
+  /^cms_k1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/;
+export const SUBTREE_API_KEY_PATTERN = /^cms_s1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/;
+export const API_KEY_PATTERN = /^cms_[ks]1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/;
 
 const hashToken = (token: string) =>
   createHash("sha256").update(token).digest("hex");
 
-function generateToken() {
+// Subtree-restricted credentials use a distinct cms_s1_ prefix so pre-007
+// releases reject them instead of misinterpreting them as full-workspace keys.
+function generateToken(subtreeScoped = false) {
   const prefixId = randomBytes(4).toString("hex");
   const secret = randomBytes(32).toString("base64url");
-  const keyPrefix = `cms_k1_${prefixId}`;
+  const kind = subtreeScoped ? "cms_s1" : "cms_k1";
+  const keyPrefix = `${kind}_${prefixId}`;
   const token = `${keyPrefix}_${secret}`;
   return { keyPrefix, token, tokenHash: hashToken(token) };
 }
@@ -203,7 +209,7 @@ export async function createApiKey(
     );
   }
 
-  const { keyPrefix, token, tokenHash } = generateToken();
+  const { keyPrefix, token, tokenHash } = generateToken(rootItemId !== null);
   const key = await transaction(pool, async (db) => {
     await lockVerifiedAccount(db, accountId, sessionGuard);
     return insertVerifiedApiKey(db, accountId, {
@@ -232,8 +238,7 @@ export async function rotateApiKey(
 ): Promise<{ key: ApiKeySummary; token: string; revokedKeyId: string }> {
   if (options.expiresAt !== undefined) validateFutureExpiry(options.expiresAt);
 
-  const { keyPrefix, token, tokenHash } = generateToken();
-  const key = await transaction(pool, async (db) => {
+  const { key, token } = await transaction(pool, async (db) => {
     await lockVerifiedAccount(db, accountId, options.sessionGuard);
     const existing = (
       await db.query<{
@@ -256,6 +261,12 @@ export async function rotateApiKey(
     ).rows[0];
     requireThat(existing);
     requireThat(!existing.revokedAt, 409, "key_already_revoked");
+
+    const {
+      keyPrefix,
+      token: nextToken,
+      tokenHash,
+    } = generateToken(existing.rootItemId !== null);
 
     const workspaceIds = existing.allWorkspaces
       ? []
@@ -281,7 +292,7 @@ export async function rotateApiKey(
 
     await db.query("UPDATE api_keys SET revoked_at=now() WHERE id=$1", [keyId]);
 
-    return insertVerifiedApiKey(db, accountId, {
+    const summary = await insertVerifiedApiKey(db, accountId, {
       name: existing.name,
       scope: existing.scope,
       allWorkspaces: existing.allWorkspaces,
@@ -291,6 +302,7 @@ export async function rotateApiKey(
       keyPrefix,
       tokenHash,
     });
+    return { key: summary, token: nextToken };
   });
 
   return { key, token, revokedKeyId: keyId };
@@ -321,9 +333,10 @@ export async function listApiKeys(
            LEFT JOIN LATERAL (
              SELECT true AS accessible, ri.body,
                (SELECT a.original_name FROM attachments a
-                WHERE a.item_id = ri.id AND a.removed_at IS NULL
+                WHERE a.workspace_id = ri.workspace_id AND a.item_id = ri.id AND a.removed_at IS NULL
                 ORDER BY a.import_order NULLS LAST, a.created_at, a.id LIMIT 1) AS file_name
              FROM items ri
+             JOIN active_ids(ri.workspace_id) av ON av.id = ri.id
              JOIN workspaces rw ON rw.id = ri.workspace_id
              LEFT JOIN workspace_members rm ON rm.workspace_id = rw.id AND rm.account_id = $1
              WHERE ri.id = k.root_item_id AND (rw.owner_id = $1 OR rm.role IS NOT NULL)
@@ -436,6 +449,8 @@ export async function authenticateApiKey(
     )
   ).rows[0];
   if (!row) return undefined;
+  const isSubtreeToken = SUBTREE_API_KEY_PATTERN.test(token);
+  if (isSubtreeToken !== (row.rootItemId !== null)) return undefined;
 
   if (row.needsTouch || (safeIp && row.lastUsedIp !== safeIp)) {
     await pool

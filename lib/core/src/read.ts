@@ -1,11 +1,13 @@
 import { sortedTree } from "./order.ts";
 import { modeFor } from "./ordering.ts";
 import type { DB } from "./db.ts";
-import { access, requireThat } from "./db.ts";
+import { access, Fault, requireThat } from "./db.ts";
 import type {
+  Ack,
   ArchivedDetail,
   ArchivedItem,
   ArchivedSnapshot,
+  BatchAck,
   Item,
   FileInfo,
   Detail,
@@ -110,6 +112,68 @@ export async function assertInSubtree(
     404,
     "unavailable",
   );
+}
+
+const candidateUuidPattern =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export async function filterSubtreeIds(
+  db: DB,
+  w: string,
+  rootItemId: string,
+  candidateIds: readonly string[],
+  includeArchived = false,
+  rootVerified = false,
+): Promise<Set<string>> {
+  if (!rootVerified) await active(db, w, rootItemId);
+  const unique = [
+    ...new Set(candidateIds.filter((id) => candidateUuidPattern.test(id))),
+  ];
+  if (!unique.length) return new Set();
+  const rows = (
+    await db.query<{ id: string }>(
+      `WITH RECURSIVE up(seed, cur, parent_id) AS (
+         SELECT i.id, i.id, i.parent_id
+         FROM items i
+         WHERE i.workspace_id = $1
+           AND i.id = ANY($2::uuid[])
+           AND ($4::boolean OR NOT i.archived)
+         UNION
+         SELECT u.seed, p.id, p.parent_id
+         FROM items p
+         JOIN up u ON p.id = u.parent_id
+         WHERE p.workspace_id = $1
+           AND u.cur <> $3::uuid
+           AND ($4::boolean OR NOT p.archived)
+       )
+       SELECT DISTINCT seed AS id FROM up WHERE cur = $3::uuid`,
+      [w, unique, rootItemId, includeArchived],
+    )
+  ).rows;
+  return new Set(rows.map((r) => r.id));
+}
+
+export async function assertReceiptInSubtree(
+  db: DB,
+  w: string,
+  saved: Ack | BatchAck,
+  rootItemId?: string | null,
+  onRootSort: "forbid" | "unavailable" = "forbid",
+) {
+  if (!rootItemId) return;
+  await active(db, w, rootItemId);
+  const ids =
+    "results" in saved
+      ? [...new Set(saved.results.map((r) => r.itemId))]
+      : [saved.itemId];
+  if (ids.includes(w)) {
+    throw new Fault(
+      onRootSort === "forbid" ? 403 : 404,
+      onRootSort === "forbid" ? "insufficient_scope" : "unavailable",
+    );
+  }
+  const matched = await filterSubtreeIds(db, w, rootItemId, ids, true, true);
+  requireThat(matched.size === ids.length, 404, "unavailable");
 }
 
 async function relations(db: DB, w: string, id: string | null) {
@@ -251,11 +315,14 @@ export async function detail(
   options: { rootItemId?: string | null; includeArchived?: boolean } = {},
 ): Promise<Detail | ArchivedDetail> {
   const rootItemId = options.rootItemId ?? null;
-  const allowedIds = rootItemId
-    ? await subtreeIds(db, w, rootItemId, Boolean(options.includeArchived))
-    : null;
-  if (allowedIds) {
-    requireThat(allowedIds.has(id), 404, "unavailable");
+  if (rootItemId) {
+    await assertInSubtree(
+      db,
+      w,
+      id,
+      rootItemId,
+      Boolean(options.includeArchived),
+    );
   }
   if (options.includeArchived) {
     const item = (
@@ -265,18 +332,31 @@ export async function detail(
       )
     ).rows[0];
     requireThat(item);
-    const links = (
+    const rawLinks = (
       await db.query<Link>(
         `SELECT source_id "sourceId",target_id "targetId"
          FROM item_links
          WHERE workspace_id=$1 AND (source_id=$2 OR target_id=$2)`,
         [w, id],
       )
-    ).rows.filter(
-      (l) =>
-        !allowedIds ||
-        (allowedIds.has(l.sourceId) && allowedIds.has(l.targetId)),
-    );
+    ).rows;
+    let links = rawLinks;
+    if (rootItemId && rawLinks.length) {
+      const neighbors = rawLinks.map((l) =>
+        l.sourceId === id ? l.targetId : l.sourceId,
+      );
+      const allowedNeighbors = await filterSubtreeIds(
+        db,
+        w,
+        rootItemId,
+        neighbors,
+        true,
+        true,
+      );
+      links = rawLinks.filter((l) =>
+        allowedNeighbors.has(l.sourceId === id ? l.targetId : l.sourceId),
+      );
+    }
     const attachments = (
       await db.query<FileInfo>(
         `SELECT ${fileColumns} FROM attachments a
@@ -296,9 +376,7 @@ export async function detail(
     const canUnarchive =
       item.archived && !hiddenByAncestor && item.id !== rootItemId;
     const scopedParentId =
-      allowedIds && item.parentId && !allowedIds.has(item.parentId)
-        ? null
-        : item.parentId;
+      rootItemId && id === rootItemId ? null : item.parentId;
     return {
       ...item,
       parentId: scopedParentId,
@@ -312,15 +390,24 @@ export async function detail(
 
   const item = await active(db, w, id);
   const { links, attachments } = await relations(db, w, id);
-  const filteredLinks = allowedIds
-    ? links.filter(
-        (l) => allowedIds.has(l.sourceId) && allowedIds.has(l.targetId),
-      )
-    : links;
-  const scopedParentId =
-    allowedIds && item.parentId && !allowedIds.has(item.parentId)
-      ? null
-      : item.parentId;
+  let filteredLinks = links;
+  if (rootItemId && links.length) {
+    const neighbors = links.map((l) =>
+      l.sourceId === id ? l.targetId : l.sourceId,
+    );
+    const allowedNeighbors = await filterSubtreeIds(
+      db,
+      w,
+      rootItemId,
+      neighbors,
+      false,
+      true,
+    );
+    filteredLinks = links.filter((l) =>
+      allowedNeighbors.has(l.sourceId === id ? l.targetId : l.sourceId),
+    );
+  }
+  const scopedParentId = rootItemId && id === rootItemId ? null : item.parentId;
   return {
     ...item,
     parentId: scopedParentId,
@@ -444,10 +531,7 @@ export async function history(
   version?: string,
   rootItemId?: string | null,
 ) {
-  const allowedIds = rootItemId
-    ? await subtreeIds(db, w, rootItemId, true)
-    : null;
-  if (allowedIds) requireThat(allowedIds.has(id), 404, "unavailable");
+  await assertInSubtree(db, w, id, rootItemId, false);
   await active(db, w, id);
   const cols =
     'r.version,r.actor_id "actorId",r.api_key_id "apiKeyId",k.name "apiKeyName",r.recorded_at "recordedAt",r.action';
@@ -470,27 +554,42 @@ export async function history(
       )
     ).rows[0];
     requireThat(row);
-    if (!allowedIds) return row;
+    if (!rootItemId) return row;
 
     const rawState = row.state ?? {};
+    const rawChange = row.change ?? {};
+    const candidateRefs = [
+      rawState.parentId,
+      rawChange.previousParent,
+      rawChange.targetId,
+    ].filter((v): v is string => typeof v === "string");
+    const allowedRefs = await filterSubtreeIds(
+      db,
+      w,
+      rootItemId,
+      candidateRefs,
+      true,
+      true,
+    );
+
     const scopedParentId =
       id !== rootItemId &&
       typeof rawState.parentId === "string" &&
-      allowedIds.has(rawState.parentId)
+      allowedRefs.has(rawState.parentId)
         ? rawState.parentId
         : null;
-    const scopedChange: Record<string, unknown> = { ...(row.change ?? {}) };
+    const scopedChange: Record<string, unknown> = { ...rawChange };
     if ("previousParent" in scopedChange) {
       scopedChange.previousParent =
         typeof scopedChange.previousParent === "string" &&
-        allowedIds.has(scopedChange.previousParent)
+        allowedRefs.has(scopedChange.previousParent)
           ? scopedChange.previousParent
           : null;
     }
     if ("targetId" in scopedChange) {
       scopedChange.targetId =
         typeof scopedChange.targetId === "string" &&
-        allowedIds.has(scopedChange.targetId)
+        allowedRefs.has(scopedChange.targetId)
           ? scopedChange.targetId
           : null;
     }

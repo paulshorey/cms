@@ -6,10 +6,11 @@ import { access, Fault, requireThat, transaction, type DB } from "./db.ts";
 import {
   active,
   assertInSubtree,
+  assertReceiptInSubtree,
   detail,
   fileColumns,
+  filterSubtreeIds,
   itemColumns,
-  subtreeIds,
 } from "./read.ts";
 import {
   applyFields,
@@ -177,12 +178,16 @@ async function enforceSubtreeCommand(
     await assertInSubtree(db, w, c.data.targetId, rootItemId, false, true);
   }
   if (c.op === "setSort" && c.data.reset?.length) {
-    const allowed = await subtreeIds(db, w, rootItemId, false, true);
-    requireThat(
-      c.data.reset.every((entry) => allowed.has(entry.id)),
-      404,
-      "unavailable",
+    const resetIds = [...new Set(c.data.reset.map((e) => e.id))];
+    const allowed = await filterSubtreeIds(
+      db,
+      w,
+      rootItemId,
+      resetIds,
+      false,
+      true,
     );
+    requireThat(allowed.size === resetIds.length, 404, "unavailable");
   }
 }
 
@@ -487,11 +492,13 @@ export function mutate(
         receipt.request_hash ===
           createHash("sha256").update(legacyCanonical(payload)).digest("hex");
       requireThat(matches, 409, "mutation_reused");
-      if (rootItemId) {
-        const saved = receipt.result as Ack;
-        requireThat(saved.itemId !== w, 403, "insufficient_scope");
-        await assertInSubtree(db, w, saved.itemId, rootItemId, true);
-      }
+      await assertReceiptInSubtree(
+        db,
+        w,
+        receipt.result as Ack,
+        rootItemId,
+        "forbid",
+      );
       return receipt.result;
     }
     const result = await applyCommand(db, space, actor, c, {
@@ -543,34 +550,41 @@ export async function mutateBatch(
           409,
           "mutation_reused",
         );
-        if (options.rootItemId) {
-          await active(db, w, options.rootItemId);
-          const saved = existingBatch.result as BatchAck;
-          for (const r of saved.results) {
-            requireThat(r.itemId !== w, 403, "insufficient_scope");
-            await assertInSubtree(
-              db,
-              w,
-              r.itemId,
-              options.rootItemId,
-              true,
-              true,
-            );
-          }
-        }
+        await assertReceiptInSubtree(
+          db,
+          w,
+          existingBatch.result as BatchAck,
+          options.rootItemId,
+          "forbid",
+        );
         return existingBatch.result as BatchAck;
       }
 
       const innerIds = batch.commands.map((c) => c.mutationId);
-      const colliding = await db.query(
-        "SELECT 1 FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=ANY($3::uuid[]) LIMIT 1",
-        [w, actor, innerIds],
-      );
-      requireThat(!colliding.rowCount, 409, "mutation_reused");
+      const collidingRows = (
+        await db.query<{ mutation_id: string }>(
+          "SELECT mutation_id FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=ANY($3::uuid[])",
+          [w, actor, innerIds],
+        )
+      ).rows;
+      if (collidingRows.length) {
+        const reusedSet = new Set(collidingRows.map((r) => r.mutation_id));
+        const hitIndex = batch.commands.findIndex((c) =>
+          reusedSet.has(c.mutationId),
+        );
+        throw new Fault(409, "mutation_reused", {
+          commandIndex: hitIndex,
+          mutationId: batch.commands[hitIndex].mutationId,
+        });
+      }
 
       if (options.rootItemId) await active(db, w, options.rootItemId);
 
       const results: Ack[] = [];
+      const lastTouchedByItem = new Map<
+        string,
+        { commandIndex: number; mutationId: string }
+      >();
       let anyChanged = false;
       for (const [index, cmd] of batch.commands.entries()) {
         try {
@@ -581,6 +595,12 @@ export async function mutateBatch(
             deferRevisionAndReceipt: true,
           });
           if (ack.changed) anyChanged = true;
+          if (cmd.op !== "setRootSort") {
+            lastTouchedByItem.set(cmd.itemId, {
+              commandIndex: index,
+              mutationId: cmd.mutationId,
+            });
+          }
           results.push(ack);
         } catch (err) {
           if (err instanceof Fault) {
@@ -598,6 +618,48 @@ export async function mutateBatch(
             });
           }
           throw err;
+        }
+      }
+
+      const touchedIds = [...lastTouchedByItem.keys()];
+      if (touchedIds.length) {
+        const emptyRows = (
+          await db.query<{ id: string }>(
+            `SELECT i.id
+             FROM items i
+             WHERE i.workspace_id = $1
+               AND i.id = ANY($2::uuid[])
+               AND i.body !~ '[^[:space:]]'
+               AND i.number_value IS NULL
+               AND i.date_value IS NULL
+               AND i.task_status IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM attachments a
+                 WHERE a.workspace_id = $1 AND a.item_id = i.id AND a.removed_at IS NULL
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM item_links l
+                 WHERE l.workspace_id = $1 AND l.source_id = i.id
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM unresolved_links u
+                 WHERE u.workspace_id = $1 AND u.source_id = i.id
+               )`,
+            [w, touchedIds],
+          )
+        ).rows;
+        if (emptyRows.length) {
+          const emptySet = new Set(emptyRows.map((r) => r.id));
+          let chosen:
+            | { itemId: string; commandIndex: number; mutationId: string }
+            | undefined;
+          for (const [itemId, info] of lastTouchedByItem) {
+            if (!emptySet.has(itemId)) continue;
+            if (!chosen || info.commandIndex < chosen.commandIndex) {
+              chosen = { itemId, ...info };
+            }
+          }
+          if (chosen) throw new Fault(422, "content_required", chosen);
         }
       }
 

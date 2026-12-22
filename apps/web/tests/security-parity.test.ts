@@ -9,6 +9,9 @@ import {
   LOGIN_IP_GLOBAL_LIMIT,
   LOGIN_SUBJECT_GLOBAL_LIMIT,
   LOGIN_SUBJECT_IP_LIMIT,
+  SUBTREE_API_KEY_PATTERN,
+  WORKSPACE_API_KEY_PATTERN,
+  authenticateApiKey,
   changeAccountPassword,
   completeLoginAttempt,
   createApiKey,
@@ -30,8 +33,8 @@ const sampleSmsConfig: SmsConfig = {
   to: "+15557654321",
 };
 
-test("PostgreSQL login throttling, TRUST_PROXY_HOPS=2, registration modes, session management, idle timeout, password change and key rotation", async (t) => {
-  // 1. TRUST_PROXY_HOPS=2 behind Cloudflare + Railway extracts real client IP for per-account+IP, account-global, and IP-global throttling.
+test("PostgreSQL login throttling and TRUST_PROXY_HOPS=2 client IP extraction", async (t) => {
+  // TRUST_PROXY_HOPS=2 behind Cloudflare + Railway extracts real client IP for per-account+IP, account-global, and IP-global throttling.
   {
     const { origin, db, password } = await fixture(t, {
       secure: true,
@@ -143,8 +146,9 @@ test("PostgreSQL login throttling, TRUST_PROXY_HOPS=2, registration modes, sessi
     const sprayBlocked = await postLogin("viewer", password, "198.51.100.99");
     assert.equal(sprayBlocked.status, 429);
   }
+});
 
-  // 2. CMS_REGISTRATION="off" and CMS_REGISTRATION="invite"
+test("CMS_REGISTRATION off and invite modes with per-IP invite throttling", async (t) => {
   {
     const closed = await fixture(t, { registration: "off" });
     const cfgOff = await (
@@ -221,8 +225,9 @@ test("PostgreSQL login throttling, TRUST_PROXY_HOPS=2, registration modes, sessi
     );
     assert.equal(ipLockedInvite.status, 429);
   }
+});
 
-  // 3. Session idle expiry
+test("session idle timeout expires inactive browser sessions", async (t) => {
   {
     const idle = await fixture(t, { sessionIdleTimeoutMs: 60 });
     const paul = await idle.client("paul");
@@ -230,8 +235,9 @@ test("PostgreSQL login throttling, TRUST_PROXY_HOPS=2, registration modes, sessi
     await wait(90);
     await paul.call("/me", undefined, 401);
   }
+});
 
-  // 4. Active session listing (opaque IDs), single-session & other-session revocation, password change, key rotation, and reset with key revocation
+test("active session listing, single and other-session revocation, password change, key rotation, and reset with key revocation", async (t) => {
   {
     const messages: string[] = [];
     const { origin, db, password, drainPasswordResets } = await fixture(t, {
@@ -1116,8 +1122,7 @@ test("subtree-scoped API keys, atomic POST W/commands/batch, and archived-item d
   );
 });
 
-test("review regressions: concurrent session revocation, credential-version races, multi-instance login throttling, scoped history redaction, batch rollback current state, legacy reset hashes, and rotation recovery", async (t) => {
-  // 1. Concurrent metadata-refreshing request cannot resurrect an individually revoked session.
+test("concurrent metadata-refreshing request cannot resurrect an individually revoked session", async (t) => {
   {
     const { origin, db, password } = await fixture(t);
     const loginSession = async (ua: string) => {
@@ -1239,8 +1244,9 @@ test("review regressions: concurrent session revocation, credential-version race
       401,
     );
   }
+});
 
-  // 2. Credential-version & live-session races between password verification and transaction execution.
+test("credential-version and live-session revalidation across password verification and transaction execution", async (t) => {
   {
     const messages: string[] = [];
     const { origin, db, password, drainPasswordResets } = await fixture(t, {
@@ -1404,8 +1410,9 @@ test("review regressions: concurrent session revocation, credential-version race
       (e: unknown) => e instanceof Fault && e.status === 401,
     );
   }
+});
 
-  // 3. Concurrent multi-instance PostgreSQL login throttle across two independent servers sharing one DB.
+test("concurrent multi-instance PostgreSQL login throttle admission, reservation release, and cooldown recovery", async (t) => {
   {
     const {
       origin: origin1,
@@ -1537,8 +1544,9 @@ test("review regressions: concurrent session revocation, credential-version race
       await app2.locals.drainPasswordResets?.();
     }
   }
+});
 
-  // 4. Subtree-scoped history redaction, nested root parent masking, failed batch post-rollback current state, legacy reset hashes, and rotation recovery.
+test("subtree-scoped history reference redaction, nested root parent masking, batch conflict attribution, legacy reset hashes, and rotation TTL recovery", async (t) => {
   {
     const { origin, db, client, password } = await fixture(t);
     const paul = await client("paul");
@@ -1848,12 +1856,204 @@ test("review regressions: concurrent session revocation, credential-version race
     assert.equal(fixedRetry.status, 200);
     assert.deepEqual(fixedRetry.body, fixedCommit.body);
 
+    // Reused individual mutationId inside a new batch reports commandIndex & mutationId, leaves zero changes, and succeeds after replacement.
+    const revBeforeReuse = fixedCommit.body.workspaceRevision;
+    const reuseBatchId = randomUUID(),
+      freshM0 = randomUUID();
+    const reusedInner = await callKey(
+      nestedKey.token,
+      `${paul.path}/commands/batch`,
+      {
+        batchId: reuseBatchId,
+        commands: [
+          {
+            op: "setText",
+            mutationId: freshM0,
+            itemId: pubSibling,
+            baseVersion: "3",
+            data: { body: "Should not commit on reuse" },
+          },
+          {
+            op: "setText",
+            mutationId: failM1, // already committed in fixedCommit!
+            itemId: pubSibling,
+            baseVersion: "4",
+            data: { body: "Reused inner mutationId" },
+          },
+        ],
+      },
+    );
+    assert.equal(reusedInner.status, 409);
+    assert.equal(reusedInner.body.code, "mutation_reused");
+    assert.equal(reusedInner.body.commandIndex, 1);
+    assert.equal(reusedInner.body.mutationId, failM1);
+    assert.equal(
+      (await callKey(nestedKey.token, `${paul.path}/items/${pubSibling}`)).body
+        .body,
+      "Glossary v3",
+    );
+    assert.equal(
+      (
+        await db.query(
+          "SELECT 1 FROM mutation_receipts WHERE mutation_id = ANY($1::uuid[])",
+          [[reuseBatchId, freshM0]],
+        )
+      ).rowCount,
+      0,
+    );
+    assert.equal(
+      (await callKey(nestedKey.token, `${paul.path}/snapshot`)).body.revision,
+      revBeforeReuse,
+    );
+
+    const correctedReusePayload = {
+      batchId: reuseBatchId,
+      commands: [
+        {
+          op: "setText",
+          mutationId: freshM0,
+          itemId: pubSibling,
+          baseVersion: "3",
+          data: { body: "Glossary v4" },
+        },
+        {
+          op: "setText",
+          mutationId: randomUUID(),
+          itemId: pubSibling,
+          baseVersion: "4",
+          data: { body: "Glossary v5" },
+        },
+      ],
+    };
+    const reuseRecovered = await callKey(
+      nestedKey.token,
+      `${paul.path}/commands/batch`,
+      correctedReusePayload,
+    );
+    assert.equal(reuseRecovered.status, 200);
+    assert.equal(
+      BigInt(reuseRecovered.body.workspaceRevision),
+      BigInt(revBeforeReuse) + 1n,
+    );
+    const reuseReplay = await callKey(
+      nestedKey.token,
+      `${paul.path}/commands/batch`,
+      correctedReusePayload,
+    );
+    assert.deepEqual(reuseReplay.body, reuseRecovered.body);
+
+    // Deferred content_required failure attributes the final offending command (itemId, commandIndex, mutationId),
+    // rolls back earlier valid commands, preserves mid-batch temporary empty states when replaced in the same batch,
+    // and replays idempotently after correction.
+    const revBeforeContentFail = reuseRecovered.body.workspaceRevision;
+    const contentBatchId = randomUUID(),
+      contentM0 = randomUUID(),
+      contentM1 = randomUUID(),
+      emptyTargetId = randomUUID();
+    const contentFail = await callKey(
+      nestedKey.token,
+      `${paul.path}/commands/batch`,
+      {
+        batchId: contentBatchId,
+        commands: [
+          {
+            op: "setText",
+            mutationId: contentM0,
+            itemId: pubSibling,
+            baseVersion: "5",
+            data: { body: "Rolled back when command 1 lacks content" },
+          },
+          {
+            op: "create",
+            mutationId: contentM1,
+            itemId: emptyTargetId,
+            baseVersion: "0",
+            data: { parentId: nestedPub, body: "   " },
+          },
+        ],
+      },
+    );
+    assert.equal(contentFail.status, 422);
+    assert.equal(contentFail.body.code, "content_required");
+    assert.equal(contentFail.body.itemId, emptyTargetId);
+    assert.equal(contentFail.body.commandIndex, 1);
+    assert.equal(contentFail.body.mutationId, contentM1);
+    assert.equal(
+      (await callKey(nestedKey.token, `${paul.path}/items/${pubSibling}`)).body
+        .body,
+      "Glossary v5",
+    );
+    assert.equal(
+      (
+        await db.query(
+          "SELECT 1 FROM mutation_receipts WHERE mutation_id = ANY($1::uuid[])",
+          [[contentBatchId, contentM0, contentM1]],
+        )
+      ).rowCount,
+      0,
+    );
+    assert.equal(
+      (await callKey(nestedKey.token, `${paul.path}/snapshot`)).body.revision,
+      revBeforeContentFail,
+    );
+
+    // Temporary mid-batch content clear (clearing text in command 0 and setting taskStatus in command 1) succeeds!
+    const correctedContentPayload = {
+      batchId: contentBatchId,
+      commands: [
+        {
+          op: "setText",
+          mutationId: contentM0,
+          itemId: pubSibling,
+          baseVersion: "5",
+          data: { body: "" },
+        },
+        {
+          op: "setFields",
+          mutationId: randomUUID(),
+          itemId: pubSibling,
+          baseVersion: "6",
+          data: { taskStatus: "open" as const },
+        },
+        {
+          op: "setText",
+          mutationId: randomUUID(),
+          itemId: pubSibling,
+          baseVersion: "7",
+          data: { body: "Glossary v8" },
+        },
+        {
+          op: "create",
+          mutationId: contentM1,
+          itemId: emptyTargetId,
+          baseVersion: "0",
+          data: { parentId: nestedPub, body: "Non-empty child" },
+        },
+      ],
+    };
+    const contentFixed = await callKey(
+      nestedKey.token,
+      `${paul.path}/commands/batch`,
+      correctedContentPayload,
+    );
+    assert.equal(contentFixed.status, 200);
+    assert.equal(
+      BigInt(contentFixed.body.workspaceRevision),
+      BigInt(revBeforeContentFail) + 1n,
+    );
+    const contentReplay = await callKey(
+      nestedKey.token,
+      `${paul.path}/commands/batch`,
+      correctedContentPayload,
+    );
+    assert.deepEqual(contentReplay.body, contentFixed.body);
+
     // 6. Legacy pre-007 command receipt hash compatibility for setSort with reset array.
     await paul.call(`${paul.path}/commands`, {
       op: "setSort",
       mutationId: randomUUID(),
       itemId: pubSibling,
-      baseVersion: "3",
+      baseVersion: "8",
       data: { mode: "name" },
     });
     const sortMutId = randomUUID();
@@ -1864,7 +2064,7 @@ test("review regressions: concurrent session revocation, credential-version race
       baseVersion: "1",
       data: {
         mode: "created" as const,
-        reset: [{ id: pubSibling, version: "4" }],
+        reset: [{ id: pubSibling, version: "9" }],
       },
     };
     const sortAck = await paul.call(`${paul.path}/commands`, sortCommand);
@@ -1944,4 +2144,273 @@ test("review regressions: concurrent session revocation, credential-version race
     assert.equal((await callKey(firstRotate.token, "/me")).status, 401);
     assert.equal((await callKey(recoveredRotate.token, "/me")).status, 200);
   }
+});
+
+test("viewer subtree key metadata hides archived or ancestor-hidden root labels and cms_s1_ tokens protect cross-version transitions", async (t) => {
+  const { db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const viewer = await client("viewer");
+  const w = paul.w;
+
+  // Grant viewer access on paul's workspace to viewer account.
+  await paul.call(
+    `${paul.path}/members/${viewer.actor}`,
+    { role: "viewer" },
+    200,
+    "PUT",
+  );
+
+  const parentSection = randomUUID(),
+    textBranch = randomUUID(),
+    fileBranch = randomUUID();
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: parentSection,
+        baseVersion: "0",
+        data: { parentId: null, body: "Confidential Roadmap Parent" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: textBranch,
+        baseVersion: "0",
+        data: { parentId: parentSection, body: "Secret Acquisition Plan" },
+      },
+    ],
+  });
+
+  // Create an attachment-only root item under parentSection.
+  const fileForm = new FormData();
+  fileForm.set("mutationId", randomUUID());
+  fileForm.set("baseVersion", "0");
+  fileForm.set("parentId", parentSection);
+  fileForm.set("file", new Blob(["Attachment bytes"]), "secret-spec.txt");
+  await paul.call(`${paul.path}/items/${fileBranch}/attachments`, fileForm);
+
+  // Viewer creates subtree read keys for textBranch, fileBranch, plus a revoked subtree key and a workspace-wide key.
+  const viewerTextKey = await viewer.call(
+    "/api-keys",
+    {
+      name: "Viewer Text Subtree",
+      scope: "read",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      rootItemId: textBranch,
+      currentPassword: password,
+    },
+    201,
+  );
+  const viewerFileKey = await viewer.call(
+    "/api-keys",
+    {
+      name: "Viewer File Subtree",
+      scope: "read",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      rootItemId: fileBranch,
+      currentPassword: password,
+    },
+    201,
+  );
+  const viewerRevokedSubtreeKey = await viewer.call(
+    "/api-keys",
+    {
+      name: "Viewer Revoked Subtree",
+      scope: "read",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      rootItemId: textBranch,
+      currentPassword: password,
+    },
+    201,
+  );
+  await viewer.call(
+    `/api-keys/${viewerRevokedSubtreeKey.key.id}`,
+    undefined,
+    200,
+    "DELETE",
+  );
+  const viewerWorkspaceKey = await viewer.call(
+    "/api-keys",
+    {
+      name: "Viewer Workspace Wide",
+      scope: "read",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      currentPassword: password,
+    },
+    201,
+  );
+
+  // Cross-version token format guarantee:
+  // - Workspace-wide credentials use cms_k1_... (accepted by pre-007 WORKSPACE_API_KEY_PATTERN)
+  // - Subtree credentials use cms_s1_... (rejected by pre-007 WORKSPACE_API_KEY_PATTERN so old releases never widen scope!)
+  assert.equal(WORKSPACE_API_KEY_PATTERN.test(viewerWorkspaceKey.token), true);
+  assert.equal(SUBTREE_API_KEY_PATTERN.test(viewerWorkspaceKey.token), false);
+  assert.equal(SUBTREE_API_KEY_PATTERN.test(viewerTextKey.token), true);
+  assert.equal(WORKSPACE_API_KEY_PATTERN.test(viewerTextKey.token), false);
+  assert.equal(SUBTREE_API_KEY_PATTERN.test(viewerFileKey.token), true);
+
+  // Pre-007 release authenticateApiKey gated on WORKSPACE_API_KEY_PATTERN: rejects cms_s1_ while accepting cms_k1_.
+  const pre007Authenticate = async (tok: string) =>
+    WORKSPACE_API_KEY_PATTERN.test(tok)
+      ? authenticateApiKey(db, tok)
+      : undefined;
+  assert.equal(await pre007Authenticate(viewerTextKey.token), undefined);
+  assert.ok(await pre007Authenticate(viewerWorkspaceKey.token));
+
+  // Rotation preserves cms_s1_ on subtree keys and cms_k1_ on workspace keys.
+  const rotatedSubtree = await viewer.call(
+    `/api-keys/${viewerTextKey.key.id}/rotate`,
+    { currentPassword: password },
+    201,
+  );
+  assert.equal(SUBTREE_API_KEY_PATTERN.test(rotatedSubtree.token), true);
+  assert.equal(rotatedSubtree.key.rootItemId, textBranch);
+  const rotatedWorkspace = await viewer.call(
+    `/api-keys/${viewerWorkspaceKey.key.id}/rotate`,
+    { currentPassword: password },
+    201,
+  );
+  assert.equal(WORKSPACE_API_KEY_PATTERN.test(rotatedWorkspace.token), true);
+  assert.equal(rotatedWorkspace.key.rootItemId, null);
+
+  // While active, viewer sees labels on text, attachment-only, and revoked subtree keys.
+  const labelsById = async () => {
+    const list = (await viewer.call("/api-keys")) as {
+      id: string;
+      rootItemLabel: string | null;
+      workspaces: { id: string }[];
+    }[];
+    return new Map(list.map((k) => [k.id, k]));
+  };
+  const initialMap = await labelsById();
+  assert.equal(
+    initialMap.get(rotatedSubtree.key.id)?.rootItemLabel,
+    "Secret Acquisition Plan",
+  );
+  assert.equal(
+    initialMap.get(viewerFileKey.key.id)?.rootItemLabel,
+    "secret-spec.txt",
+  );
+  assert.equal(
+    initialMap.get(viewerRevokedSubtreeKey.key.id)?.rootItemLabel,
+    "Secret Acquisition Plan",
+  );
+
+  // 1) Owner directly archives textBranch and fileBranch (and edits archived text before archiving):
+  // viewer's GET /api-keys omits rootItemLabel on active, attachment-only, and revoked keys!
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: textBranch,
+    baseVersion: "1",
+    data: { archived: true },
+  });
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: fileBranch,
+    baseVersion: "1",
+    data: { archived: true },
+  });
+  const afterDirectArchive = await labelsById();
+  assert.equal(
+    afterDirectArchive.get(rotatedSubtree.key.id)?.rootItemLabel,
+    null,
+  );
+  assert.equal(
+    afterDirectArchive.get(viewerFileKey.key.id)?.rootItemLabel,
+    null,
+  );
+  assert.equal(
+    afterDirectArchive.get(viewerRevokedSubtreeKey.key.id)?.rootItemLabel,
+    null,
+  );
+
+  // 2) Unarchiving restores labels immediately.
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: textBranch,
+    baseVersion: "2",
+    data: { archived: false },
+  });
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: fileBranch,
+    baseVersion: "2",
+    data: { archived: false },
+  });
+  const afterRestore1 = await labelsById();
+  assert.equal(
+    afterRestore1.get(rotatedSubtree.key.id)?.rootItemLabel,
+    "Secret Acquisition Plan",
+  );
+  assert.equal(
+    afterRestore1.get(viewerFileKey.key.id)?.rootItemLabel,
+    "secret-spec.txt",
+  );
+
+  // 3) Owner archives ancestor parentSection: inherited archive hides all descendant labels (text, file-only, and revoked)!
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: parentSection,
+    baseVersion: "1",
+    data: { archived: true },
+  });
+  const afterAncestorArchive = await labelsById();
+  assert.equal(
+    afterAncestorArchive.get(rotatedSubtree.key.id)?.rootItemLabel,
+    null,
+  );
+  assert.equal(
+    afterAncestorArchive.get(viewerFileKey.key.id)?.rootItemLabel,
+    null,
+  );
+  assert.equal(
+    afterAncestorArchive.get(viewerRevokedSubtreeKey.key.id)?.rootItemLabel,
+    null,
+  );
+
+  // 4) Unarchiving ancestor restores labels again.
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: parentSection,
+    baseVersion: "2",
+    data: { archived: false },
+  });
+  const afterAncestorRestore = await labelsById();
+  assert.equal(
+    afterAncestorRestore.get(rotatedSubtree.key.id)?.rootItemLabel,
+    "Secret Acquisition Plan",
+  );
+  assert.equal(
+    afterAncestorRestore.get(viewerFileKey.key.id)?.rootItemLabel,
+    "secret-spec.txt",
+  );
+
+  // 5) Removing viewer's workspace membership continues to redact workspace list and rootItemLabel.
+  await paul.call(
+    `${paul.path}/members/${viewer.actor}`,
+    undefined,
+    200,
+    "DELETE",
+  );
+  const afterMembershipLoss = await labelsById();
+  assert.equal(
+    afterMembershipLoss.get(rotatedSubtree.key.id)?.rootItemLabel,
+    null,
+  );
+  assert.deepEqual(
+    afterMembershipLoss.get(rotatedSubtree.key.id)?.workspaces,
+    [],
+  );
 });

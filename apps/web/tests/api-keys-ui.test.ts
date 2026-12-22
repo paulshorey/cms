@@ -118,7 +118,7 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   const firstToken = await dialog
     .getByLabel("API key for Blog Agent")
     .inputValue();
-  assert.match(firstToken, /^cms_k1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+  assert.match(firstToken, /^cms_s1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
   await dialog.getByText(/Subtree: Blog/).waitFor();
   assert.equal(
     await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
@@ -159,6 +159,7 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   const rotatedToken = await dialog
     .getByLabel("API key for Blog Agent")
     .inputValue();
+  assert.match(rotatedToken, /^cms_s1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
   assert.notEqual(rotatedToken, firstToken);
   assert.equal(
     (
@@ -172,6 +173,88 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
     (
       await fetch(`${origin}/api/v1/me`, {
         headers: { Authorization: `Bearer ${rotatedToken}` },
+      })
+    ).status,
+    200,
+  );
+
+  // Interrupted rotation recovery: let server commit rotation (revoking rotatedToken and issuing
+  // an unseen replacement), drop the rotation HTTP response, and fail the immediate GET /api-keys refresh.
+  let lostReplacementToken = "";
+  let failNextKeyList = true;
+  await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    const committed = await route.fetch();
+    assert.equal(committed.status(), 201);
+    lostReplacementToken = ((await committed.json()) as { token: string })
+      .token;
+    await route.abort("connectionreset");
+  });
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failNextKeyList && route.request().method() === "GET") {
+      failNextKeyList = false;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await dialog
+    .getByLabel("Confirm password to rotate Blog Agent")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+
+  await dialog
+    .getByText(
+      /rotation response was interrupted and active keys couldn’t be reloaded/i,
+    )
+    .waitFor();
+  assert.equal(
+    await dialog.getByText(/Copy this API key now/).count(),
+    0,
+    "revoked token banner must be cleared when rotation outcome is ambiguous",
+  );
+  assert.ok(lostReplacementToken);
+
+  // Restore connectivity, click Reload keys, identify the active replacement, and rotate it into finalToken.
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog.getByText("Revoked or expired keys (2)").waitFor();
+  assert.equal(
+    await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    true,
+  );
+
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await dialog
+    .getByLabel("Confirm password to rotate Blog Agent")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog.getByText(/Copy this API key now/).waitFor();
+  const finalToken = await dialog
+    .getByLabel("API key for Blog Agent")
+    .inputValue();
+  assert.match(finalToken, /^cms_s1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+  for (const oldTok of [firstToken, rotatedToken, lostReplacementToken]) {
+    assert.equal(
+      (
+        await fetch(`${origin}/api/v1/me`, {
+          headers: { Authorization: `Bearer ${oldTok}` },
+        })
+      ).status,
+      401,
+    );
+  }
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${finalToken}` },
       })
     ).status,
     200,
@@ -222,7 +305,7 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   assert.equal(
     (
       await fetch(`${origin}/api/v1/me`, {
-        headers: { Authorization: `Bearer ${rotatedToken}` },
+        headers: { Authorization: `Bearer ${finalToken}` },
       })
     ).status,
     401,

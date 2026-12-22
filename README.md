@@ -53,7 +53,7 @@ Use **Backup & restore** in the header to select one workspace. Use **Backup** o
 
 ## API keys and account security
 
-- Use **API keys** in the workspace header (with password confirmation) to mint or rotate scoped Bearer tokens (`cms_k1_...`) with `read` or `write` permission, workspace or single-branch subtree allowlists (`rootItemId`), client IP usage tracking, and optional expiration for AI agents and website backends.
+- Use **API keys** in the workspace header (with password confirmation) to mint or rotate scoped Bearer tokens (`cms_k1_...` for workspace scope, `cms_s1_...` for single-branch `rootItemId` subtree scope) with `read` or `write` permission, client IP usage tracking, and optional expiration for AI agents and website backends.
 - Use **Account** in the workspace header to change your password (with an option to revoke active API keys) and view or sign out active browser sessions on other devices.
 - See [API](docs/api.md#api-keys-subtrees-batch-commands-and-archived-recovery) for `Authorization: Bearer` usage, `ETag` / `304` caching, `?root={itemId}` subtree snapshots, atomic multi-item writes (`POST W/commands/batch`), and archived-item discovery/recovery (`GET W/archived`).
 
