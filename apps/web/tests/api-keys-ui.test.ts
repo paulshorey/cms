@@ -746,3 +746,185 @@ test("API keys & Account UI preserve freshly minted plaintext tokens against out
     "",
   );
 });
+
+test("Account & security modal keeps session management usable across delayed loads, supplementary key-load failures, initial session errors, and post-revocation reload failures", async (t) => {
+  const { origin, password } = await fixture(t);
+
+  const browser = await chromium.launch();
+  const ctx1 = await browser.newContext();
+  ctx1.setDefaultTimeout(10000);
+  const p1 = await ctx1.newPage();
+  const ctx2 = await browser.newContext();
+  ctx2.setDefaultTimeout(10000);
+  const p2 = await ctx2.newPage();
+  const ctx3 = await browser.newContext();
+  ctx3.setDefaultTimeout(10000);
+  const p3 = await ctx3.newPage();
+  const errors: string[] = [];
+  for (const page of [p1, p2, p3])
+    page.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  // Sign in viewer on three separate browser contexts (3 active sessions).
+  for (const page of [p1, p2, p3]) {
+    await page.setViewportSize({ width: 390, height: 840 });
+    await page.goto(origin + "/login");
+    await page.getByLabel("Username").fill("viewer");
+    await page.getByLabel("Password").fill(password);
+    await click(page, "Sign in");
+    await load(page);
+  }
+
+  // --- 1. Delay initial GET /sessions, submit an invalid password before it finishes, and verify sessions still load cleanly! ---
+  let releaseFirstSessions!: () => void;
+  let markFirstSessionsStarted!: () => void;
+  const firstSessionsStarted = new Promise<void>((r) => {
+    markFirstSessionsStarted = r;
+  });
+  const firstSessionsGate = new Promise<void>((r) => {
+    releaseFirstSessions = r;
+  });
+  let sessionGets = 0;
+
+  await p1.route("**/api/v1/sessions", async (route) => {
+    if (route.request().method() === "GET") {
+      sessionGets += 1;
+      if (sessionGets === 1) {
+        markFirstSessionsStarted();
+        await firstSessionsGate;
+      }
+    }
+    await route.continue();
+  });
+
+  await click(p1, "Account");
+  const accDialog = p1.getByRole("dialog", { name: "Account & security" });
+  await firstSessionsStarted;
+  await accDialog.getByText("Loading active sessions…").waitFor();
+
+  // Submit wrong password while initial GET /sessions is still pending!
+  await accDialog.getByLabel("Current password").fill("wrong-while-loading");
+  await accDialog
+    .getByLabel("New password", { exact: true })
+    .fill("valid new pass 2027");
+  await accDialog
+    .getByLabel("Confirm new password")
+    .fill("valid new pass 2027");
+  await accDialog
+    .getByRole("button", { name: "Update password", exact: true })
+    .click();
+  releaseFirstSessions();
+
+  await accDialog.getByText("Enter your current password correctly.").waitFor();
+  await accDialog.getByText("Active sessions (3)").waitFor();
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await p1.unroute("**/api/v1/sessions");
+
+  // --- 2. Fail supplementary GET /api-keys while allowing GET /sessions to succeed -> session list & actions work normally! ---
+  await p1.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await click(p1, "Account");
+  await accDialog.getByText("Active sessions (3)").waitFor();
+  assert.equal(
+    await accDialog
+      .getByRole("button", { name: "Sign out session", exact: true })
+      .count(),
+    2,
+  );
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await p1.unroute("**/api/v1/api-keys");
+
+  // --- 3. Fail initial GET /sessions, verify non-loading error state + Reload sessions recovery, then revoke one session ---
+  let failSessionsOnce = true;
+  await p1.route("**/api/v1/sessions", async (route) => {
+    if (failSessionsOnce && route.request().method() === "GET") {
+      failSessionsOnce = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await click(p1, "Account");
+  await accDialog
+    .getByText(/Active sessions couldn’t be loaded\. Use Reload sessions/i)
+    .waitFor();
+  assert.equal(
+    await accDialog.getByText("Loading active sessions…").count(),
+    0,
+  );
+
+  await accDialog
+    .getByRole("button", { name: "Reload sessions", exact: true })
+    .click();
+  await accDialog.getByText("Active sessions (3)").waitFor();
+  await p1.unroute("**/api/v1/sessions");
+
+  // Revoke one session normally -> shrinks from 3 to 2!
+  await accDialog
+    .getByRole("button", { name: "Sign out session", exact: true })
+    .first()
+    .click();
+  await accDialog.getByText("Active sessions (2)").waitFor();
+
+  // --- 4. Revoke the remaining other session while failing the follow-up GET /sessions refresh ->
+  // must NOT display the unverified pre-revocation list as current; Reload sessions restores Active sessions (1)! ---
+  let failPostRevokeRefresh = true;
+  await p1.route("**/api/v1/sessions", async (route) => {
+    if (failPostRevokeRefresh && route.request().method() === "GET") {
+      failPostRevokeRefresh = false;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+
+  await accDialog
+    .getByRole("button", { name: "Sign out session", exact: true })
+    .first()
+    .click();
+  await accDialog.getByText("Signed out that browser session.").waitFor();
+  await accDialog
+    .getByText(
+      /Couldn’t reload active sessions—click Reload sessions to verify the updated list\./,
+    )
+    .waitFor();
+  assert.equal(
+    await accDialog.getByText("Active sessions (2)").count(),
+    0,
+    "failed post-revocation refresh must not leave the unverified pre-revocation session list displayed as current",
+  );
+  assert.equal(
+    await accDialog
+      .getByRole("button", { name: "Sign out session", exact: true })
+      .count(),
+    0,
+  );
+
+  await p1.unroute("**/api/v1/sessions");
+  await accDialog
+    .getByRole("button", { name: "Reload sessions", exact: true })
+    .click();
+  await accDialog.getByText("Active sessions (1)").waitFor();
+  await accDialog.getByText("This browser").waitFor();
+  assert.equal(
+    await accDialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    true,
+  );
+});

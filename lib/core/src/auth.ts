@@ -292,14 +292,14 @@ export async function resetPasswordWithCode(
   const newHash = await hashPassword();
   return transaction(pool, async (db) => {
     // The credential_version check makes concurrent redemption and older requests single-use.
-    const { rows } = await db.query<{ id: string }>(
+    const { rows } = await db.query<{ id: string; auth_subject: string }>(
       `UPDATE accounts a
        SET password_hash = $3,
            credential_version = a.credential_version + 1,
            session_version = a.session_version + 1
        FROM password_resets r
        WHERE ${activeRequest}
-       RETURNING a.id`,
+       RETURNING a.id, a.auth_subject`,
       [requestId, digest, newHash],
     );
     const account = rows[0];
@@ -311,6 +311,15 @@ export async function resetPasswordWithCode(
       await db.query("DELETE FROM session WHERE sess->>'accountId' = $1", [
         account.id,
       ]);
+      // Detach pre-reset account failures so the recovered owner can sign in
+      // immediately with the new password while preserving per-IP attempt rows
+      // for independent IP-wide spray protection.
+      await db.query(
+        `UPDATE login_attempts
+         SET subject_lower = ''
+         WHERE subject_lower = left('acct:' || lower($1), 128)`,
+        [account.auth_subject],
+      );
       if (options.revokeApiKeys) await revokeActiveKeysInTx(db, account.id);
     }
     return Boolean(account);

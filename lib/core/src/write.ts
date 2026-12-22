@@ -729,14 +729,23 @@ export async function mutateBatch(
         pool,
         async (db) => {
           await access(db, actor, w, "editor");
-          return failure.includeArchived
-            ? detail(db, w, failure.itemId, {
+          if (failure.includeArchived) {
+            return detail(db, w, failure.itemId, {
+              rootItemId: options.rootItemId,
+              includeArchived: true,
+            });
+          }
+          return detail(db, w, failure.itemId, {
+            rootItemId: options.rootItemId,
+          }).catch((activeErr) => {
+            if (activeErr instanceof Fault && activeErr.status === 404) {
+              return detail(db, w, failure.itemId, {
                 rootItemId: options.rootItemId,
                 includeArchived: true,
-              })
-            : detail(db, w, failure.itemId, {
-                rootItemId: options.rootItemId,
               });
+            }
+            throw activeErr;
+          });
         },
         true,
       ).catch((readErr) => {

@@ -62,12 +62,16 @@ export function AccountModal({
   close: () => void;
 }) {
   const [sessions, setSessions] = useState<SessionSummary[]>();
+  const [sessionsState, setSessionsState] = useState<
+    "loading" | "ready" | "error"
+  >("loading");
   const [activeKeyCount, setActiveKeyCount] = useState<number>();
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [revokeApiKeys, setRevokeApiKeys] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const refreshGen = useRef(0);
@@ -79,21 +83,44 @@ export function AccountModal({
     [],
   );
 
-  async function refresh() {
+  async function refresh(clearError = true): Promise<boolean> {
     const gen = ++refreshGen.current;
-    try {
-      const [loadedSessions, loadedKeys] = await Promise.all([
-        request<SessionSummary[]>("/sessions", me.accountId),
-        request<ApiKeySummary[]>("/api-keys", me.accountId),
-      ]);
-      if (gen !== refreshGen.current) return;
-      setSessions(loadedSessions);
-      setActiveKeyCount(loadedKeys.filter(isKeyActive).length);
-    } catch {
-      if (gen !== refreshGen.current) return;
+    setSessionsState((prev) => (prev === "ready" ? prev : "loading"));
+    const [sessionsRes, keysRes] = await Promise.allSettled([
+      request<SessionSummary[]>("/sessions", me.accountId),
+      request<ApiKeySummary[]>("/api-keys", me.accountId),
+    ]);
+    if (gen !== refreshGen.current) return false;
+
+    if (keysRes.status === "fulfilled") {
+      setActiveKeyCount(keysRes.value.filter(isKeyActive).length);
+    } else {
+      setActiveKeyCount(undefined);
+    }
+
+    if (sessionsRes.status === "fulfilled") {
+      setSessions(sessionsRes.value);
+      setSessionsState("ready");
+      if (clearError) setError("");
+      return true;
+    }
+
+    setSessionsState("error");
+    if (clearError) {
       setError(
         "Couldn’t load active sessions. Check your connection and try again.",
       );
+    }
+    return false;
+  }
+
+  async function reloadSessions() {
+    if (busy || reloading) return;
+    setReloading(true);
+    try {
+      await refresh(true);
+    } finally {
+      setReloading(false);
     }
   }
 
@@ -126,6 +153,7 @@ export function AccountModal({
     setNewPassword("");
     setConfirmPassword("");
     refreshGen.current += 1;
+    setReloading(false);
     setBusy(true);
     setError("");
     setStatus("");
@@ -152,9 +180,19 @@ export function AccountModal({
         );
       }
       setStatus(parts.join(" "));
-      await refresh();
+      const refreshed = await refresh(false);
+      if (!refreshed) {
+        setSessions(undefined);
+        setSessionsState("error");
+        setError(
+          "Couldn’t reload active sessions—click Reload sessions to verify the updated list.",
+        );
+      }
     } catch (e) {
       setError(accountError(e));
+      if (sessions === undefined) {
+        await refresh(false);
+      }
     } finally {
       setBusy(false);
     }
@@ -163,6 +201,7 @@ export function AccountModal({
   async function revokeOne(session: SessionSummary) {
     if (busy) return;
     refreshGen.current += 1;
+    setReloading(false);
     setBusy(true);
     setError("");
     setStatus("");
@@ -175,9 +214,19 @@ export function AccountModal({
         "DELETE",
       );
       setStatus("Signed out that browser session.");
-      await refresh();
+      const refreshed = await refresh(false);
+      if (!refreshed) {
+        setSessions(undefined);
+        setSessionsState("error");
+        setError(
+          "Couldn’t reload active sessions—click Reload sessions to verify the updated list.",
+        );
+      }
     } catch (e) {
       setError(accountError(e));
+      if (sessions === undefined) {
+        await refresh(false);
+      }
     } finally {
       setBusy(false);
     }
@@ -192,6 +241,7 @@ export function AccountModal({
     )
       return;
     refreshGen.current += 1;
+    setReloading(false);
     setBusy(true);
     setError("");
     setStatus("");
@@ -206,9 +256,19 @@ export function AccountModal({
           ? `Signed out ${result.revokedCount} other browser session${result.revokedCount === 1 ? "" : "s"}.`
           : "No other active browser sessions were found.",
       );
-      await refresh();
+      const refreshed = await refresh(false);
+      if (!refreshed) {
+        setSessions(undefined);
+        setSessionsState("error");
+        setError(
+          "Couldn’t reload active sessions—click Reload sessions to verify the updated list.",
+        );
+      }
     } catch (e) {
       setError(accountError(e));
+      if (sessions === undefined) {
+        await refresh(false);
+      }
     } finally {
       setBusy(false);
     }
@@ -296,6 +356,13 @@ export function AccountModal({
 
       <div className="line">
         <h2>Active sessions{sessions ? ` (${sessions.length})` : ""}</h2>
+        <button
+          type="button"
+          disabled={busy || reloading}
+          onClick={() => void reloadSessions()}
+        >
+          Reload sessions
+        </button>
         {otherSessions.length > 0 && (
           <button
             type="button"
@@ -308,7 +375,14 @@ export function AccountModal({
       </div>
 
       {sessions === undefined ? (
-        <p>Loading active sessions…</p>
+        sessionsState === "error" ? (
+          <p>
+            Active sessions couldn’t be loaded. Use Reload sessions to try
+            again.
+          </p>
+        ) : (
+          <p>Loading active sessions…</p>
+        )
       ) : sessions.length === 0 ? (
         <p>No active sessions.</p>
       ) : (

@@ -4705,3 +4705,533 @@ test("pre-007 legacy sessions past their original cookie deadline fail on their 
   assert.equal(badFieldErr.commandIndex, 1);
   assert.equal(badFieldErr.mutationId, badDateMut);
 });
+
+test("verified SMS password reset retires account-specific login throttles across pair and rotating IPs while preserving IP-wide spray limits and rejecting invalid or replayed reset codes", async (t) => {
+  const smsMessages: string[] = [];
+  const { origin, db, password, drainPasswordResets } = await fixture(t, {
+    secure: true,
+    trustProxyHops: 1,
+    passwordReset: {
+      readConfig: () => sampleSmsConfig,
+      send: async (msg) => {
+        smsMessages.push(msg);
+      },
+    },
+  });
+
+  const postLogin = async (username: string, pass: string, ip: string) => {
+    const res = await fetch(origin + "/api/v1/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-For": ip,
+      },
+      body: JSON.stringify({ username, password: pass }),
+    });
+    return {
+      status: res.status,
+      cookie: res.headers.get("set-cookie")?.split(";")[0] ?? "",
+      body: await res.json(),
+    };
+  };
+
+  const requestResetCode = async (username: string) => {
+    const beforeLen = smsMessages.length;
+    const reqRes = await fetch(origin + "/api/v1/password-reset/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({ username }),
+    });
+    assert.equal(reqRes.status, 200);
+    const { requestId } = (await reqRes.json()) as { requestId: string };
+    await drainPasswordResets();
+    assert.equal(smsMessages.length, beforeLen + 1);
+    const code = /^Code: ([0-9a-f]{32})$/m.exec(smsMessages[beforeLen])![1];
+    return { requestId, code };
+  };
+
+  // --- 1. Reach per-account+IP threshold (5 failures), verify invalid/expired codes CANNOT clear throttle, then complete valid reset and sign in immediately! ---
+  const ownerIp = "198.51.100.40";
+  for (let i = 0; i < LOGIN_SUBJECT_IP_LIMIT; i++) {
+    const r = await postLogin("paul", "wrong-pass-" + i, ownerIp);
+    assert.equal(r.status, 401);
+  }
+  assert.equal((await postLogin("paul", password, ownerIp)).status, 429);
+
+  const reset1 = await requestResetCode("paul");
+
+  // Invalid reset code must NOT clear login_attempts!
+  const invalidReset = await fetch(origin + "/api/v1/password-reset/complete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CMS": "1" },
+    body: JSON.stringify({
+      requestId: reset1.requestId,
+      code: "0".repeat(32),
+      password: "should-not-apply-2027",
+    }),
+  });
+  assert.equal(invalidReset.status, 422);
+  assert.equal((await postLogin("paul", password, ownerIp)).status, 429);
+
+  // Expired reset request must NOT clear login_attempts!
+  const expiredReqId = randomUUID(),
+    expiredCode = "f".repeat(32);
+  await db.query(
+    `INSERT INTO password_resets(request_id, account_id, credential_version, code_hash, requested_at)
+     SELECT $1, id, credential_version, encode(sha256($2::bytea), 'hex'), now() - interval '31 minutes'
+     FROM accounts WHERE lower(auth_subject) = 'paul'`,
+    [expiredReqId, expiredCode],
+  );
+  const expiredAttempt = await fetch(
+    origin + "/api/v1/password-reset/complete",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({
+        requestId: expiredReqId,
+        code: expiredCode,
+        password: "expired-should-fail-2027",
+      }),
+    },
+  );
+  assert.equal(expiredAttempt.status, 422);
+  assert.equal((await postLogin("paul", password, ownerIp)).status, 429);
+
+  // Valid password reset succeeds -> paul can sign in IMMEDIATELY from ownerIp with newPass1!
+  const newPass1 = "recovered-paul-pass-1!";
+  const okReset1 = await fetch(origin + "/api/v1/password-reset/complete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CMS": "1" },
+    body: JSON.stringify({
+      requestId: reset1.requestId,
+      code: reset1.code,
+      password: newPass1,
+    }),
+  });
+  assert.equal(okReset1.status, 200);
+
+  const loginAfterReset1 = await postLogin("paul", newPass1, ownerIp);
+  assert.equal(loginAfterReset1.status, 200);
+
+  // Replaying the same reset request after a lost response returns 422 without disturbing newPass1 or the new session!
+  const replayedReset1 = await fetch(
+    origin + "/api/v1/password-reset/complete",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({
+        requestId: reset1.requestId,
+        code: reset1.code,
+        password: "replay-must-not-overwrite!",
+      }),
+    },
+  );
+  assert.equal(replayedReset1.status, 422);
+  assert.equal(
+    (
+      await fetch(origin + "/api/v1/me", {
+        headers: {
+          cookie: loginAfterReset1.cookie,
+          "X-Forwarded-Proto": "https",
+        },
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await postLogin("paul", newPass1, ownerIp)).status, 200);
+
+  // --- 2. Reach account-wide threshold (20 across rotating IPs) AND IP-wide spray threshold (25 on sprayIp), then reset ---
+  // Age the earlier password_resets row past 5 minutes so we can request a second reset for paul.
+  await db.query(
+    "UPDATE password_resets SET requested_at = now() - interval '10 minutes'",
+  );
+
+  // First let sprayIp accumulate 25 failures over the 15-minute PostgreSQL window while staying below
+  // /login's 12/min process-local burst limiter (17 earlier failures 5 min ago, including 4 against acct:paul,
+  // plus 8 live HTTP failures = 25, leaving 3 headroom under 12/min for the post-reset checks),
+  // so ONLY PostgreSQL's LOGIN_IP_GLOBAL_LIMIT (25) blocks sprayIp!
+  const sprayIp = "203.0.113.250";
+  for (let i = 0; i < 4; i++) {
+    await db.query(
+      "INSERT INTO login_attempts(subject_lower, ip, attempted_at) VALUES('acct:paul', $1, now() - interval '5 minutes')",
+      [sprayIp],
+    );
+  }
+  for (let i = 0; i < 13; i++) {
+    await db.query(
+      "INSERT INTO login_attempts(subject_lower, ip, attempted_at) VALUES($1, $2, now() - interval '5 minutes')",
+      [`acct:earlier_spray_${i}`, sprayIp],
+    );
+  }
+  for (let i = 0; i < LOGIN_IP_GLOBAL_LIMIT - 17; i++) {
+    assert.equal(
+      (await postLogin(`nonexistent_${i}`, "spray-other-" + i, sprayIp)).status,
+      401,
+    );
+  }
+  assert.equal(
+    (await postLogin("other", password, sprayIp)).status,
+    429,
+    "sprayIp must be throttled at the 25-attempt IP-wide ceiling",
+  );
+
+  // Add 16 more failures against paul from 4 rotating botnet IPs (4 + 16 = 20 = LOGIN_SUBJECT_GLOBAL_LIMIT).
+  for (let bot = 1; bot <= 4; bot++) {
+    for (let j = 0; j < 4; j++) {
+      assert.equal(
+        (await postLogin("paul", `bot-${bot}-${j}`, `198.51.100.${100 + bot}`))
+          .status,
+        401,
+      );
+    }
+  }
+  // Clean device IP is now blocked from signing into paul due to the 20-attempt account-wide cap!
+  const cleanDeviceIp = "198.51.100.77";
+  assert.equal((await postLogin("paul", newPass1, cleanDeviceIp)).status, 429);
+
+  // Complete a second verified SMS reset for paul -> cleanDeviceIp signs in immediately, while sprayIp stays IP-throttled!
+  const reset2 = await requestResetCode("paul");
+  const newPass2 = "recovered-paul-pass-2!";
+  const okReset2 = await fetch(origin + "/api/v1/password-reset/complete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CMS": "1" },
+    body: JSON.stringify({
+      requestId: reset2.requestId,
+      code: reset2.code,
+      password: newPass2,
+    }),
+  });
+  assert.equal(okReset2.status, 200);
+
+  assert.equal(
+    (await postLogin("paul", newPass2, cleanDeviceIp)).status,
+    200,
+    "account-wide lockout must be cleared immediately by verified password reset",
+  );
+  assert.equal(
+    (await postLogin("other", password, sprayIp)).status,
+    429,
+    "resetting paul's password must NOT reset independent IP-wide spray protection on sprayIp",
+  );
+  assert.equal(
+    (await postLogin("paul", newPass2, sprayIp)).status,
+    429,
+    "sprayIp remains subject to its 25-attempt IP-wide cooldown",
+  );
+});
+
+test("batch stale_version conflict recovery returns committed archived or ancestor-hidden detail when an earlier command in the failed batch unarchived the item or its parent", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const w = paul.w;
+
+  const subRoot = randomUUID(),
+    archivedBranch = randomUUID(),
+    hiddenChild = randomUUID(),
+    outsideRef = randomUUID();
+
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: outsideRef,
+        baseVersion: "0",
+        data: { parentId: null, body: "Outside Subtree Target" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: subRoot,
+        baseVersion: "0",
+        data: { parentId: null, body: "Scoped Root" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: archivedBranch,
+        baseVersion: "0",
+        data: {
+          parentId: subRoot,
+          body: "Branch v1",
+          targetId: outsideRef,
+        },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: hiddenChild,
+        baseVersion: "0",
+        data: {
+          parentId: archivedBranch,
+          body: "Child v1",
+          targetId: outsideRef,
+        },
+      },
+      {
+        op: "setText",
+        mutationId: randomUUID(),
+        itemId: hiddenChild,
+        baseVersion: "1",
+        data: { body: "Child v2 before parent archive" },
+      },
+      {
+        op: "setArchived",
+        mutationId: randomUUID(),
+        itemId: archivedBranch,
+        baseVersion: "1",
+        data: { archived: true },
+      },
+    ],
+  });
+  // Committed state now: archivedBranch is archived at v2 (canUnarchive: true, hiddenByAncestor: false);
+  // hiddenChild is unarchived row at v2 hidden by archivedBranch (archived: false, hiddenByAncestor: true, canUnarchive: false).
+
+  const subWrite = await paul.call(
+    "/api-keys",
+    {
+      name: "Subtree Restore+Edit Writer",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      rootItemId: subRoot,
+      currentPassword: password,
+    },
+    201,
+  );
+  const callSubBatch = async (payload: unknown) => {
+    const res = await fetch(`${origin}/api/v1${paul.path}/commands/batch`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${subWrite.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  const revBefore = (await paul.call(`${paul.path}/snapshot`)).revision;
+  const histBefore = (
+    await db.query<{ n: number }>(
+      "SELECT count(*)::int n FROM item_revisions WHERE workspace_id = $1",
+      [w],
+    )
+  ).rows[0].n;
+  const receiptsBefore = (
+    await db.query<{ n: number }>(
+      "SELECT count(*)::int n FROM mutation_receipts WHERE workspace_id = $1",
+      [w],
+    )
+  ).rows[0].n;
+
+  // --- 1. Unarchive parent in Command 0 + stale child edit in Command 1 (browser session AND subtree write key) ---
+  const bParentChild = randomUUID(),
+    mUnarchParent = randomUUID(),
+    mEditChild = randomUUID();
+  const sessionChildStale = await paul.call(
+    `${paul.path}/commands/batch`,
+    {
+      batchId: bParentChild,
+      commands: [
+        {
+          op: "setArchived",
+          mutationId: mUnarchParent,
+          itemId: archivedBranch,
+          baseVersion: "2",
+          data: { archived: false },
+        },
+        {
+          op: "setText",
+          mutationId: mEditChild,
+          itemId: hiddenChild,
+          baseVersion: "1", // stale! committed is "2"
+          data: { body: "Child atomic restore+edit" },
+        },
+      ],
+    },
+    409,
+  );
+  assert.equal(sessionChildStale.code, "stale_version");
+  assert.equal(sessionChildStale.commandIndex, 1);
+  assert.equal(sessionChildStale.mutationId, mEditChild);
+  assert.ok(sessionChildStale.current);
+  assert.equal(sessionChildStale.current.id, hiddenChild);
+  assert.equal(sessionChildStale.current.version, "2");
+  assert.equal(
+    sessionChildStale.current.body,
+    "Child v2 before parent archive",
+  );
+  assert.equal(sessionChildStale.current.archived, false);
+  assert.equal(sessionChildStale.current.hiddenByAncestor, true);
+  assert.equal(sessionChildStale.current.canUnarchive, false);
+  assert.deepEqual(sessionChildStale.current.outgoing, [outsideRef]);
+
+  const subChildStale = await callSubBatch({
+    batchId: bParentChild,
+    commands: [
+      {
+        op: "setArchived",
+        mutationId: mUnarchParent,
+        itemId: archivedBranch,
+        baseVersion: "2",
+        data: { archived: false },
+      },
+      {
+        op: "setText",
+        mutationId: mEditChild,
+        itemId: hiddenChild,
+        baseVersion: "1",
+        data: { body: "Child atomic restore+edit" },
+      },
+    ],
+  });
+  assert.equal(subChildStale.status, 409);
+  assert.equal(subChildStale.body.code, "stale_version");
+  assert.equal(subChildStale.body.commandIndex, 1);
+  assert.equal(subChildStale.body.mutationId, mEditChild);
+  assert.equal(subChildStale.body.current.version, "2");
+  assert.equal(subChildStale.body.current.hiddenByAncestor, true);
+  assert.deepEqual(
+    subChildStale.body.current.outgoing,
+    [],
+    "subtree write key fallback detail must still filter outside links",
+  );
+
+  // --- 2. Unarchive item in Command 0 + stale edit of THAT SAME item in Command 1 (browser session AND subtree write key) ---
+  const bSameItem = randomUUID(),
+    mUnarchSelf = randomUUID(),
+    mEditSelf = randomUUID();
+  const sessionSelfStale = await paul.call(
+    `${paul.path}/commands/batch`,
+    {
+      batchId: bSameItem,
+      commands: [
+        {
+          op: "setArchived",
+          mutationId: mUnarchSelf,
+          itemId: archivedBranch,
+          baseVersion: "2", // becomes "3" in-tx
+          data: { archived: false },
+        },
+        {
+          op: "setText",
+          mutationId: mEditSelf,
+          itemId: archivedBranch,
+          baseVersion: "2", // stale relative to Command 0's v3!
+          data: { body: "Branch atomic restore+edit" },
+        },
+      ],
+    },
+    409,
+  );
+  assert.equal(sessionSelfStale.code, "stale_version");
+  assert.equal(sessionSelfStale.commandIndex, 1);
+  assert.equal(sessionSelfStale.mutationId, mEditSelf);
+  assert.equal(sessionSelfStale.current.id, archivedBranch);
+  assert.equal(sessionSelfStale.current.version, "2");
+  assert.equal(sessionSelfStale.current.archived, true);
+  assert.equal(sessionSelfStale.current.canUnarchive, true);
+  assert.equal(sessionSelfStale.current.hiddenByAncestor, false);
+  assert.deepEqual(sessionSelfStale.current.outgoing, [outsideRef]);
+
+  const subSelfStale = await callSubBatch({
+    batchId: bSameItem,
+    commands: [
+      {
+        op: "setArchived",
+        mutationId: mUnarchSelf,
+        itemId: archivedBranch,
+        baseVersion: "2",
+        data: { archived: false },
+      },
+      {
+        op: "setText",
+        mutationId: mEditSelf,
+        itemId: archivedBranch,
+        baseVersion: "2",
+        data: { body: "Branch atomic restore+edit" },
+      },
+    ],
+  });
+  assert.equal(subSelfStale.status, 409);
+  assert.equal(subSelfStale.body.current.version, "2");
+  assert.equal(subSelfStale.body.current.archived, true);
+  assert.equal(subSelfStale.body.current.canUnarchive, true);
+  assert.deepEqual(subSelfStale.body.current.outgoing, []);
+
+  // Confirm archived state, item versions, workspace revision, history rows, and receipts are completely untouched!
+  const archCheck = await paul.call(
+    `${paul.path}/items/${archivedBranch}?includeArchived=true`,
+  );
+  assert.equal(archCheck.archived, true);
+  assert.equal(archCheck.version, "2");
+  const childCheck = await paul.call(
+    `${paul.path}/items/${hiddenChild}?includeArchived=true`,
+  );
+  assert.equal(childCheck.version, "2");
+  assert.equal(childCheck.hiddenByAncestor, true);
+  assert.equal((await paul.call(`${paul.path}/snapshot`)).revision, revBefore);
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int n FROM item_revisions WHERE workspace_id = $1",
+        [w],
+      )
+    ).rows[0].n,
+    histBefore,
+  );
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int n FROM mutation_receipts WHERE workspace_id = $1",
+        [w],
+      )
+    ).rows[0].n,
+    receiptsBefore,
+  );
+
+  // --- 3. Retry with reviewed, corrected versions using the uncommitted batchId & mutationIds -> commits once! ---
+  const correctedCommit = await callSubBatch({
+    batchId: bParentChild,
+    commands: [
+      {
+        op: "setArchived",
+        mutationId: mUnarchParent,
+        itemId: archivedBranch,
+        baseVersion: subSelfStale.body.current.version, // "2" -> becomes "3"
+        data: { archived: false },
+      },
+      {
+        op: "setText",
+        mutationId: mEditSelf,
+        itemId: archivedBranch,
+        baseVersion: "3",
+        data: { body: "Branch restored and edited atomically" },
+      },
+      {
+        op: "setText",
+        mutationId: mEditChild,
+        itemId: hiddenChild,
+        baseVersion: subChildStale.body.current.version, // "2" -> becomes "3"
+        data: { body: "Child restored and edited atomically" },
+      },
+    ],
+  });
+  assert.equal(correctedCommit.status, 200);
+  assert.equal(
+    BigInt(correctedCommit.body.workspaceRevision),
+    BigInt(revBefore) + 1n,
+  );
+  assert.equal(
+    (await paul.call(`${paul.path}/items/${archivedBranch}`)).body,
+    "Branch restored and edited atomically",
+  );
+  assert.equal(
+    (await paul.call(`${paul.path}/items/${hiddenChild}`)).body,
+    "Child restored and edited atomically",
+  );
+});
