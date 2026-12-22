@@ -19,7 +19,8 @@ async function status(p: Page, text: string) {
 async function enter(p: Page, origin: string, password: string) {
   p.setDefaultTimeout(6000);
   p.on("pageerror", (e) => console.error(e.message));
-  await p.goto(origin);
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("paul");
   await p.getByLabel("Password").fill(password);
   await click(p, "Sign in");
   await status(p, "Synced · Available offline");
@@ -385,7 +386,7 @@ test("another tab switching accounts preserves the new offline identity", async 
   await status(p, "Synced");
   await ctx.clearCookies();
   const other = await ctx.newPage();
-  await other.goto(origin);
+  await other.goto(origin + "/login");
   await other.getByLabel("Username").fill("editor");
   await other.getByLabel("Password").fill(password);
   await click(other, "Sign in");
@@ -557,6 +558,7 @@ test("T10,11 · denied replay, expired session, quota failure and sign-out", asy
   await status(p, "Synced");
   await click(p, "Sign out");
   await p.getByLabel("Password").waitFor();
+  await p.getByLabel("Username").fill("paul");
   await p.getByLabel("Password").fill(password);
   await click(p, "Sign in");
   await status(p, "Synced");

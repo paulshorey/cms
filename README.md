@@ -13,14 +13,18 @@ umask 077
 cp apps/web/.env.example apps/web/.env
 ```
 
-In `apps/web/.env`, set the local database URL and generate separate random values for `SESSION_SECRET` (at least 32 characters) and `OWNER_PASSWORD` (at least 16). Use a password manager. The default development server listens on port 4380. Local files go in the ignored `apps/web/.storage` directory. Only run the HTTP development server on a trusted machine.
+In `apps/web/.env`, set the local database URL and generate separate random values for `SESSION_SECRET` (at least 32 characters) and `OWNER_PASSWORD` (at least 16). Use a password manager. The default development server listens on `0.0.0.0` port 4380; in local development, set `HOST=127.0.0.1` to bind loopback only, and `TAILSCALE_DEV_HOST=<machine>.<tailnet>.ts.net` (set automatically by `local-dev`) to allow same-origin HTTPS writes from that exact private Tailscale hostname (read at startup, so restart the server if Tailscale connects after launch). Local files go in the ignored `apps/web/.storage` directory. Only run the HTTP development server on a trusted machine.
 
 ```sh
 pnpm db:migrate
 pnpm dev
 ```
 
-Open [localhost](http://localhost:4380) and sign in as `paul` with the configured initial password. The migration provisions this account once. Changing its bootstrap value later leaves the existing account unchanged. Optional `pnpm db:seed` adds a three-level example to its local Personal workspace. Each invocation adds a new branch. Development builds and serves the same offline shell as production. Rebuild after source edits and close all old tabs to activate a waiting service worker.
+Open [localhost](http://localhost:4380) to type immediately in **Temporary**, or sign in as `paul` with the configured initial password. The migration provisions this account once. Changing its bootstrap value later leaves the existing account unchanged. Optional `pnpm db:seed` adds a three-level example to its local Personal workspace. Each invocation adds a new branch. Development builds and serves the same offline shell as production. Rebuild after source edits and choose **Update now** to activate a waiting service worker and reload open tabs (or close all old tabs and reopen).
+
+## Start without an account
+
+[Temporary editing](docs/temporary.md) keeps guest notes, files and relationships in this browser. Download a local backup, **Create account** to provision a new **Personal** workspace and automatically merge your temporary edits into it, or **Sign in** to choose a destination and confirm the merge. Open [sign in](http://localhost:4380/login) or [create account](http://localhost:4380/signup) to go directly to the authentication screen, including operator-verified **Forgot password?** recovery.
 
 ## Views
 
@@ -32,11 +36,27 @@ The outline opens expanded. Children indent one step per level, including in sea
 
 Preview includes pending edits stored on this device. Revisit an editor to send them. Returning to Preview or choosing **Sync** refreshes the view. Files need a connection.
 
+## Sorting and moving branches
+
+In **Text tree**, use the sort button for the workspace and **…** on a row for its children. Choose manual, creation time, modification time or name. Drag the six dots to move a whole branch. The middle of a row nests it, and the edges place it before or after. See [sorting and keyboard controls](docs/sorting.md).
+
 ## Editing
 
 Choose **New item**, type, or supply another piece of content. A blank placeholder stays local. Enter inserts a newline. Use Cmd/Ctrl+Enter for a sibling, add Shift for a child. **Move under** changes containment. **Link to** adds an independent reference. Archive hides the entire branch and retains the most recent Undo across reloads. Restore copies only an earlier text value.
 
 Wait for **Available offline** on a trusted browser before disconnecting. Text, moves, links and new text items work offline. **Saved on this device** means pending. Keep the app open to sync, use **Sync** after reconnecting and review conflicts before leaving. Files, scalar fields, task state, history and archive require connectivity. See [operations](docs/operations.md) for recovery and device limits.
+
+## Backup & restore
+
+Use **Backup & restore** in the header to select one workspace. Use **Backup** or **Restore** on an item for a branch backup or to add children there directly. Downloads include a readable offline index. Preview the incoming tree before adding independent copies. Check [content backups](docs/backups.md) for limits, archive handling and recovery.
+
+## API keys for agents and backend scripts
+
+Use **API keys** in the workspace header to mint scoped Bearer tokens (`cms_k1_...`) with `read` or `write` permission, workspace allowlists, and optional expiration for AI agents and website backends. See [API](docs/api.md#api-keys-and-conditional-snapshots) for `Authorization: Bearer` usage, `ETag` / `304` caching, and `?root={itemId}` subtree snapshots.
+
+## Design plans
+
+[Portable backups, restore and guest capture](docs/portable-content.md) records the design history and future plans for signed-in editor handoff.
 
 ## Development
 

@@ -46,6 +46,7 @@ async function setup(t: TestContext) {
   }
   async function login(route: string) {
     await page.goto(url + route);
+    await page.getByLabel("Username").fill("paul");
     await page.getByLabel("Password").fill(password);
     await button(page, "Sign in").click();
     await status(page, "Available offline");
@@ -308,9 +309,16 @@ test("T20 · Preview learning of a role change preserves the writer's durable ed
   await status(writer, "Synced · Available offline");
 
   const preview = await context.newPage();
-  await preview.goto(url + "/preview");
+  // The cached body can render before Preview's initial request finishes.
+  // Consume that response before changing access and requesting another one.
+  const [opening] = await Promise.all([
+    preview.waitForResponse("**/snapshot"),
+    preview.goto(url + "/preview"),
+  ]);
+  assert.equal((await opening.json()).role, "editor");
   const body = preview.locator(".preview-body");
   await body.waitFor();
+  await status(preview, "Available offline");
   const gate = Promise.withResolvers<void>();
   await writer.route(
     "**/api/v1/me",
@@ -324,17 +332,21 @@ test("T20 · Preview learning of a role change preserves the writer's durable ed
     await writer.getByLabel("Text", { exact: true }).fill("Local draft");
     await status(writer, "Saved on this device");
     await owner.call(member, { role: "viewer" }, 200, "PUT");
-    const refreshed = preview.waitForResponse("**/snapshot");
-    await button(preview, "Sync").click();
-    await refreshed;
-    await preview.getByText("Shared original", { exact: true }).waitFor();
-    assert.equal(
-      await preview
-        .getByRole("status")
-        .filter({ hasText: "Available offline" })
-        .count(),
-      0,
-    );
+    const [refreshed] = await Promise.all([
+      preview.waitForResponse("**/snapshot"),
+      button(preview, "Sync").click(),
+    ]);
+    assert.equal((await refreshed.json()).role, "viewer");
+    // The label also disappears during loading, before the body is restored.
+    await preview
+      .locator("body")
+      .filter({
+        has: preview.getByText("Shared original", { exact: true }),
+        hasNot: preview
+          .getByRole("status")
+          .filter({ hasText: "Available offline" }),
+      })
+      .waitFor();
     assert.equal(
       await preview.getByText("Local draft", { exact: true }).count(),
       0,

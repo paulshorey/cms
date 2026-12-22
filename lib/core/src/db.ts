@@ -97,7 +97,7 @@ export async function provision(pool: pg.Pool, subject: string, hash: string) {
     return row?.id as string | undefined;
   });
 }
-const accessible = `SELECT w.id,w.name,w.revision,CASE WHEN owner_id=$1 THEN 'owner' ELSE m.role END role FROM workspaces w LEFT JOIN workspace_members m ON m.workspace_id=w.id AND m.account_id=$1 WHERE (owner_id=$1 OR m.role IS NOT NULL)`;
+const accessible = `SELECT w.id,w.name,w.revision,w.root_sort "rootSort",w.sort_version "sortVersion",CASE WHEN owner_id=$1 THEN 'owner' ELSE m.role END role FROM workspaces w LEFT JOIN workspace_members m ON m.workspace_id=w.id AND m.account_id=$1 WHERE (owner_id=$1 OR m.role IS NOT NULL)`;
 export async function spaces(db: DB, actor: string) {
   return (
     await db.query<Space>(accessible + " ORDER BY w.created_at,w.id", [actor])

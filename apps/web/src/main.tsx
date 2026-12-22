@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Identity, Space } from "@cms/core/model";
 import { request, uuid, HttpError } from "./http";
@@ -14,60 +14,15 @@ import {
 import { Outline } from "./outline";
 import { Preview } from "./preview";
 import { itemPath } from "./hierarchy";
+import { Transfers, resume } from "./transfers";
+import { TransferContext, type Intent } from "./transfer-actions";
+import { Temporary } from "./guest";
+import { Pending } from "./guest-panel";
+import { recoverGuest } from "./guest-sync";
+import { Auth } from "./auth";
+import { ApiKeysModal } from "./api-keys";
 import "./style.css";
 
-function Login({ enter }: { enter: (i: Identity) => void }) {
-  const [error, setError] = useState("");
-  return (
-    <main className="login">
-      <div className="brand">✳ Outline</div>
-      <h1>Welcome back</h1>
-      <form
-        onSubmit={async (e) => {
-          e.preventDefault();
-          try {
-            const form = new FormData(e.currentTarget);
-            await request("/login", undefined, Object.fromEntries(form));
-            const i = await request<Identity>("/me");
-            await quarantine(i).catch(() => {});
-            await remember(i).catch(() => {});
-            channel.postMessage({ changed: i.accountId });
-            enter(i);
-          } catch {
-            setError(
-              "Couldn’t sign in. Check your connection and credentials.",
-            );
-          }
-        }}
-      >
-        <label>
-          Username
-          <input
-            name="username"
-            autoComplete="username"
-            required
-            defaultValue="paul"
-          />
-        </label>
-        <label>
-          Password
-          <input
-            name="password"
-            type="password"
-            autoComplete="current-password"
-            required
-          />
-        </label>
-        <p>
-          Use a trusted browser. Workspace content stays readable here offline.
-          Changes on this device can be lost if you clear browser storage.
-        </p>
-        <button className="primary">Sign in</button>
-        <p role="alert">{error}</p>
-      </form>
-    </main>
-  );
-}
 function Workspace({
   me,
   space,
@@ -89,6 +44,10 @@ function Workspace({
     () => new Sync(me.accountId, space, draw, update, mode === "preview"),
   );
   const [notice, setNotice] = useState("");
+  const [transfer, setTransfer] = useState<Intent | undefined>(() =>
+    resume(me.accountId),
+  );
+  const [showApiKeys, setShowApiKeys] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const navigation = React.useRef(0);
   useEffect(() => {
@@ -241,9 +200,37 @@ function Workspace({
                   : sync.online
                     ? "Synced"
                     : "Offline";
+  const transferActions = React.useMemo(
+    () =>
+      me.transfers !== false && sync.online && !sync.denied && !sync.failed
+        ? {
+            workspace: space.id,
+            canRestore: space.role !== "viewer",
+            open: setTransfer,
+          }
+        : null,
+    [me.transfers, sync.online, sync.denied, sync.failed, space.id, space.role],
+  );
   if (leaving) return <main>Signing out…</main>;
   return (
-    <>
+    <TransferContext.Provider value={transferActions}>
+      {me.transfers !== false && transfer && (
+        <Transfers
+          key={JSON.stringify([transfer.mode, transfer.item, transfer.job])}
+          me={me}
+          sync={sync}
+          intent={transfer}
+          set={setTransfer}
+        />
+      )}
+      {showApiKeys && (
+        <ApiKeysModal
+          me={me}
+          activeWorkspaceId={space.id}
+          close={() => setShowApiKeys(false)}
+        />
+      )}
+      <Pending key={me.accountId} me={me} sync={sync} />
       <header>
         <strong className="brand">✳ Outline</strong>
         <select
@@ -307,6 +294,20 @@ function Workspace({
             ? " · Available offline"
             : ""}
         </small>
+        {me.transfers !== false && (
+          <button
+            disabled={!sync.online || sync.failed}
+            onClick={() => setTransfer({ mode: "backup", workspace: space.id })}
+          >
+            Backup &amp; restore
+          </button>
+        )}
+        <button
+          disabled={!sync.online || sync.failed}
+          onClick={() => setShowApiKeys(true)}
+        >
+          API keys
+        </button>
         <button onClick={() => void sync.sync(true)}>Sync</button>
         <button
           disabled={!sync.online || sync.failed}
@@ -339,24 +340,121 @@ function Workspace({
             : "Connect to prepare this workspace."}
         </main>
       )}
-    </>
+    </TransferContext.Provider>
   );
 }
 function App() {
   const [me, setMe] = useState<Identity | null>();
   const [ready, setReady] = useState(false);
+  const [guest, allowGuest] = useState(false);
+  const [waitingWorker, setWaitingWorker] = useState<ServiceWorker | null>(
+    null,
+  );
+  const [updating, setUpdating] = useState(false);
+  const [updateFallback, setUpdateFallback] = useState(false);
+  const registrationRef = useRef<ServiceWorkerRegistration | null>(null);
 
   function update(i?: Identity) {
+    allowGuest(false);
     setMe(i ?? null);
     void remember(i, me?.accountId).catch(() => {});
   }
   useEffect(() => {
+    let active = true;
+    let cleanupSw: (() => void) | undefined;
     if ("serviceWorker" in navigator) {
+      let hadController = Boolean(navigator.serviceWorker.controller);
+      let reloading = false;
+      const disposers: (() => void)[] = [];
+      const onController = () => {
+        if (!hadController) {
+          hadController = true;
+          return;
+        }
+        if (reloading) return;
+        reloading = true;
+        location.reload();
+      };
+      navigator.serviceWorker.addEventListener(
+        "controllerchange",
+        onController,
+      );
+      const track = (
+        reg: ServiceWorkerRegistration,
+        worker: ServiceWorker | null,
+      ) => {
+        if (!worker) return;
+        const onState = () => {
+          if (!active) return;
+          if (
+            worker.state === "installed" &&
+            navigator.serviceWorker.controller
+          ) {
+            setWaitingWorker(reg.waiting ?? worker);
+            worker.removeEventListener("statechange", onState);
+          } else if (worker.state === "redundant") {
+            worker.removeEventListener("statechange", onState);
+          }
+        };
+        worker.addEventListener("statechange", onState);
+        disposers.push(() =>
+          worker.removeEventListener("statechange", onState),
+        );
+        onState();
+      };
+      const onUpdateFound = () => {
+        const reg = registrationRef.current;
+        if (active && reg) track(reg, reg.installing);
+      };
       navigator.serviceWorker
         .register("/sw.js")
-        .then(() => navigator.serviceWorker.ready)
-        .then(() => setReady(true))
+        .then((reg) => {
+          if (!active) return;
+          registrationRef.current = reg;
+          if (reg.waiting && navigator.serviceWorker.controller)
+            setWaitingWorker(reg.waiting);
+          track(reg, reg.installing);
+          reg.addEventListener("updatefound", onUpdateFound);
+          return navigator.serviceWorker.ready;
+        })
+        .then((readyReg) => {
+          if (active && readyReg) setReady(true);
+        })
         .catch(() => {});
+      let checking = false;
+      const checkUpdate = () => {
+        const reg = registrationRef.current;
+        if (!active || checking || !reg) return;
+        checking = true;
+        void reg
+          .update()
+          .catch(() => {})
+          .finally(() => {
+            checking = false;
+          });
+      };
+      const onVisible = () => {
+        if (document.visibilityState === "visible") checkUpdate();
+      };
+      window.addEventListener("focus", checkUpdate);
+      window.addEventListener("online", checkUpdate);
+      document.addEventListener("visibilitychange", onVisible);
+      cleanupSw = () => {
+        active = false;
+        navigator.serviceWorker.removeEventListener(
+          "controllerchange",
+          onController,
+        );
+        registrationRef.current?.removeEventListener(
+          "updatefound",
+          onUpdateFound,
+        );
+        registrationRef.current = null;
+        for (const dispose of disposers) dispose();
+        window.removeEventListener("focus", checkUpdate);
+        window.removeEventListener("online", checkUpdate);
+        document.removeEventListener("visibilitychange", onVisible);
+      };
     }
     void navigator.storage?.persist?.().catch(() => {});
     void (async () => {
@@ -367,30 +465,120 @@ function App() {
       }
       try {
         const verified = await request<Identity>("/me");
+        await recoverGuest(verified).catch(() => {});
         await quarantine(verified).catch(() => {});
         update(verified);
       } catch (e) {
         if (e instanceof HttpError && e.status === 401) {
+          allowGuest(
+            !last &&
+              (location.pathname === "/" ||
+                location.pathname.startsWith("/w/guest")),
+          );
           setMe(null);
           if (last) void remember(undefined, last.accountId).catch(() => {});
-        } else setMe(last ?? null);
+        } else {
+          allowGuest(
+            !last &&
+              (location.pathname === "/" ||
+                location.pathname.startsWith("/w/guest")),
+          );
+          setMe(last ?? null);
+        }
       }
     })();
+    return cleanupSw;
   }, []);
+  useEffect(() => {
+    setUpdating(false);
+    setUpdateFallback(false);
+    if (!waitingWorker) return;
+    const syncWaiting = () => {
+      if (
+        waitingWorker.state === "redundant" ||
+        waitingWorker.state === "activated"
+      ) {
+        const live = registrationRef.current?.waiting;
+        setWaitingWorker(
+          live && live !== waitingWorker && live.state !== "redundant"
+            ? live
+            : null,
+        );
+        setUpdating(false);
+      }
+    };
+    syncWaiting();
+    waitingWorker.addEventListener("statechange", syncWaiting);
+    return () => {
+      waitingWorker.removeEventListener("statechange", syncWaiting);
+    };
+  }, [waitingWorker]);
+  useEffect(() => {
+    if (!updating || !waitingWorker) return;
+    const timer = window.setTimeout(() => {
+      setUpdating(false);
+      setUpdateFallback(true);
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [updating, waitingWorker]);
+  const updateNotice = waitingWorker && (
+    <div className="notice update-banner" role="status">
+      <span>
+        {updateFallback
+          ? "Couldn’t activate the update automatically. Close all Outline tabs and reopen to update."
+          : "A newer version of Outline is available. Updating reloads open tabs."}
+      </span>
+      <button
+        type="button"
+        className="primary"
+        disabled={updating}
+        onClick={() => {
+          const target = registrationRef.current?.waiting ?? waitingWorker;
+          if (!target || target.state === "redundant") {
+            setWaitingWorker(null);
+            setUpdating(false);
+            void registrationRef.current?.update().catch(() => {});
+            return;
+          }
+          setUpdateFallback(false);
+          setUpdating(true);
+          target.postMessage("skipWaiting");
+        }}
+      >
+        {updating ? "Updating…" : "Update now"}
+      </button>
+    </div>
+  );
   if (me === undefined) return <main>Opening Outline…</main>;
-  if (!me) return <Login enter={setMe} />;
+  if (!me)
+    return (
+      <>
+        {updateNotice}
+        {guest ? (
+          <Temporary enter={update} offlineReady={ready} />
+        ) : (
+          <Auth
+            enter={update}
+            initialMode={location.pathname === "/signup" ? "signup" : "signin"}
+          />
+        )}
+      </>
+    );
   const space =
     me.workspaces.find((s) => s.id === location.pathname.split("/")[2]) ??
     me.workspaces[0];
   if (!space) return <p>No accessible workspaces</p>;
   return (
-    <Workspace
-      key={me.accountId + space.id}
-      me={me}
-      space={space}
-      update={update}
-      offlineReady={ready}
-    />
+    <>
+      {updateNotice}
+      <Workspace
+        key={me.accountId + space.id}
+        me={me}
+        space={space}
+        update={update}
+        offlineReady={ready}
+      />
+    </>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

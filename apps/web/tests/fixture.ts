@@ -9,8 +9,19 @@ import { migrate, provision } from "@cms/core";
 import { poolFor, hash } from "../server/config.ts";
 import { storage } from "../server/files.ts";
 import { application } from "../server/app.ts";
+import type { SmsConfig } from "../server/sms.ts";
 
-export async function fixture(t: TestContext) {
+export async function fixture(
+  t: TestContext,
+  options: {
+    secure?: boolean;
+    tailscaleHost?: string;
+    passwordReset?: {
+      readConfig?: () => SmsConfig;
+      send?: (message: string, config: SmsConfig) => Promise<void>;
+    };
+  } = {},
+) {
   const adminURL = new URL(
     process.env.CMS_TEST_ADMIN_URL ?? "postgresql://localhost/postgres",
   );
@@ -23,7 +34,11 @@ export async function fixture(t: TestContext) {
   const db = poolFor(url.href);
   const dir = await mkdtemp(join(tmpdir(), "cms-"));
   const files = storage(dir, {});
+  let drain: (() => Promise<void> | undefined) | undefined;
+  let drainResets: (() => Promise<void> | undefined) | undefined;
   t.after(async () => {
+    await drain?.();
+    await drainResets?.();
     await db.end();
     await admin.query("DROP DATABASE " + name);
     await admin.end();
@@ -41,8 +56,12 @@ export async function fixture(t: TestContext) {
     secret,
     storage: files,
     limit: 1024 * 32,
-    secure: false,
+    secure: options.secure ?? false,
+    tailscaleHost: options.tailscaleHost,
+    passwordReset: options.passwordReset,
   });
+  drain = app.locals.transferWorker?.idle;
+  drainResets = app.locals.drainPasswordResets;
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -62,7 +81,7 @@ export async function fixture(t: TestContext) {
       method = body ? "POST" : "GET",
       expected = actor,
     ) {
-      const form = body instanceof FormData;
+      const form = body instanceof FormData || body instanceof Blob;
       const response = await fetch(origin + "/api/v1" + path, {
         method,
         headers: {
@@ -90,7 +109,24 @@ export async function fixture(t: TestContext) {
     }
     actor = (await call("/login", { username, password })).accountId;
     const w = (await call("/me")).workspaces[0].id;
-    return { actor, call, w, path: "/workspaces/" + w };
+    async function binary(path: string) {
+      const response = await fetch(origin + "/api/v1" + path, {
+        headers: { cookie, "X-Expected-Account-Id": actor },
+      });
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("cache-control")!, /no-store/);
+      return Buffer.from(await response.arrayBuffer());
+    }
+    return { actor, call, w, path: "/workspaces/" + w, binary };
   }
-  return { db, files, dir, client, origin, password, url };
+  return {
+    db,
+    files,
+    dir,
+    client,
+    origin,
+    password,
+    url,
+    drainPasswordResets: () => drainResets?.(),
+  };
 }

@@ -19,6 +19,14 @@ export default defineRailway((ctx) => {
         : null;
   if (!branch) throw new Error("Unknown CMS environment");
   const db = postgres("Postgres");
+  db.networking = { tcpProxies: { "5432": {} } };
+  db.variables = {
+    DATABASE_PUBLIC_URL: {
+      type: "literal",
+      value:
+        "postgresql://${{PGUSER}}:${{POSTGRES_PASSWORD}}@${{RAILWAY_TCP_PROXY_DOMAIN}}:${{RAILWAY_TCP_PROXY_PORT}}/${{PGDATABASE}}?sslmode=require",
+    },
+  };
   const files = bucket(branch === "prod" ? "production-files" : "files", {
     region: "iad",
   });
@@ -27,6 +35,12 @@ export default defineRailway((ctx) => {
     env: {
       OWNER_PASSWORD: preserve(),
       SESSION_SECRET: preserve(),
+      TWILIO_ACCOUNT_SID: preserve(),
+      TWILIO_AUTH_TOKEN: preserve(),
+      TWILIO_API_KEY_SID: preserve(),
+      TWILIO_API_KEY_SECRET: preserve(),
+      TWILIO_FROM_NUMBER: preserve(),
+      TWILIO_TO_NUMBER: preserve(),
       NODE_ENV: "production",
       DATABASE_URL: ref(db, "DATABASE_URL"),
       BUCKET: ref(files, "BUCKET"),

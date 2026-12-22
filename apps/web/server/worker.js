@@ -1,6 +1,9 @@
 self.addEventListener("install", (event) =>
   event.waitUntil(caches.open(shell).then((cache) => cache.addAll(paths))),
 );
+self.addEventListener("message", (event) => {
+  if (event.data === "skipWaiting") event.waitUntil(self.skipWaiting());
+});
 self.addEventListener("activate", (event) =>
   event.waitUntil(
     (async () => {

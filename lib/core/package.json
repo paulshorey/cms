@@ -4,7 +4,10 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./model": "./src/model.ts"
+    "./order": "./src/order.ts",
+    "./model": "./src/model.ts",
+    "./layout": "./src/layout.ts",
+    "./portable": "./src/portable.ts"
   },
   "scripts": {
     "build": "tsc",

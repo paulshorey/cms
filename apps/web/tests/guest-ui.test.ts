@@ -1,0 +1,698 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { randomUUID } from "node:crypto";
+import { chromium, firefox, webkit, type Page } from "playwright";
+import { fixture } from "./fixture.ts";
+import { readArchive } from "../server/archive.ts";
+import type { Snapshot } from "@cms/core/model";
+const button = (p: Page, name: string) =>
+  p.getByRole("button", { name, exact: true });
+const click = (p: Page, name: string) => button(p, name).click();
+const text = (p: Page) => p.getByLabel("Text", { exact: true });
+const banner = (p: Page) => p.getByRole("region", { name: "Temporary edits" });
+const count = (p: Page, s: string) =>
+  banner(p)
+    .getByText("Temporary edits: " + s, { exact: true })
+    .waitFor();
+const load = (p: Page) =>
+  p.getByRole("status").filter({ hasText: "Synced" }).waitFor();
+const shot = async (p: Page, name: string) => {
+  if (process.env.CMS_TEST_SCREENSHOTS)
+    await p.screenshot({
+      path: process.env.CMS_TEST_SCREENSHOTS + "/" + name + ".png",
+    });
+};
+// Drop the response after the browser received it. Playwright request routes
+// can be bypassed when a service worker controls the page in WebKit.
+async function loseResponse(page: Page, pattern: string) {
+  await page.evaluate((pattern) => {
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await fetch(...args);
+      if (new RegExp(pattern).test(String(args[0]))) {
+        window.fetch = fetch;
+        throw new TypeError("Simulated lost response");
+      }
+      return response;
+    };
+  }, pattern);
+}
+async function setup(t: TestContext) {
+  const browser = await (
+    { firefox, webkit }[process.env.GUEST_BROWSER ?? ""] ?? chromium
+  ).launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(8000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+  const f = await fixture(t);
+  const c = await f.client("paul");
+  async function login(
+    page = p,
+    username = "paul",
+    password: string = f.password,
+  ) {
+    if (!(await page.getByLabel("Password").isVisible()))
+      await click(page, "Sign in");
+    await page.getByLabel("Username").fill(username);
+    await page.getByLabel("Password").fill(password);
+    await page.locator("form").getByRole("button", { name: "Sign in" }).click();
+  }
+  async function attach(name = "notes.txt", content = "Data") {
+    await p.getByLabel("Choose file").setInputFiles({
+      name,
+      mimeType: "text/plain",
+      buffer: Buffer.from(content),
+    });
+    await click(p, "Upload");
+  }
+  const snapshot = async (w = c.w): Promise<Snapshot> =>
+    c.call("/workspaces/" + w + "/snapshot");
+  return { ...f, c, p, context, login, attach, snapshot };
+}
+
+test("temporary tree, offline ZIP, rejected login and confirmed nested merge with lost acknowledgement", async (t) => {
+  const { origin, dir, c, p, login, attach, snapshot, context } =
+    await setup(t);
+  const parent = randomUUID(),
+    w = randomUUID();
+  await c.call("/workspaces", { id: w, name: "Travel" });
+  await c.call("/workspaces/" + w + "/commands", {
+    mutationId: randomUUID(),
+    op: "create",
+    itemId: parent,
+    baseVersion: "0",
+    data: { body: "April", parentId: null },
+  });
+  const writes: string[] = [];
+  p.on("request", (r) => {
+    if (r.method() !== "GET") writes.push(r.method());
+  });
+  await p.goto(origin);
+  await text(p).waitFor();
+  await p
+    .getByRole("status")
+    .filter({ hasText: "Available offline" })
+    .waitFor();
+  assert.equal(await p.locator("textarea:focus").count(), 1);
+  assert.equal(await button(p, "+ Workspace").count(), 0);
+  assert.equal(await banner(p).count(), 0);
+  await shot(p, "landing");
+  await context.setOffline(true);
+  await text(p).fill("Trip");
+  await count(p, "1 item, 0 files");
+  await p.getByLabel("Number", { exact: true }).fill("0.00");
+  await text(p).focus();
+  await click(p, "+ Child");
+  await attach();
+  await count(p, "2 items, 1 file");
+  await click(p, "+ Child");
+  await text(p).fill("Flight");
+  await click(p, "Link to");
+  await p
+    .locator(".picker")
+    .getByRole("button", { name: "Trip", exact: true })
+    .click();
+  await click(p, "+ New item");
+  await text(p).fill("Groceries");
+  await count(p, "4 items, 1 file");
+  await p.reload();
+  await count(p, "4 items, 1 file");
+  await click(p, "Preview");
+  await p.locator(".preview-item").nth(3).waitFor();
+  await shot(p, "guest");
+  const [download] = await Promise.all([
+    p.waitForEvent("download"),
+    click(p, "Download backup"),
+  ]);
+  const archive = await readArchive(
+    await download.path(),
+    dir,
+    1024 ** 2,
+    async () => {},
+  );
+  assert.deepEqual(archive.manifest.counts, {
+    items: 4,
+    files: 1,
+    internalLinks: 1,
+    externalReferences: 0,
+    workspaces: 1,
+  });
+  assert.equal(archive.forest[0].nodes[0].numberValue, "0.00");
+  assert.deepEqual(writes, []);
+  await context.setOffline(false);
+  await login(p, "paul", "bad");
+  await p.getByText(/Couldn’t sign in/).waitFor();
+  await click(p, "Close");
+  await count(p, "4 items, 1 file");
+  await login();
+  await load(p);
+  await count(p, "4 items, 1 file");
+  assert.equal((await snapshot()).items.length, 0);
+  assert.equal((await snapshot(w)).items.length, 1);
+  await p.getByLabel("Workspace", { exact: true }).selectOption(w);
+  await button(p, "Merge to Travel").waitFor();
+  await click(p, "Add to folder");
+  await p.getByLabel("Parent item").selectOption(parent);
+  await p.getByText("Travel / April").waitFor();
+  await shot(p, "choose");
+  await loseResponse(p, "/commit$");
+  await click(p, "Confirm merge");
+  await p.getByText(/Merged 4 items/).waitFor();
+  await banner(p).waitFor({ state: "detached" });
+  const result = await snapshot(w);
+  assert.equal(result.items.length, 5);
+  const item = (body: string) => result.items.find((i) => i.body === body)!;
+  assert.deepEqual(
+    result.items.filter((i) => i.parentId === parent).map((i) => i.body),
+    ["Trip", "Groceries"],
+  );
+  assert.equal(item("").parentId, item("Trip").id);
+  assert.equal(item("Flight").parentId, item("").id);
+  assert.equal(item("Trip").numberValue, "0.00");
+  assert.deepEqual(result.links, [
+    { sourceId: item("Flight").id, targetId: item("Trip").id },
+  ]);
+  assert.equal(result.attachments.length, 1);
+  assert.equal(
+    (
+      await c.binary(
+        "/workspaces/" +
+          w +
+          "/items/" +
+          item("").id +
+          "/attachments/" +
+          result.attachments[0].id,
+      )
+    ).toString(),
+    "Data",
+  );
+  await p.reload();
+  await load(p);
+  assert.equal((await snapshot(w)).items.length, 5);
+  assert.equal(await banner(p).count(), 0);
+});
+
+test("first visits share a writer, stale discard checks, failed saves block cross-tab sign-in", async (t) => {
+  const { p, context, origin, login, snapshot } = await setup(t);
+  const q = await context.newPage();
+  await Promise.all([p.goto(origin), q.goto(origin)]);
+  await Promise.race([text(p).waitFor(), text(q).waitFor()]);
+  const writer = (await text(p).isVisible()) ? p : q,
+    reader = writer === p ? q : p;
+  await text(writer).fill("Local draft");
+  await count(reader, "1 item, 0 files");
+  await reader.getByText("Temporary", { exact: true }).click();
+  await click(reader, "Discard anonymous content");
+  await click(writer, "+ Child");
+  await text(writer).fill("Second");
+  await button(reader, "Review updated counts").waitFor();
+  await click(reader, "Cancel");
+  await count(reader, "2 items, 0 files");
+  await writer.evaluate(() => {
+    const original = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      if (this.name === "sets") {
+        IDBObjectStore.prototype.put = original;
+        throw new DOMException("Quota", "QuotaExceededError");
+      }
+      return original.apply(this, args);
+    };
+  });
+  await text(writer).fill("Keep failed text");
+  await button(writer, "Retry save").waitFor();
+  await login(reader);
+  await reader.getByText(/Finish saving temporary edits/).waitFor();
+  assert.equal(await text(writer).inputValue(), "Keep failed text");
+  await click(writer, "Retry save");
+  await count(writer, "2 items, 0 files");
+  await login(reader);
+  await load(reader);
+  await count(reader, "2 items, 0 files");
+  await count(writer, "2 items, 0 files");
+  await click(reader, "Merge to Personal");
+  await reader.getByText(/Keep failed text/).waitFor();
+  await click(reader, "Confirm merge");
+  await reader.getByText(/Merged 2 items/).waitFor();
+  await banner(writer).waitFor({ state: "detached" });
+  assert((await snapshot()).items.find((i) => i.body === "Keep failed text"));
+});
+
+test("bound sets stay separate after sign-out, review before discard and merge most recent first", async (t) => {
+  const { p, origin, login, snapshot } = await setup(t);
+  await p.goto(origin);
+  await text(p).fill("First");
+  await count(p, "1 item, 0 files");
+  await login();
+  await load(p);
+  await count(p, "1 item, 0 files");
+  await click(p, "Sign out");
+  await p.getByLabel("Password").waitFor();
+  await login(p, "other");
+  await load(p);
+  assert.equal(await banner(p).count(), 0);
+  await click(p, "Sign out");
+  await p.getByLabel("Password").waitFor();
+  await p.getByText("Write without signing in").click();
+  await text(p).fill("Second");
+  await click(p, "+ Child");
+  await text(p).fill("Child");
+  await count(p, "2 items, 0 files");
+  await login();
+  await load(p);
+  await count(p, "2 items, 0 files");
+  await p.getByText(/1 more/).waitFor();
+  await click(p, "Discard anonymous content");
+  await click(p, "Cancel");
+  await count(p, "2 items, 0 files");
+  await click(p, "Merge to Personal");
+  await click(p, "Confirm merge");
+  await p.getByText(/Merged 2 items/).waitFor();
+  await count(p, "1 item, 0 files");
+  await click(p, "Discard anonymous content");
+  await click(p, "Discard permanently");
+  await banner(p).waitFor({ state: "detached" });
+  await p.reload();
+  await load(p);
+  const { items } = await snapshot();
+  assert.equal(items.length, 2);
+  assert.equal(
+    items.find((i) => i.body === "Child")!.parentId,
+    items.find((i) => i.body === "Second")!.id,
+  );
+  assert.equal(await banner(p).count(), 0);
+});
+
+test("a tab opening its guest writer lock yields to a queued sign-in", async (t) => {
+  const { p, context, origin, login } = await setup(t);
+  await p.addInitScript(() => {
+    const locks = navigator.locks;
+    const request = locks.request.bind(locks);
+    Object.defineProperty(locks, "request", {
+      value(
+        name: string,
+        options: LockOptions | LockGrantedCallback<unknown>,
+        run: LockGrantedCallback<unknown>,
+      ) {
+        if (typeof options === "function") return request(name, options);
+        if (name !== "outline-temporary-writer" || !options.ifAvailable)
+          return request(name, options, run);
+        return request(name, options, async (lock) => {
+          if (lock && !document.body.dataset.writerWaiting) {
+            const events = new BroadcastChannel("cms-events");
+            events.addEventListener("message", (e) => {
+              if (e.data.pauseGuest) document.body.dataset.writerPause = "yes";
+            });
+            document.body.dataset.writerWaiting = "yes";
+            await new Promise<void>((resolve) =>
+              window.addEventListener("releaseWriter", () => resolve(), {
+                once: true,
+              }),
+            );
+            events.close();
+          }
+          return run(lock);
+        });
+      },
+    });
+  });
+  await p.goto(origin);
+  await p.waitForFunction(() => document.body.dataset.writerWaiting === "yes");
+  const loginTab = await context.newPage();
+  await loginTab.goto(origin + "/login");
+  await login(loginTab);
+  await p.waitForFunction(() => document.body.dataset.writerPause === "yes");
+  await p.evaluate(() => window.dispatchEvent(new Event("releaseWriter")));
+  await load(loginTab);
+});
+
+test("invalid file-only parent can be repaired, changed audience needs new consent", async (t) => {
+  const { p, c, client, login, origin, snapshot, attach } = await setup(t);
+  const editor = await client("editor");
+  await p.goto(origin);
+  await text(p).waitFor();
+  await attach("broken.png", "not an image");
+  await count(p, "1 item, 1 file");
+  await click(p, "+ Child");
+  await text(p).fill("Line item");
+  await login();
+  await load(p);
+  await count(p, "2 items, 1 file");
+  await click(p, "Merge to Personal");
+  await click(p, "Confirm merge");
+  await p.getByText(/Some content couldn’t/).waitFor();
+  assert.equal((await snapshot()).items.length, 0);
+  await click(p, "Temporary edits: 2 items, 1 file");
+  await p.locator("summary").click();
+  await click(p, "Save file change");
+  await p.getByText("Enter text to keep this item and its children.").waitFor();
+  await p.getByLabel("Text for an otherwise empty item").fill("Receipt");
+  await click(p, "Save file change");
+  await count(p, "2 items, 0 files");
+  await click(p, "Merge to Personal");
+  await button(p, "Confirm merge").waitFor();
+  await p.getByText(/Private workspace/).waitFor();
+  await c.call(
+    c.path + "/members/" + editor.actor,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  await click(p, "Confirm merge");
+  await p.getByText(/destination or access changed/).waitFor();
+  assert.equal((await snapshot()).items.length, 0);
+  await click(p, "Merge to Personal");
+  await p.getByText(/Shared workspace/).waitFor();
+  assert(await button(p, "Confirm merge").isDisabled());
+  await p.getByRole("checkbox", { name: /I understand/ }).check();
+  await click(p, "Confirm merge");
+  await p.getByText(/Merged 2 items/).waitFor();
+  const s = await snapshot();
+  assert.equal(
+    s.items.find((i) => i.body === "Line item")?.parentId,
+    s.items.find((i) => i.body === "Receipt")?.id,
+  );
+  assert.equal(s.attachments.length, 0);
+});
+
+test("guest switch hands off the saved revision and offline file downloads survive reload", async (t) => {
+  const { p, context, origin, attach } = await setup(t);
+  await p.goto(origin);
+  await text(p).fill("Receipts");
+  await attach("ticket.txt");
+  await count(p, "1 item, 1 file");
+  const q = await context.newPage();
+  await q.goto(p.url());
+  await click(q, "Continue reading");
+  await click(q, "Switch editing to this tab");
+  await button(p, "Switch editing to this tab").waitFor();
+  await text(q).fill("Receipts and tickets");
+  await p.waitForFunction(
+    () => document.querySelector("textarea")?.value === "Receipts and tickets",
+  );
+  assert((await text(p).getAttribute("readonly")) !== null);
+  await context.setOffline(true);
+  await click(q, "Preview");
+  const [download] = await Promise.all([
+    q.waitForEvent("download"),
+    q.getByRole("link", { name: "ticket.txt" }).click(),
+  ]);
+  assert.equal(download.suggestedFilename(), "ticket.txt");
+  await p.reload();
+  await count(p, "1 item, 1 file");
+  await p.locator("summary").click();
+  await click(p, "Discard anonymous content");
+  await click(p, "Discard permanently");
+  await banner(p).waitFor({ state: "detached" });
+  await banner(q).waitFor({ state: "detached" });
+  await text(p).waitFor();
+  assert.equal(await text(p).inputValue(), "");
+});
+
+test("dropped login, staged upload and cleanup acknowledgements recover one merge across reloads", async (t) => {
+  const { p, origin, login, attach, snapshot } = await setup(t);
+  await p.goto(origin);
+  await text(p).waitFor();
+  await attach();
+  await count(p, "1 item, 1 file");
+  await loseResponse(p, "/login$");
+  await login();
+  await p.getByText(/Couldn’t sign in/).waitFor();
+  await p.reload();
+  await load(p);
+  await count(p, "1 item, 1 file");
+  await loseResponse(p, "/guest/.+/files/");
+  const uploads = await p.evaluate(() => {
+    const key = "attempts";
+    sessionStorage.setItem(key, "0");
+    return key;
+  });
+  await p.context().addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = (...args) => {
+      if (String(args[0]).includes("/files/"))
+        sessionStorage.setItem("attempts", "unexpected");
+      return fetch(...args);
+    };
+  });
+  await click(p, "Merge to Personal");
+  await click(p, "Confirm merge");
+  await button(p, "Resume merge").waitFor();
+  await p.reload();
+  await button(p, "Resume merge").waitFor();
+  assert.equal((await snapshot()).items.length, 0);
+  assert.equal(await button(p, "Discard anonymous content").count(), 0);
+  await p.evaluate(() => {
+    const original = IDBObjectStore.prototype.delete;
+    IDBObjectStore.prototype.delete = function (key) {
+      if (this.name === "sets")
+        throw new DOMException("Quota", "QuotaExceededError");
+      return original.call(this, key);
+    };
+  });
+  await click(p, "Resume merge");
+  await button(p, "Resume merge").waitFor();
+  assert.equal((await snapshot()).items.length, 1);
+  await p.reload();
+  await p.getByText(/Merged 1 item/).waitFor();
+  assert.equal(
+    await p.evaluate((key) => sessionStorage.getItem(key), uploads),
+    "0",
+  );
+  assert.equal((await snapshot()).items.length, 1);
+  assert.equal(await banner(p).count(), 0);
+});
+
+test("account sign-in works when the temporary database cannot be opened", async (t) => {
+  const { p, origin, login } = await setup(t);
+  await p.addInitScript(() => {
+    const original = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function (name, version) {
+      if (name === "outline-temporary")
+        throw new DOMException("Storage denied", "SecurityError");
+      return original.call(this, name, version);
+    };
+  });
+  await p.goto(origin);
+  await p.getByText("Storage unavailable", { exact: true }).waitFor();
+  await login();
+  await load(p);
+  await p.getByText(/Temporary storage unavailable/).waitFor();
+  assert.equal(await banner(p).count(), 0);
+});
+
+test("a dropped sign-in acknowledgement cannot bind a later guest revision", async (t) => {
+  const { p, origin, login, snapshot } = await setup(t);
+  await p.goto(origin);
+  await text(p).fill("Before sign-in");
+  await count(p, "1 item, 0 files");
+  await loseResponse(p, "/login$");
+  await login();
+  await p.getByText(/Couldn’t sign in/).waitFor();
+  await click(p, "Close");
+  await text(p).fill("After sign-in was interrupted");
+  await p
+    .getByRole("status")
+    .filter({ hasText: "Saved in this browser" })
+    .waitFor();
+  await p.reload();
+  await load(p);
+  assert.equal(await banner(p).count(), 0);
+  assert.equal((await snapshot()).items.length, 0);
+  await click(p, "Sign out");
+  await p.getByRole("link", { name: "Write without signing in" }).click();
+  await count(p, "1 item, 0 files");
+  await click(p, "After sign-in was interrupted");
+  assert.equal(await text(p).inputValue(), "After sign-in was interrupted");
+});
+
+test("a rejected registration closes its job before a late registration can arrive", async (t) => {
+  const { p, origin, login, snapshot } = await setup(t);
+  await p.goto(origin);
+  await text(p).fill("Keep this draft");
+  await count(p, "1 item, 0 files");
+  await login();
+  await load(p);
+  await p.evaluate(() => {
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (
+        /\/guest\/[0-9a-f-]+$/.test(String(args[0])) &&
+        args[1]?.method === "POST"
+      ) {
+        window.fetch = fetch;
+        window.addEventListener(
+          "releaseRegistration",
+          async () => {
+            const response = await fetch(...args);
+            const state = await response.json();
+            document.body.dataset.lateRegistration = state.status;
+          },
+          { once: true },
+        );
+        return Response.json({ code: "invalid_capture" }, { status: 422 });
+      }
+      return fetch(...args);
+    };
+  });
+  await click(p, "Merge to Personal");
+  await click(p, "Confirm merge");
+  await p.getByText(/Some content couldn’t be accepted/).waitFor();
+  await button(p, "Merge to Personal").waitFor();
+  await p.evaluate(() =>
+    window.dispatchEvent(new Event("releaseRegistration")),
+  );
+  await p.waitForFunction(
+    () => document.body.dataset.lateRegistration === "closed",
+  );
+  assert.equal((await snapshot()).items.length, 0);
+  await count(p, "1 item, 0 files");
+});
+
+test("read-only destinations stay disabled and a delayed upload can be cancelled or expire", async (t) => {
+  const { origin, client, c, p, attach, login, snapshot, db } = await setup(t);
+  const shared = await client("other");
+  await shared.call(
+    shared.path + "/members/" + c.actor,
+    { role: "viewer" },
+    200,
+    "PUT",
+  );
+  await p.goto(origin);
+  await text(p).waitFor();
+  await attach();
+  await count(p, "1 item, 1 file");
+  await login();
+  await load(p);
+  await p.getByLabel("Workspace", { exact: true }).selectOption(shared.w);
+  await p.getByText(/This workspace is read-only/).waitFor();
+  assert(await button(p, "Merge to Personal").isDisabled());
+  await click(p, "Add to folder");
+  await p.getByRole("dialog").getByLabel("Workspace").selectOption(c.w);
+  await p.getByText(/No items here yet/).waitFor();
+  await click(p, "Cancel");
+  await p.getByLabel("Workspace", { exact: true }).selectOption(c.w);
+  await p.waitForURL(origin + "/w/" + c.w);
+  await load(p);
+  await p.evaluate(() => {
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (String(args[0]).includes("/files/")) {
+        document.body.dataset.waiting = "yes";
+        await new Promise<void>((resolve) =>
+          window.addEventListener("releaseUpload", () => resolve(), {
+            once: true,
+          }),
+        );
+      }
+      return fetch(...args);
+    };
+  });
+  await click(p, "Merge to Personal");
+  await click(p, "Confirm merge");
+  await p.waitForFunction(() => document.body.dataset.waiting === "yes");
+  try {
+    const closed = p.waitForResponse(
+      (r) => r.url().endsWith("/cancel") && r.ok(),
+    );
+    await click(p, "Cancel merge");
+    await closed;
+  } finally {
+    await p.evaluate(() => window.dispatchEvent(new Event("releaseUpload")));
+  }
+  await button(p, "Merge to Personal").waitFor();
+  assert.equal((await snapshot()).items.length, 0);
+  await count(p, "1 item, 1 file");
+
+  await p.evaluate(() => delete document.body.dataset.waiting);
+  await click(p, "Merge to Personal");
+  const registered = p.waitForResponse(
+    (r) =>
+      /\/guest\/[a-f0-9-]+$/.test(r.url()) &&
+      r.request().method() === "POST" &&
+      r.ok(),
+  );
+  await click(p, "Confirm merge");
+  const job = new URL((await registered).url()).pathname.split("/").at(-1);
+  await p.waitForFunction(() => document.body.dataset.waiting === "yes");
+  try {
+    await db.query(
+      "UPDATE transfer_jobs SET expires_at=clock_timestamp() WHERE id=$1",
+      [job],
+    );
+  } finally {
+    await p.evaluate(() => window.dispatchEvent(new Event("releaseUpload")));
+  }
+  await p.getByText(/This merge attempt closed/).waitFor();
+  await count(p, "1 item, 1 file");
+  assert.equal((await snapshot()).items.length, 0);
+});
+
+test("six items and two files, image preview, branch ZIP and root order", async (t) => {
+  const { p, c, origin, login, attach, dir, snapshot } = await setup(t);
+  const prior = randomUUID();
+  await c.call(c.path + "/commands", {
+    mutationId: randomUUID(),
+    itemId: prior,
+    op: "create",
+    baseVersion: "0",
+    data: { parentId: null, body: "Existing" },
+  });
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin);
+  await text(p).waitFor();
+  await p.getByLabel("Choose file").setInputFiles({
+    name: "image.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFAAH/VscvDQAAAABJRU5ErkJggg==",
+      "base64",
+    ),
+  });
+  await click(p, "Upload");
+  await count(p, "1 item, 1 file");
+  await click(p, "+ Child");
+  await text(p).fill("Invoice");
+  await attach();
+  await count(p, "2 items, 2 files");
+  const [zip] = await Promise.all([
+    p.waitForEvent("download"),
+    click(p, "Backup"),
+  ]);
+  const archive = await readArchive(
+    await zip.path(),
+    dir,
+    1024 ** 2,
+    async () => {},
+  );
+  assert.equal(archive.manifest.scope, "branch");
+  assert.equal(archive.manifest.counts.files, 1);
+  assert.equal(archive.manifest.counts.items, 1);
+  for (const title of ["A", "B", "C", "D"]) {
+    await click(p, "+ New item");
+    await text(p).fill(title);
+  }
+  await count(p, "6 items, 2 files");
+  await shot(p, "mobile");
+  await click(p, "Preview");
+  await p.waitForFunction(
+    () => document.querySelector("img")?.naturalWidth === 1,
+  );
+  await login();
+  await load(p);
+  await count(p, "6 items, 2 files");
+  await click(p, "Merge to Personal");
+  await click(p, "Confirm merge");
+  await p.getByText(/Merged 6 items/).waitFor();
+  const result = await snapshot();
+  assert.deepEqual(
+    result.items.filter((i) => !i.parentId).map((i) => i.body),
+    ["Existing", "", "A", "B", "C", "D"],
+  );
+  assert.equal(result.attachments.length, 2);
+});

@@ -1,15 +1,63 @@
+import { sortMode, type SortMode } from "./order.ts";
 import { z } from "zod";
 export const uuid = z.uuid().transform((s) => s.toLowerCase());
+export const usernameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .refine(
+    (s) => s === s.toWellFormed() && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s),
+  );
+export const newPasswordSchema = z
+  .string()
+  .min(8)
+  .max(1024)
+  .refine((s) => s.trim().length > 0 && s === s.toWellFormed());
+export const resetCodeSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(/^[0-9a-f]{32}$/);
+export const uuidV4 = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
+export const apiKeyNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(100)
+  .refine(
+    (s) => s === s.toWellFormed() && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s),
+  );
+export const apiKeyScopeSchema = z.enum(["read", "write"]);
+export type ApiKeyScope = z.infer<typeof apiKeyScopeSchema>;
+export type ApiKeySummary = {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  scope: ApiKeyScope;
+  allWorkspaces: boolean;
+  workspaces: { id: string; name: string }[];
+  createdAt: string;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+};
 export const version = z
   .string()
   .regex(/^[1-9]\d{0,18}$/)
   .refine((s) => BigInt(s) <= 9223372036854775807n);
-const body = z
+export const body = z
   .string()
   .max(250000)
   .refine((s) => !s.includes("\0") && s === s.toWellFormed());
 const day = z.iso.date().refine((s) => !s.startsWith("0000"));
-const fields = {
+export const fields = {
   numberValue: z
     .string()
     .regex(/^-?\d{1,200}(\.\d{1,200})?$/)
@@ -32,6 +80,18 @@ export const base = {
 function action<T extends string, S extends z.ZodType>(op: T, data: S) {
   return z.strictObject({ ...base, op: z.literal(op), data });
 }
+const reset = z
+  .array(z.strictObject({ id: uuid, version }))
+  .max(10000)
+  .optional();
+const placement = z.discriminatedUnion("mode", [
+  z.strictObject({
+    mode: z.enum(["manual", "manual-desc"]),
+    beforeId: uuid.nullable(),
+    afterId: uuid.nullable(),
+  }),
+  z.strictObject({ mode: sortMode.exclude(["manual", "manual-desc"]) }),
+]);
 export const commandSchema = z.discriminatedUnion("op", [
   action(
     "create",
@@ -43,12 +103,18 @@ export const commandSchema = z.discriminatedUnion("op", [
     }),
   ),
   action("setText", z.strictObject({ body })),
-  action("move", z.strictObject(parent)),
+  action("move", z.strictObject({ ...parent, slot: placement.optional() })),
+  action("setSort", z.strictObject({ mode: sortMode.nullable(), reset })),
+  action("setRootSort", z.strictObject({ mode: sortMode, reset })),
   action(
     "setFields",
     fieldSchema().refine((d) => Object.keys(d).length > 0),
   ),
   action("setLink", z.strictObject({ targetId: uuid, present: z.boolean() })),
+  action(
+    "resolveLink",
+    z.strictObject({ referenceId: uuid, targetId: uuid.nullable() }),
+  ),
   action("setArchived", z.strictObject({ archived: z.boolean() })),
   action("restoreText", z.strictObject({ fromVersion: version })),
   action("removeAttachment", z.strictObject({ attachmentId: uuid })),
@@ -69,8 +135,24 @@ export type Upload = {
 };
 export type RequestCommand = Command | Upload;
 export type Role = "owner" | "editor" | "viewer";
-export type Space = { id: string; name: string; role: Role; revision: string };
-export type Identity = { accountId: string; workspaces: Space[] };
+export type Space = {
+  rootSort?: SortMode;
+  sortVersion?: string;
+  id: string;
+  name: string;
+  role: Role;
+  revision: string;
+};
+export type Identity = {
+  transfers?: boolean;
+  guestMerge?: boolean;
+  username?: string;
+  captureAttempt?: string;
+  authMode?: "session" | "api_key";
+  scope?: ApiKeyScope;
+  accountId: string;
+  workspaces: Space[];
+};
 export type FileInfo = {
   id: string;
   itemId: string;
@@ -81,10 +163,17 @@ export type FileInfo = {
   createdBy: string;
 };
 export type Item = {
+  unresolved?: string[];
   id: string;
   parentId: string | null;
   version: string;
   sortKey: string;
+  sortDate?: string;
+  childSort?: SortMode | null;
+  createdAt?: string;
+  updatedAt?: string;
+  sourceCreatedAt?: string | null;
+  sourceUpdatedAt?: string | null;
   body: string;
   archived: boolean;
   completedAt: string | null;
@@ -109,12 +198,18 @@ export type Ack = {
   actorId: string;
   recordedAt: string;
   sortKey: string;
+  sortDate?: string;
+  childSort?: SortMode | null;
+  createdAt?: string;
+  updatedAt?: string;
   completedAt: string | null;
   attachment?: FileInfo;
 };
 export type HistoryEntry = {
   version: string;
   actorId: string;
+  apiKeyId?: string | null;
+  apiKeyName?: string | null;
   action: string;
   recordedAt: string;
   preview: string;
@@ -155,3 +250,16 @@ export function wouldCycle(
   }
   return false;
 }
+export type {
+  Selection,
+  Destination,
+  Preview,
+  Plan,
+  Summary,
+  TreeRow,
+  Source,
+  Receipt,
+  Description,
+  TransferStatus,
+  ExportScope,
+} from "./portable.ts";

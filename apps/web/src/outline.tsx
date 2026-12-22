@@ -5,10 +5,13 @@ import {
   type Fields,
   type HistoryEntry,
 } from "@cms/core/model";
+import { Attachment } from "./attachment";
+import { ItemActions } from "./transfer-actions";
 import { TextTree } from "./text-tree";
 import { itemPath, title, treeRows } from "./hierarchy";
 import { indexTree, apply } from "./tree";
 import { uuid, request, digest } from "./http";
+import { captureFile } from "./guest-store";
 import type { Sync } from "./sync";
 
 function Recovery({ sync }: { sync: Sync }) {
@@ -27,6 +30,20 @@ function Recovery({ sync }: { sync: Sync }) {
       <h2>
         Review {c.op} · {p.reason.replaceAll("_", " ")}
       </h2>
+      {["sorting_changed", "position_changed", "automatic_order"].includes(
+        p.reason,
+      ) && (
+        <p>
+          The list or its sorting changed. Cancel this operation, sync and
+          review the list again. Later drafts are still queued.
+        </p>
+      )}
+      {p.reason === "position_exhausted" && (
+        <p>
+          Cancel this operation and choose a wider gap, or move one of the
+          neighboring items to open the gap.
+        </p>
+      )}
       {p.reason === "content_required" && (
         <p>Add another piece of content before clearing the last one.</p>
       )}
@@ -44,7 +61,13 @@ function Recovery({ sync }: { sync: Sync }) {
             <textarea
               aria-label="Current"
               readOnly
-              value={text ? p.current.body : JSON.stringify(p.current)}
+              value={
+                text
+                  ? p.current.body
+                  : JSON.stringify(p.current, (key, value) =>
+                      key === "sortDate" ? undefined : value,
+                    )
+              }
             />
           </label>
         )}
@@ -140,6 +163,7 @@ function Versions({
           <small>
             v{r.version} · {r.action} ·{" "}
             {new Date(r.recordedAt).toLocaleString()} · {r.actorId}
+            {r.apiKeyName ? ` · via ${r.apiKeyName}` : ""}
           </small>
           <p>{r.preview}</p>
           <button
@@ -178,6 +202,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
   const [search, filter] = useState(""),
     [picker, pick] = useState<"move" | "link">(),
     [term, query] = useState("");
+  const [resolveRef, resolve] = useState<string>();
   const [showHistory, history] = useState(false),
     [error, report] = useState("");
   const [number, setNumber] = useState<string>(),
@@ -206,6 +231,13 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
     return parts.join(" / ");
   }
   const editing = sync.editable && !uploading;
+  const started = useRef(false);
+  useEffect(() => {
+    if (sync.guest && editing && !started.current) {
+      started.current = true;
+      if (!textMode && (!id || !visible.has(id))) add(null);
+    }
+  }, [editing]);
   const connected = sync.connected && !uploading;
   const fresh = !!draft && id === draft.id;
   function reveal(i?: Pick<Item, "parentId">) {
@@ -277,6 +309,65 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
       )
         setDraft(undefined);
     } else sync.enqueue({ op: "setText", itemId: row.id, data: { body } });
+  }
+  async function attach(selected: File) {
+    if (!item || !sync.connected) return;
+    if (sync.guest && selected.size > 10 * 1024 ** 2) {
+      report("Choose a file up to 10 MiB.");
+      return;
+    }
+    if (selected.size > 25 * 1024 * 1024) {
+      report("Choose a file up to 25 MiB.");
+      return;
+    }
+    sync.protectedChange = true;
+    if (sync.guest) sync.draw();
+    upload(true);
+    try {
+      if (sync.guest && navigator.storage?.estimate) {
+        const space = await navigator.storage.estimate().catch(() => undefined);
+        if (
+          space?.quota &&
+          space.usage !== undefined &&
+          space.quota - space.usage < selected.size
+        ) {
+          report(
+            "There may be too little space for this file. Free browser storage and retry.",
+          );
+          return;
+        }
+      }
+      const captured = sync.guest ? await captureFile(selected) : selected;
+      const checksum = await digest(captured);
+      const ok = sync.enqueue(
+        {
+          op: "upload",
+          itemId: item.id,
+          data: {
+            ...(fresh ? { parentId: item.parentId } : {}),
+            originalName: selected.name,
+            byteSize: String(selected.size),
+            mediaType: selected.type,
+            digest: checksum,
+          },
+        },
+        captured,
+      );
+      if (ok) {
+        setDraft((prev) => (prev?.id === item.id ? undefined : prev));
+        file(undefined);
+        report("");
+      } else
+        report(
+          sync.guest ? sync.message : "Reconnect and choose Upload again.",
+        );
+    } catch {
+      report("File could not be read.");
+    } finally {
+      sync.protectedChange = false;
+      if (sync.guest) sync.draw();
+      upload(false);
+    }
   }
   function fields(data: Fields) {
     if (!item) return;
@@ -489,6 +580,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                     {i.taskStatus === "done" ? "✓ " : ""}
                     {name(i)}
                   </button>
+                  {draft?.id !== i.id && <ItemActions id={i.id} compact />}
                   <button
                     aria-label={"Add child to " + name(i)}
                     disabled={!editing || draft?.id === i.id}
@@ -576,7 +668,23 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                   placeholder="Write something…"
                   aria-label="Text"
                   value={item.body}
-                  disabled={!sync.editable || restoring || (fresh && uploading)}
+                  onPaste={(e) => {
+                    const image = e.clipboardData.files[0];
+                    if (
+                      sync.guest &&
+                      connected &&
+                      image?.type.startsWith("image/")
+                    ) {
+                      e.preventDefault();
+                      void attach(image);
+                    }
+                  }}
+                  maxLength={250000}
+                  readOnly={!sync.editable || restoring || (fresh && uploading)}
+                  disabled={
+                    !sync.guest &&
+                    (!sync.editable || restoring || (fresh && uploading))
+                  }
                   onChange={(e) => editText(item, e.target.value)}
                   onBlur={() => {
                     if (sync.meta.queue.length && sync.online) void sync.sync();
@@ -632,12 +740,15 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                   >
                     Link to
                   </button>
-                  <button
-                    disabled={!connected || fresh || item.version === "0"}
-                    onClick={() => history(!showHistory)}
-                  >
-                    History
-                  </button>
+                  {!sync.guest && (
+                    <button
+                      disabled={!connected || fresh || item.version === "0"}
+                      onClick={() => history(!showHistory)}
+                    >
+                      History
+                    </button>
+                  )}
+                  {!fresh && <ItemActions id={item.id} />}
                 </div>
                 {picker && (
                   <div
@@ -785,6 +896,11 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                     new Date(item.completedAt).toLocaleString()}
                 </label>
                 <h3>Files</h3>
+                {sync.guest && (
+                  <small>
+                    Saved in this browser · 10 MiB per file · 50 MiB total
+                  </small>
+                )}
                 <div className="line">
                   <input
                     aria-label="Choose file"
@@ -794,41 +910,8 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                   />
                   <button
                     disabled={!connected || !selected}
-                    onClick={async () => {
-                      if (!selected) return;
-                      if (selected.size > 25 * 1024 * 1024) {
-                        report("Choose a file up to 25 MiB.");
-                        return;
-                      }
-                      upload(true);
-                      try {
-                        const checksum = await digest(selected);
-                        const ok = sync.enqueue(
-                          {
-                            op: "upload",
-                            itemId: item.id,
-                            data: {
-                              ...(fresh ? { parentId: item.parentId } : {}),
-                              originalName: selected.name,
-                              byteSize: String(selected.size),
-                              mediaType: selected.type,
-                              digest: checksum,
-                            },
-                          },
-                          selected,
-                        );
-                        if (ok) {
-                          setDraft((prev) =>
-                            prev?.id === item.id ? undefined : prev,
-                          );
-                          file(undefined);
-                          report("");
-                        } else report("Reconnect and choose Upload again.");
-                      } catch {
-                        report("File could not be read.");
-                      } finally {
-                        upload(false);
-                      }
+                    onClick={() => {
+                      if (selected) void attach(selected);
                     }}
                   >
                     Upload
@@ -837,20 +920,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                 {error && <p role="alert">{error}</p>}
                 {files.get(item.id)?.map((f) => (
                   <div className="line" key={f.id}>
-                    <a
-                      href={
-                        sync.online
-                          ? "/api/v1" +
-                            sync.path +
-                            "/items/" +
-                            item.id +
-                            "/attachments/" +
-                            f.id
-                          : undefined
-                      }
-                    >
-                      {f.originalName}
-                    </a>
+                    <Attachment sync={sync} file={f} />
                     <button
                       disabled={!connected}
                       onClick={() =>
@@ -880,6 +950,58 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                   </button>
                 </div>
                 <h3>Links</h3>
+                {item.unresolved?.map((ref) => (
+                  <div key={ref} className="line">
+                    <span>Outside this backup</span>
+                    {resolveRef === ref ? (
+                      <select
+                        aria-label="Resolve outside link"
+                        value=""
+                        disabled={!connected}
+                        onChange={(e) => {
+                          if (e.target.value)
+                            sync.enqueue({
+                              op: "resolveLink",
+                              itemId: item.id,
+                              data: {
+                                referenceId: ref,
+                                targetId: e.target.value,
+                              },
+                            });
+                        }}
+                      >
+                        <option value="">Link to an item…</option>
+                        {[...visible.values()]
+                          .filter((n) => n.id !== item.id)
+                          .map((n) => (
+                            <option key={n.id} value={n.id}>
+                              {path(n)}
+                            </option>
+                          ))}
+                      </select>
+                    ) : (
+                      <button
+                        disabled={!connected}
+                        onClick={() => resolve(ref)}
+                      >
+                        Resolve
+                      </button>
+                    )}
+                    <button
+                      disabled={!connected}
+                      onClick={() =>
+                        sync.enqueue({
+                          op: "resolveLink",
+                          itemId: item.id,
+                          data: { referenceId: ref, targetId: null },
+                        })
+                      }
+                    >
+                      Remove reference
+                    </button>
+                  </div>
+                ))}
+
                 {outgoing.get(item.id)?.map((k) => (
                   <div className="line" key={k}>
                     <button onClick={() => go(k)}>
@@ -889,7 +1011,10 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                       Unlink
                     </button>
                   </div>
-                )) ?? <small>No outgoing links</small>}
+                )) ??
+                  (!item.unresolved?.length && (
+                    <small>No outgoing links</small>
+                  ))}
                 <h3>Linked from</h3>
                 {incoming.get(item.id)?.map((k) => (
                   <button key={k} onClick={() => go(k)}>
