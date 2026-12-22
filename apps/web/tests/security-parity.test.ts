@@ -3020,3 +3020,386 @@ test("scoped snapshot exposes inherited boundary rootSort from hidden ancestor o
     ["Published documents", "Apple", "Banana", "Guides", "Mango", "Zebra"],
   );
 });
+
+test("in-flight metadata-refreshing request on the same browser does not overwrite rotated cookies from revoke-others or password change", async (t) => {
+  const { origin, db, password } = await fixture(t);
+
+  const loginJar = async (pass: string) => {
+    const res = await fetch(origin + "/api/v1/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({ username: "paul", password: pass }),
+    });
+    assert.equal(res.status, 200);
+    const cookie = res.headers.get("set-cookie")!.split(";")[0];
+    const { accountId } = (await res.json()) as { accountId: string };
+    return { cookie, accountId };
+  };
+
+  let browserCookie = "";
+  const applyResponseCookie = (res: Response) => {
+    const raw = res.headers.get("set-cookie");
+    if (raw) browserCookie = raw.split(";")[0];
+  };
+
+  const started = await loginJar(password);
+  browserCookie = started.cookie;
+  const accountId = started.accountId;
+  const me = await (
+    await fetch(origin + "/api/v1/me", { headers: { cookie: browserCookie } })
+  ).json();
+  const w = me.workspaces[0].id as string;
+
+  // Helper to run an overlapping metadata-refreshing write while the same browser rotates its session.
+  const exerciseRotationRace = async (
+    rotateRequest: () => Promise<Response>,
+  ) => {
+    const preRotationCookie = browserCookie;
+    const oldSeen = new Date(Date.now() - 10 * 60_000).toISOString();
+    await db.query(
+      "UPDATE session SET sess = jsonb_set(sess::jsonb, '{lastSeenAt}', to_jsonb($2::text))::json WHERE sess->>'accountId' = $1",
+      [accountId, oldSeen],
+    );
+
+    const locker = await db.connect();
+    try {
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE", [
+        w,
+      ]);
+
+      const delayedWrite = fetch(`${origin}/api/v1/workspaces/${w}/commands`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          cookie: browserCookie,
+          "X-CMS": "1",
+          "X-Expected-Account-Id": accountId,
+        },
+        body: JSON.stringify({
+          op: "create",
+          mutationId: randomUUID(),
+          itemId: randomUUID(),
+          baseVersion: "0",
+          data: { parentId: null, body: "Delayed same-browser write" },
+        }),
+      });
+
+      for (let i = 0; i < 100; i++) {
+        const waiting = await db.query(
+          "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        );
+        if (waiting.rowCount) break;
+        await wait(10);
+      }
+
+      // Rotation finishes FIRST and delivers a new replacement Set-Cookie.
+      const rotRes = await rotateRequest();
+      assert.equal(rotRes.status, 200);
+      applyResponseCookie(rotRes);
+      const rotatedCookie = browserCookie;
+      assert.notEqual(rotatedCookie, preRotationCookie);
+
+      // Delayed pre-rotation write finishes SECOND; apply any Set-Cookie in arrival order!
+      await locker.query("ROLLBACK");
+      const delayedRes = await delayedWrite;
+      assert.equal(delayedRes.status, 200);
+      assert.equal(delayedRes.headers.get("set-cookie"), null);
+      applyResponseCookie(delayedRes);
+      assert.equal(browserCookie, rotatedCookie);
+    } finally {
+      await locker.query("ROLLBACK").catch(() => {});
+      locker.release();
+    }
+
+    // Browser remains authenticated with its replacement cookie, while pre-rotation cookie is 401.
+    assert.equal(
+      (
+        await fetch(origin + "/api/v1/me", {
+          headers: { cookie: browserCookie },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await fetch(origin + "/api/v1/me", {
+          headers: { cookie: preRotationCookie },
+        })
+      ).status,
+      401,
+    );
+  };
+
+  // 1. Overlapping revoke-others
+  await exerciseRotationRace(() =>
+    fetch(origin + "/api/v1/sessions/revoke-others", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie: browserCookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": accountId,
+      },
+      body: "{}",
+    }),
+  );
+
+  // 2. Overlapping password change
+  const updatedPassword = "rotated-cookie-stays-valid-2027";
+  await exerciseRotationRace(() =>
+    fetch(origin + "/api/v1/account/password", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie: browserCookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": accountId,
+      },
+      body: JSON.stringify({
+        currentPassword: password,
+        newPassword: updatedPassword,
+      }),
+    }),
+  );
+});
+
+test("snapshot ETag distinguishes unrestricted ?root= representations from subtree-pinned credentials and deferred content_required ignores trailing structural commands", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const w = paul.w;
+
+  const parentA = randomUUID(),
+    branchB = randomUUID(),
+    otherDest = randomUUID(),
+    childText = randomUUID();
+
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: parentA,
+        baseVersion: "0",
+        data: { parentId: null, body: "Parent A" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: branchB,
+        baseVersion: "0",
+        data: { parentId: parentA, body: "Nested Branch B" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: otherDest,
+        baseVersion: "0",
+        data: { parentId: branchB, body: "Destination Folder" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: childText,
+        baseVersion: "0",
+        data: { parentId: branchB, body: "Initial text content" },
+      },
+    ],
+  });
+
+  const wsRead = await paul.call(
+    "/api-keys",
+    {
+      name: "Workspace Reader",
+      scope: "read",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      currentPassword: password,
+    },
+    201,
+  );
+  const pinnedRead = await paul.call(
+    "/api-keys",
+    {
+      name: "Pinned Branch B Reader",
+      scope: "read",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      rootItemId: branchB,
+      currentPassword: password,
+    },
+    201,
+  );
+  const pinnedWrite = await paul.call(
+    "/api-keys",
+    {
+      name: "Pinned Branch B Writer",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      rootItemId: branchB,
+      currentPassword: password,
+    },
+    201,
+  );
+
+  const getSubSnap = async (token: string, etag?: string) => {
+    const res = await fetch(
+      `${origin}/api/v1${paul.path}/snapshot?root=${branchB}`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(etag ? { "If-None-Match": etag } : {}),
+        },
+      },
+    );
+    const text = await res.text();
+    return {
+      status: res.status,
+      etag: res.headers.get("etag")!,
+      body: text ? JSON.parse(text) : null,
+    };
+  };
+
+  // 1. Unrestricted workspace key sees branchB.parentId === parentA; pinned key sees branchB.parentId === null; ETags differ!
+  const unres1 = await getSubSnap(wsRead.token);
+  assert.equal(unres1.status, 200);
+  assert.equal(
+    unres1.body.items.find((i: { id: string }) => i.id === branchB).parentId,
+    parentA,
+  );
+
+  const pinned1 = await getSubSnap(pinnedRead.token);
+  assert.equal(pinned1.status, 200);
+  assert.equal(
+    pinned1.body.items.find((i: { id: string }) => i.id === branchB).parentId,
+    null,
+  );
+  assert.notEqual(unres1.etag, pinned1.etag);
+
+  // Cross-submitting validators returns 200 with the caller's proper representation, while matching repeats return 304.
+  const pinnedWithUnresTag = await getSubSnap(pinnedRead.token, unres1.etag);
+  assert.equal(pinnedWithUnresTag.status, 200);
+  assert.equal(
+    pinnedWithUnresTag.body.items.find((i: { id: string }) => i.id === branchB)
+      .parentId,
+    null,
+  );
+
+  const unresWithPinnedTag = await getSubSnap(wsRead.token, pinned1.etag);
+  assert.equal(unresWithPinnedTag.status, 200);
+  assert.equal(
+    unresWithPinnedTag.body.items.find((i: { id: string }) => i.id === branchB)
+      .parentId,
+    parentA,
+  );
+
+  assert.equal((await getSubSnap(wsRead.token, unres1.etag)).status, 304);
+  assert.equal((await getSubSnap(pinnedRead.token, pinned1.etag)).status, 304);
+
+  // 2. Deferred content_required attributes the content-clearing command (index 0), ignoring trailing move (index 1) and setSort (index 2).
+  const revBefore = pinned1.body.revision;
+  const batchId = randomUUID(),
+    clearMutId = randomUUID(),
+    moveMutId = randomUUID(),
+    sortMutId = randomUUID();
+
+  const postBatch = async (payload: unknown) => {
+    const res = await fetch(`${origin}/api/v1${paul.path}/commands/batch`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${pinnedWrite.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  const failBatch = await postBatch({
+    batchId,
+    commands: [
+      {
+        op: "setText",
+        mutationId: clearMutId,
+        itemId: childText,
+        baseVersion: "1",
+        data: { body: "" },
+      },
+      {
+        op: "move",
+        mutationId: moveMutId,
+        itemId: childText,
+        baseVersion: "2",
+        data: { parentId: otherDest },
+      },
+      {
+        op: "setSort",
+        mutationId: sortMutId,
+        itemId: childText,
+        baseVersion: "3",
+        data: { mode: "name" },
+      },
+    ],
+  });
+  assert.equal(failBatch.status, 422);
+  assert.equal(failBatch.body.code, "content_required");
+  assert.equal(failBatch.body.itemId, childText);
+  assert.equal(failBatch.body.commandIndex, 0);
+  assert.equal(failBatch.body.mutationId, clearMutId);
+
+  // Verify complete rollback: no item edits, no revision bump, no history, no receipts.
+  const unchangedChild = await paul.call(`${paul.path}/items/${childText}`);
+  assert.equal(unchangedChild.version, "1");
+  assert.equal(unchangedChild.parentId, branchB);
+  assert.equal(unchangedChild.childSort, null);
+  assert.equal(unchangedChild.body, "Initial text content");
+  assert.equal((await getSubSnap(pinnedRead.token)).body.revision, revBefore);
+  assert.equal(
+    (
+      await db.query(
+        "SELECT 1 FROM mutation_receipts WHERE mutation_id = ANY($1::uuid[])",
+        [[batchId, clearMutId, moveMutId, sortMutId]],
+      )
+    ).rowCount,
+    0,
+  );
+
+  // Resubmit with corrected index 0 command using the same batchId and mutationIds -> commits once and replays idempotently.
+  const fixedPayload = {
+    batchId,
+    commands: [
+      {
+        op: "setText",
+        mutationId: clearMutId,
+        itemId: childText,
+        baseVersion: "1",
+        data: { body: "Updated non-empty text" },
+      },
+      {
+        op: "move",
+        mutationId: moveMutId,
+        itemId: childText,
+        baseVersion: "2",
+        data: { parentId: otherDest },
+      },
+      {
+        op: "setSort",
+        mutationId: sortMutId,
+        itemId: childText,
+        baseVersion: "3",
+        data: { mode: "name" },
+      },
+    ],
+  };
+  const committed = await postBatch(fixedPayload);
+  assert.equal(committed.status, 200);
+  assert.equal(
+    BigInt(committed.body.workspaceRevision),
+    BigInt(revBefore) + 1n,
+  );
+  const replayed = await postBatch(fixedPayload);
+  assert.equal(replayed.status, 200);
+  assert.deepEqual(replayed.body, committed.body);
+});

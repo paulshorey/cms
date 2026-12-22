@@ -55,6 +55,20 @@ function legacyCanonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
+// Structural operations (move, setSort, setRootSort, setArchived) cannot add or
+// remove qualifying item content, so they must never overwrite attribution for
+// an earlier command that emptied an item in the same batch.
+const contentAffectingOps = new Set<RequestCommand["op"]>([
+  "create",
+  "setText",
+  "restoreText",
+  "setFields",
+  "setLink",
+  "resolveLink",
+  "removeAttachment",
+  "upload",
+]);
+
 async function link(
   db: DB,
   w: string,
@@ -581,7 +595,7 @@ export async function mutateBatch(
       if (options.rootItemId) await active(db, w, options.rootItemId);
 
       const results: Ack[] = [];
-      const lastTouchedByItem = new Map<
+      const lastContentChangeByItem = new Map<
         string,
         { commandIndex: number; mutationId: string }
       >();
@@ -596,20 +610,12 @@ export async function mutateBatch(
           });
           if (ack.changed) {
             anyChanged = true;
-            if (cmd.op !== "setRootSort") {
-              lastTouchedByItem.set(cmd.itemId, {
+            if (cmd.op !== "setRootSort" && contentAffectingOps.has(cmd.op)) {
+              lastContentChangeByItem.set(cmd.itemId, {
                 commandIndex: index,
                 mutationId: cmd.mutationId,
               });
             }
-          } else if (
-            cmd.op !== "setRootSort" &&
-            !lastTouchedByItem.has(cmd.itemId)
-          ) {
-            lastTouchedByItem.set(cmd.itemId, {
-              commandIndex: index,
-              mutationId: cmd.mutationId,
-            });
           }
           results.push(ack);
         } catch (err) {
@@ -631,8 +637,8 @@ export async function mutateBatch(
         }
       }
 
-      const touchedIds = [...lastTouchedByItem.keys()];
-      if (touchedIds.length) {
+      const contentChangedIds = [...lastContentChangeByItem.keys()];
+      if (contentChangedIds.length) {
         const emptyRows = (
           await db.query<{ id: string }>(
             `SELECT i.id
@@ -640,7 +646,7 @@ export async function mutateBatch(
              WHERE i.workspace_id = $1
                AND i.id = ANY($2::uuid[])
                AND item_lacks_content(i.id)`,
-            [w, touchedIds],
+            [w, contentChangedIds],
           )
         ).rows;
         if (emptyRows.length) {
@@ -648,7 +654,7 @@ export async function mutateBatch(
           let chosen:
             | { itemId: string; commandIndex: number; mutationId: string }
             | undefined;
-          for (const [itemId, info] of lastTouchedByItem) {
+          for (const [itemId, info] of lastContentChangeByItem) {
             if (!emptySet.has(itemId)) continue;
             if (!chosen || info.commandIndex < chosen.commandIndex) {
               chosen = { itemId, ...info };

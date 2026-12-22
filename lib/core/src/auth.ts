@@ -491,6 +491,48 @@ export async function changeAccountPassword(
   });
 }
 
+export async function touchAccountSession(
+  pool: pg.Pool,
+  input: {
+    sid: string;
+    accountId: string;
+    createdAt: string;
+    lastSeenAt: string;
+    ip: string;
+    userAgent?: string;
+    expireMs: number;
+  },
+) {
+  await pool
+    .query(
+      `UPDATE session
+       SET sess = (
+             sess::jsonb ||
+             jsonb_build_object(
+               'createdAt', $3::text,
+               'lastSeenAt', $4::text,
+               'ip', $5::text
+             ) ||
+             CASE WHEN $6::text IS NOT NULL
+               THEN jsonb_build_object('userAgent', $6::text)
+               ELSE '{}'::jsonb
+             END
+           )::json,
+           expire = to_timestamp($7)
+       WHERE sid = $1 AND sess->>'accountId' = $2`,
+      [
+        input.sid,
+        input.accountId,
+        input.createdAt,
+        input.lastSeenAt,
+        input.ip,
+        input.userAgent ?? null,
+        Math.ceil(input.expireMs / 1000),
+      ],
+    )
+    .catch(() => {});
+}
+
 export async function listAccountSessions(
   pool: pg.Pool,
   accountId: string,
@@ -533,18 +575,26 @@ export async function listAccountSessions(
       ).getTime();
       const createdAt =
         typeof row.sess.createdAt === "string" ? row.sess.createdAt : null;
+      const lastSeenAt =
+        typeof row.sess.lastSeenAt === "string" ? row.sess.lastSeenAt : null;
       const createdMs = createdAt ? Date.parse(createdAt) : Number.NaN;
-      const effectiveExpireMs =
-        maxAgeMs !== undefined && !Number.isNaN(createdMs)
-          ? Math.min(storeExpireMs, createdMs + maxAgeMs)
-          : storeExpireMs;
+      const lastSeenMs = lastSeenAt ? Date.parse(lastSeenAt) : Number.NaN;
+      let effectiveExpireMs = storeExpireMs;
+      if (maxAgeMs !== undefined && !Number.isNaN(createdMs)) {
+        effectiveExpireMs = Math.min(effectiveExpireMs, createdMs + maxAgeMs);
+      }
+      if (idleTimeoutMs !== undefined && !Number.isNaN(lastSeenMs)) {
+        effectiveExpireMs = Math.min(
+          effectiveExpireMs,
+          lastSeenMs + idleTimeoutMs,
+        );
+      }
       const expiresAt = new Date(effectiveExpireMs).toISOString();
       return {
         id: sessionSummaryKey(row.sid),
         current: Boolean(currentSessionId && row.sid === currentSessionId),
         createdAt,
-        lastSeenAt:
-          typeof row.sess.lastSeenAt === "string" ? row.sess.lastSeenAt : null,
+        lastSeenAt,
         expiresAt,
         userAgent:
           typeof row.sess.userAgent === "string" ? row.sess.userAgent : null,

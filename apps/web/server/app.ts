@@ -52,6 +52,7 @@ import {
   snapshotFor,
   snapshotMeta,
   spaces,
+  touchAccountSession,
   transaction,
   type ApiKeySessionGuard,
   type AuthenticatedApiKey,
@@ -903,16 +904,29 @@ export function application({
       nowMs - lastSeenMs >= sessionTouchIntervalMs ||
       req.session.ip !== ip
     ) {
+      // Persist routine session metadata directly via conditional UPDATE
+      // without mutating req.session in memory, so express-session never emits
+      // a late Set-Cookie header that could overwrite a concurrent rotation.
       const nowIso = new Date(nowMs).toISOString();
-      if (!req.session.createdAt) {
-        req.session.createdAt = deriveLegacyCreatedAt(req, nowMs);
-      }
-      req.session.lastSeenAt = nowIso;
-      req.session.ip = ip;
-      req.session.userAgent =
-        sanitizeUserAgent(req.get("user-agent")) ?? req.session.userAgent;
-      applySessionCookieDeadline(req, req.session.createdAt, nowMs);
-      res.locals.sessionTouched = true;
+      const effectiveCreatedAt =
+        req.session.createdAt ?? deriveLegacyCreatedAt(req, nowMs);
+      const createdAtMs = Date.parse(effectiveCreatedAt);
+      const rawExpireMs = req.session.cookie?.expires
+        ? new Date(req.session.cookie.expires).getTime()
+        : nowMs + sessionMaxAgeMs;
+      const cappedExpireMs = Number.isNaN(createdAtMs)
+        ? rawExpireMs
+        : Math.min(rawExpireMs, createdAtMs + sessionMaxAgeMs);
+      await touchAccountSession(pool, {
+        sid: req.sessionID,
+        accountId: actor,
+        createdAt: effectiveCreatedAt,
+        lastSeenAt: nowIso,
+        ip,
+        userAgent:
+          sanitizeUserAgent(req.get("user-agent")) ?? req.session.userAgent,
+        expireMs: cappedExpireMs,
+      });
     }
 
     res.locals.actor = actor;
@@ -1062,7 +1076,6 @@ export function application({
 
   api.get("/sessions", async (req, res) => {
     requireSession(res);
-    if (res.locals.sessionTouched) await saveSession(req);
     res.json(
       await listAccountSessions(
         pool,
@@ -1330,7 +1343,8 @@ export function application({
         const role = apiKey
           ? effectiveKeyRole(space.role, apiKey.scope)
           : space.role;
-        const etag = `"w:${w}:r:${space.revision}:${role}${rootItem ? ":" + rootItem.id : ""}"`;
+        const scopeTag = apiKey?.rootItemId ? `:s:${apiKey.rootItemId}` : "";
+        const etag = `"w:${w}:r:${space.revision}:${role}${scopeTag}${rootItem ? ":" + rootItem.id : ""}"`;
         if (matchesIfNoneMatch(ifNoneMatch, etag))
           return { etag, notModified: true as const };
         const data = await snapshotFor(db, space, rootItem, apiKey?.rootItemId);

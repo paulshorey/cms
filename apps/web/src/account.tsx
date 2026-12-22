@@ -204,7 +204,8 @@ export function AccountModal({
     <Modal name="Account & security" close={close}>
       <p>
         Signed in as <strong>{me.username ?? me.accountId}</strong>. Manage your
-        password and active browser sessions.
+        password and active browser sessions (sessions expire after 14 days of
+        inactivity, up to 30 days after sign-in).
       </p>
 
       {status && (
