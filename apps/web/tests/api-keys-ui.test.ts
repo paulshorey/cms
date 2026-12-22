@@ -4312,3 +4312,391 @@ test("background workspace membership promotions never silently widen a subtree 
     404,
   );
 });
+
+test("delayed key-creation responses preserve newer subtree drafts and background scope-review requirements, and browser session rotation keeps Sync signed in across obsolete 401 sync responses with exact-once queued edit recovery", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const editor = await client("editor");
+
+  const spaceA = randomUUID(),
+    spaceB = randomUUID(),
+    subtreeA = randomUUID(),
+    subtreeB = randomUUID(),
+    noteId = randomUUID();
+  await paul.call("/workspaces", { id: spaceA, name: "Draft Guard Alpha" });
+  await paul.call("/workspaces", { id: spaceB, name: "Draft Guard Beta" });
+  await paul.call(`/workspaces/${spaceA}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: subtreeA,
+        baseVersion: "0",
+        data: { parentId: null, body: "Subtree Alpha" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: subtreeB,
+        baseVersion: "0",
+        data: { parentId: null, body: "Subtree Bravo" },
+      },
+    ],
+  });
+  await paul.call(`${paul.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: noteId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Initial rotation sync note" },
+  });
+
+  await paul.call(
+    `/workspaces/${spaceA}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  await paul.call(
+    `/workspaces/${spaceB}/members/${editor.actor}`,
+    { role: "viewer" },
+    200,
+    "PUT",
+  );
+
+  const browser = await chromium.launch();
+  const ctxEditor = await browser.newContext();
+  ctxEditor.setDefaultTimeout(10000);
+  const pEditor = await ctxEditor.newPage();
+  const ctxPaul1 = await browser.newContext();
+  ctxPaul1.setDefaultTimeout(10000);
+  const pPaul1 = await ctxPaul1.newPage();
+  const ctxPaul2 = await browser.newContext();
+  ctxPaul2.setDefaultTimeout(10000);
+  const pPaul2 = await ctxPaul2.newPage();
+  const errors: string[] = [];
+  for (const page of [pEditor, pPaul1, pPaul2])
+    page.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await pEditor.setViewportSize({ width: 390, height: 840 });
+  await pEditor.goto(origin + "/login");
+  await pEditor.getByLabel("Username").fill("editor");
+  await pEditor.getByLabel("Password").fill(password);
+  await click(pEditor, "Sign in");
+  await load(pEditor);
+
+  // --- PART 1 (R1): Delayed 201 creation response preserves newer subtree draft AND background scope-review requirement ---
+  await click(pEditor, "API keys");
+  const keyDialog = pEditor.getByRole("dialog", { name: "API keys" });
+  await keyDialog.getByText("No active API keys.").waitFor();
+  const wsGroup = keyDialog.getByRole("group", { name: "Workspaces" });
+  await wsGroup.getByLabel(/Personal/).uncheck();
+  await wsGroup.getByLabel(/Draft Guard Alpha/).check();
+  await wsGroup.getByLabel(/Draft Guard Beta/).check();
+  await keyDialog.getByLabel("Permission").selectOption("write");
+
+  // 1a. Submit creation for Subtree Alpha; while delayed, switch Subtree scope to Subtree Bravo and prepare next draft!
+  let releaseCreate1!: () => void;
+  let markCreate1Committed!: () => void;
+  const create1Committed = new Promise<void>((r) => {
+    markCreate1Committed = r;
+  });
+  const create1Gate = new Promise<void>((r) => {
+    releaseCreate1 = r;
+  });
+  let interceptCreate1 = true;
+  const submittedCreatePayloads: Record<string, unknown>[] = [];
+  await pEditor.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "POST") {
+      submittedCreatePayloads.push(
+        JSON.parse(route.request().postData() ?? "{}"),
+      );
+      if (interceptCreate1) {
+        interceptCreate1 = false;
+        const committed = await route.fetch();
+        assert.equal(committed.status(), 201);
+        markCreate1Committed();
+        await create1Gate;
+        await route.fulfill({ response: committed });
+        return;
+      }
+    }
+    await route.continue();
+  });
+
+  await keyDialog.getByLabel("Subtree scope").selectOption(subtreeA);
+  await keyDialog.getByLabel("Key name").fill("First Alpha Subtree Key");
+  await keyDialog.getByLabel("Current password").fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await create1Committed;
+
+  // Before first response arrives, user selects Subtree Bravo and starts configuring Second Bravo Subtree Key!
+  await keyDialog.getByLabel("Subtree scope").selectOption(subtreeB);
+  await keyDialog.getByLabel("Key name").fill("Second Bravo Subtree Key");
+  await keyDialog.getByLabel("Current password").fill(password);
+
+  releaseCreate1();
+  await keyDialog.getByLabel("API key for First Alpha Subtree Key").waitFor();
+  // Verify curl snippet uses $CMS_API_KEY env var rather than embedding plaintext in shell commands!
+  assert.match(
+    await keyDialog.locator("pre.key-snippet").innerText(),
+    /\$CMS_API_KEY/,
+  );
+
+  // Newer Subtree Bravo selection and new key name MUST survive (never reset to Entire workspace)!
+  assert.equal(
+    await keyDialog.getByLabel("Subtree scope").inputValue(),
+    subtreeB,
+  );
+  assert.equal(
+    await keyDialog.getByLabel("Key name").inputValue(),
+    "Second Bravo Subtree Key",
+  );
+  await keyDialog
+    .getByTestId("grant-summary")
+    .filter({
+      hasText: new RegExp(
+        `Draft Guard Alpha → subtree “Subtree Bravo” \\(${subtreeB.slice(0, 8)}\\)`,
+      ),
+    })
+    .waitFor();
+
+  // 1b. Submit Second Bravo Subtree Key while delayed; during the delay, promote editor on Draft Guard Beta and trigger focus /me sync!
+  let releaseCreate2!: () => void;
+  let markCreate2Committed!: () => void;
+  const create2Committed = new Promise<void>((r) => {
+    markCreate2Committed = r;
+  });
+  const create2Gate = new Promise<void>((r) => {
+    releaseCreate2 = r;
+  });
+  let interceptCreate2 = true;
+  await pEditor.unroute("**/api/v1/api-keys");
+  await pEditor.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "POST") {
+      submittedCreatePayloads.push(
+        JSON.parse(route.request().postData() ?? "{}"),
+      );
+      if (interceptCreate2) {
+        interceptCreate2 = false;
+        const committed = await route.fetch();
+        assert.equal(committed.status(), 201);
+        markCreate2Committed();
+        await create2Gate;
+        await route.fulfill({ response: committed });
+        return;
+      }
+    }
+    await route.continue();
+  });
+
+  pEditor.once("dialog", (d) => void d.accept());
+  await keyDialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await create2Committed;
+  assert.equal(submittedCreatePayloads[0]?.rootItemId, subtreeA);
+  assert.equal(submittedCreatePayloads[1]?.rootItemId, subtreeB);
+
+  // Background membership promotion + focus sync occurs BEFORE Create 2's delayed response arrives!
+  await paul.call(
+    `/workspaces/${spaceB}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  const focusMeDone = pEditor.waitForResponse(
+    (res) =>
+      res.url().endsWith("/api/v1/me") &&
+      res.request().method() === "GET" &&
+      res.status() === 200,
+  );
+  await pEditor.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await focusMeDone;
+  await keyDialog.getByTestId("scope-review-notice").waitFor();
+
+  // Release Create 2's older response -> MUST NOT clear pendingScopeReview or drop Subtree Bravo!
+  releaseCreate2();
+  await keyDialog.getByLabel("API key for Second Bravo Subtree Key").waitFor();
+  await keyDialog.getByTestId("scope-review-notice").waitFor();
+  assert.equal(
+    await keyDialog.getByLabel("Subtree scope").inputValue(),
+    subtreeB,
+  );
+  assert.equal(await keyDialog.getByLabel("Current password").inputValue(), "");
+  await pEditor.unrouteAll({ behavior: "ignoreErrors" });
+
+  // --- PART 2 (R3): Session rotation (revoke-others AND password change) reconciles obsolete 401 Sync responses and recovers pending edits exact-once ---
+  for (const page of [pPaul1, pPaul2]) {
+    await page.setViewportSize({ width: 390, height: 840 });
+    await page.goto(origin + "/login");
+    await page.getByLabel("Username").fill("paul");
+    await page.getByLabel("Password").fill(password);
+    await click(page, "Sign in");
+    await load(page);
+  }
+
+  // 2a. Pending unacknowledged edit started with old session returns 401 after Sign out other sessions rotates cookie ->
+  // Sync probes /me under replacement cookie, stays in workspace, and commits original mutationId exact-once!
+  await click(pPaul1, "Initial rotation sync note");
+  let releaseOldRevokeOthersCmd!: () => void;
+  let markOldRevokeOthersCmdStarted!: () => void;
+  const oldRevokeOthersCmdStarted = new Promise<void>((r) => {
+    markOldRevokeOthersCmdStarted = r;
+  });
+  const oldRevokeOthersCmdGate = new Promise<void>((r) => {
+    releaseOldRevokeOthersCmd = r;
+  });
+  const seenRevokeOthersMutations: {
+    mutationId: string;
+    baseVersion: string;
+  }[] = [];
+  let failFirstCmd401 = true;
+  await pPaul1.route("**/api/v1/workspaces/*/commands", async (route) => {
+    const body = JSON.parse(route.request().postData() ?? "{}") as {
+      mutationId: string;
+      baseVersion: string;
+    };
+    seenRevokeOthersMutations.push({
+      mutationId: body.mutationId,
+      baseVersion: body.baseVersion,
+    });
+    if (failFirstCmd401) {
+      failFirstCmd401 = false;
+      markOldRevokeOthersCmdStarted();
+      await oldRevokeOthersCmdGate;
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await pPaul1
+    .getByLabel("Text")
+    .fill("Edited across revoke-others session rotation");
+  await oldRevokeOthersCmdStarted;
+
+  await click(pPaul1, "Account");
+  const accDialog = pPaul1.getByRole("dialog", { name: "Account & security" });
+  await accDialog.getByText("Active sessions (3)").waitFor();
+  pPaul1.once("dialog", (d) => void d.accept());
+  await accDialog
+    .getByRole("button", { name: "Sign out other sessions", exact: true })
+    .click();
+  await accDialog.getByText(/Signed out 2 other browser sessions\./).waitFor();
+
+  // Release the older in-flight command's 401 AFTER the replacement cookie is established!
+  releaseOldRevokeOthersCmd();
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await accDialog.waitFor({ state: "hidden" });
+
+  // User stays signed in inside the workspace and Sync replays the exact original mutationId + baseVersion to reach Synced!
+  await load(pPaul1);
+  assert.equal(await pPaul1.getByLabel("Username").count(), 0);
+  assert.equal(seenRevokeOthersMutations.length, 2);
+  assert.deepEqual(seenRevokeOthersMutations[1], seenRevokeOthersMutations[0]);
+  await pPaul1.unroute("**/api/v1/workspaces/*/commands");
+
+  const afterRevokeOthersItem = (
+    await db.query<{ body: string; version: string }>(
+      "SELECT body, version::text AS version FROM items WHERE workspace_id = $1 AND id = $2",
+      [paul.w, noteId],
+    )
+  ).rows[0];
+  assert.equal(
+    afterRevokeOthersItem.body,
+    "Edited across revoke-others session rotation",
+  );
+  assert.equal(afterRevokeOthersItem.version, "2");
+
+  // 2b. Committed edit whose HTTP response is replaced by an obsolete 401 after Change password rotates cookie ->
+  // Sync stays signed in, replays original mutationId, and recovers existing committed receipt exact-once (version stays "3")!
+  let releaseOldPwCmd!: () => void;
+  let markOldPwCmdCommitted!: () => void;
+  const oldPwCmdCommitted = new Promise<void>((r) => {
+    markOldPwCmdCommitted = r;
+  });
+  const oldPwCmdGate = new Promise<void>((r) => {
+    releaseOldPwCmd = r;
+  });
+  const seenPwMutations: { mutationId: string; baseVersion: string }[] = [];
+  let interceptFirstPwCmd = true;
+  await pPaul1.route("**/api/v1/workspaces/*/commands", async (route) => {
+    const body = JSON.parse(route.request().postData() ?? "{}") as {
+      mutationId: string;
+      baseVersion: string;
+    };
+    seenPwMutations.push({
+      mutationId: body.mutationId,
+      baseVersion: body.baseVersion,
+    });
+    if (interceptFirstPwCmd) {
+      interceptFirstPwCmd = false;
+      const liveCommitted = await route.fetch();
+      assert.equal(liveCommitted.status(), 200);
+      markOldPwCmdCommitted();
+      await oldPwCmdGate;
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await pPaul1
+    .getByLabel("Text")
+    .fill("Committed edit across password-change rotation");
+  await oldPwCmdCommitted;
+
+  const rotatedPass = "paul-rotated-sync-2027!";
+  await click(pPaul1, "Account");
+  await accDialog.getByText("Active sessions (1)").waitFor();
+  await accDialog.getByLabel("Current password").fill(password);
+  await accDialog.getByLabel("New password", { exact: true }).fill(rotatedPass);
+  await accDialog.getByLabel("Confirm new password").fill(rotatedPass);
+  await accDialog
+    .getByRole("button", { name: "Update password", exact: true })
+    .click();
+  await accDialog.getByText(/Password updated\./).waitFor();
+
+  // Release obsolete 401 AFTER password change rotated the session cookie!
+  releaseOldPwCmd();
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await accDialog.waitFor({ state: "hidden" });
+
+  await load(pPaul1);
+  assert.equal(await pPaul1.getByLabel("Username").count(), 0);
+  assert.equal(seenPwMutations.length, 2);
+  assert.deepEqual(seenPwMutations[1], seenPwMutations[0]);
+
+  // Verify exact-once receipt recovery: item version incremented once ("2" -> "3"), with 1 receipt for that mutationId!
+  const finalItemRow = (
+    await db.query<{ body: string; version: string; receipts: number }>(
+      `SELECT i.body, i.version::text AS version,
+         (SELECT count(*)::int FROM mutation_receipts WHERE workspace_id = $1 AND mutation_id = $3) AS receipts
+       FROM items i
+       WHERE i.workspace_id = $1 AND i.id = $2`,
+      [paul.w, noteId, seenPwMutations[0].mutationId],
+    )
+  ).rows[0];
+  assert.equal(
+    finalItemRow.body,
+    "Committed edit across password-change rotation",
+  );
+  assert.equal(finalItemRow.version, "3");
+  assert.equal(finalItemRow.receipts, 1);
+});

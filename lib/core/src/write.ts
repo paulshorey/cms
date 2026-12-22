@@ -564,7 +564,6 @@ export async function mutateBatch(
         commandIndex: number;
         mutationId: string;
         itemId: string;
-        includeArchived: boolean;
       }
     | undefined;
 
@@ -646,7 +645,6 @@ export async function mutateBatch(
                 commandIndex: index,
                 mutationId: cmd.mutationId,
                 itemId: cmd.itemId,
-                includeArchived: cmd.op === "setArchived" && !cmd.data.archived,
               };
             }
             throw new Fault(err.status, err.code, {
@@ -750,19 +748,17 @@ export async function mutateBatch(
             options.credentialGuard,
             false,
           );
-          if (!failure.includeArchived) {
-            try {
-              return await detail(db, w, failure.itemId, {
-                rootItemId: options.rootItemId,
-              });
-            } catch (activeErr) {
-              if (!(
-                activeErr instanceof Fault &&
-                activeErr.status === 404 &&
-                activeErr.code === "unavailable"
-              )) {
-                throw activeErr;
-              }
+          try {
+            return await detail(db, w, failure.itemId, {
+              rootItemId: options.rootItemId,
+            });
+          } catch (activeErr) {
+            if (!(
+              activeErr instanceof Fault &&
+              activeErr.status === 404 &&
+              activeErr.code === "unavailable"
+            )) {
+              throw activeErr;
             }
           }
           return detail(db, w, failure.itemId, {

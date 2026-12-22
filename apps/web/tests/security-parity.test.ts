@@ -5331,7 +5331,7 @@ test("batch stale_version conflict recovery returns committed archived or ancest
 });
 
 test("batch stale_version conflict recovery on an active item omits archived and ancestor-hidden outgoing/backlink relationships identically to single-command conflicts across sessions and subtree write keys", async (t) => {
-  const { origin, client, password } = await fixture(t);
+  const { origin, db, client, password } = await fixture(t);
   const paul = await client("paul");
   const w = paul.w;
 
@@ -5569,4 +5569,159 @@ test("batch stale_version conflict recovery on an active item omits archived and
   assert.equal(archivedBatchConflict.current.archived, true);
   assert.deepEqual(archivedBatchConflict.current.outgoing, [activeHub]);
   assert.deepEqual(archivedBatchConflict.current.backlinks, [activeHub]);
+
+  // 4. Archive-then-stale-unarchive in one failed batch on an item that is ACTIVE in committed state:
+  // after rollback, committed activeHub is still active at v5, so `current` must match ordinary active detail
+  // (omitting archived/ancestor-hidden links and archive metadata) across both browser sessions and subtree write keys!
+  const beforeCounts = (
+    await db.query<{
+      rev: string;
+      ver: string;
+      histCount: number;
+      receiptCount: number;
+    }>(
+      `SELECT
+         (SELECT revision::text FROM workspaces WHERE id = $1) AS rev,
+         (SELECT version::text FROM items WHERE workspace_id = $1 AND id = $2) AS ver,
+         (SELECT count(*)::int FROM item_revisions WHERE workspace_id = $1) AS "histCount",
+         (SELECT count(*)::int FROM mutation_receipts WHERE workspace_id = $1) AS "receiptCount"`,
+      [w, activeHub],
+    )
+  ).rows[0];
+
+  const retryBatchId = randomUUID(),
+    mTempArchive = randomUUID(),
+    mTempUnarchive = randomUUID();
+  const reverseSessionConflict = await paul.call(
+    `${paul.path}/commands/batch`,
+    {
+      batchId: retryBatchId,
+      commands: [
+        {
+          op: "setArchived",
+          mutationId: mTempArchive,
+          itemId: activeHub,
+          baseVersion: "5",
+          data: { archived: true },
+        },
+        {
+          op: "setArchived",
+          mutationId: mTempUnarchive,
+          itemId: activeHub,
+          baseVersion: "5",
+          data: { archived: false },
+        },
+      ],
+    },
+    409,
+  );
+  assert.equal(reverseSessionConflict.commandIndex, 1);
+  assert.equal(reverseSessionConflict.mutationId, mTempUnarchive);
+  assert.deepEqual(reverseSessionConflict.current, activeItemDetail);
+  assert.equal("canUnarchive" in reverseSessionConflict.current, false);
+  assert.equal("hiddenByAncestor" in reverseSessionConflict.current, false);
+
+  const reverseKeyRes = await fetch(
+    `${origin}/api/v1/workspaces/${w}/commands/batch`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${subKey.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        batchId: randomUUID(),
+        commands: [
+          {
+            op: "setArchived",
+            mutationId: randomUUID(),
+            itemId: activeHub,
+            baseVersion: "5",
+            data: { archived: true },
+          },
+          {
+            op: "setArchived",
+            mutationId: randomUUID(),
+            itemId: activeHub,
+            baseVersion: "5",
+            data: { archived: false },
+          },
+        ],
+      }),
+    },
+  );
+  assert.equal(reverseKeyRes.status, 409);
+  const reverseKeyConflict = (await reverseKeyRes.json()) as {
+    commandIndex: number;
+    current: Record<string, unknown>;
+  };
+  assert.equal(reverseKeyConflict.commandIndex, 1);
+  assert.deepEqual(reverseKeyConflict.current, singleKeyConflict.current);
+  assert.equal("canUnarchive" in reverseKeyConflict.current, false);
+  assert.equal("hiddenByAncestor" in reverseKeyConflict.current, false);
+
+  // Failed batches left versions, workspace revision, item_revisions, and mutation_receipts completely unchanged!
+  const afterRollbackCounts = (
+    await db.query<{
+      rev: string;
+      ver: string;
+      histCount: number;
+      receiptCount: number;
+    }>(
+      `SELECT
+         (SELECT revision::text FROM workspaces WHERE id = $1) AS rev,
+         (SELECT version::text FROM items WHERE workspace_id = $1 AND id = $2) AS ver,
+         (SELECT count(*)::int FROM item_revisions WHERE workspace_id = $1) AS "histCount",
+         (SELECT count(*)::int FROM mutation_receipts WHERE workspace_id = $1) AS "receiptCount"`,
+      [w, activeHub],
+    )
+  ).rows[0];
+  assert.deepEqual(afterRollbackCounts, beforeCounts);
+
+  // Corrected retry reusing the original batchId and mutationIds succeeds once and replays idempotently!
+  const correctedReverse = await paul.call(`${paul.path}/commands/batch`, {
+    batchId: retryBatchId,
+    commands: [
+      {
+        op: "setArchived",
+        mutationId: mTempArchive,
+        itemId: activeHub,
+        baseVersion: "5",
+        data: { archived: true },
+      },
+      {
+        op: "setArchived",
+        mutationId: mTempUnarchive,
+        itemId: activeHub,
+        baseVersion: "6",
+        data: { archived: false },
+      },
+    ],
+  });
+  assert.equal(correctedReverse.changed, true);
+  assert.equal(correctedReverse.results[1].version, "7");
+  assert.equal(
+    BigInt(correctedReverse.workspaceRevision),
+    BigInt(beforeCounts.rev) + 1n,
+  );
+  const replayedReverse = await paul.call(`${paul.path}/commands/batch`, {
+    batchId: retryBatchId,
+    commands: [
+      {
+        op: "setArchived",
+        mutationId: mTempArchive,
+        itemId: activeHub,
+        baseVersion: "5",
+        data: { archived: true },
+      },
+      {
+        op: "setArchived",
+        mutationId: mTempUnarchive,
+        itemId: activeHub,
+        baseVersion: "6",
+        data: { archived: false },
+      },
+    ],
+  });
+  assert.deepEqual(replayedReverse, correctedReverse);
 });

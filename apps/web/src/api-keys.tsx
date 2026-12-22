@@ -209,6 +209,8 @@ export function ApiKeysModal({
   const [error, setError] = useState("");
   const subtreeGenRef = useRef(0);
   const authGenRef = useRef(0);
+  const createDraftGenRef = useRef(0);
+  const nameDraftGenRef = useRef(0);
   const copied = Boolean(created && copiedKeyId === created.key.id);
   const authLost = sessionLost || accountChanged;
   const authLostRef = useRef(false);
@@ -234,6 +236,8 @@ export function ApiKeysModal({
     setSubtreeState("idle");
     setConfirmFullOnSubtreeError(false);
     setPendingScopeReview(false);
+    createDraftGenRef.current += 1;
+    nameDraftGenRef.current += 1;
     setSessionLost(err.status === 401);
     setAccountChanged(err.code === "wrong_account");
     if (updateError) setError(keyError(err));
@@ -332,6 +336,8 @@ export function ApiKeysModal({
 
   useEffect(() => {
     authGenRef.current += 1;
+    createDraftGenRef.current += 1;
+    nameDraftGenRef.current += 1;
     authLostRef.current = false;
     prevWorkspacesRef.current = me.workspaces;
     setPendingScopeReview(false);
@@ -393,6 +399,7 @@ export function ApiKeysModal({
       reviewedRoleChanged ||
       (currentPassword !== "" && eligibleSetChanged)
     ) {
+      createDraftGenRef.current += 1;
       setCurrentPassword("");
       setPendingScopeReview(true);
     }
@@ -422,6 +429,7 @@ export function ApiKeysModal({
   );
 
   function setWorkspaceRoot(workspaceId: string, nextRootId: string) {
+    createDraftGenRef.current += 1;
     setCurrentPassword("");
     setPendingScopeReview(false);
     setRootByWorkspace((prev) => {
@@ -470,6 +478,7 @@ export function ApiKeysModal({
   }, [singleWorkspaceId, me.accountId, subtreeNonce, authLost]);
 
   function toggleWorkspace(id: string) {
+    createDraftGenRef.current += 1;
     setCurrentPassword("");
     setPendingScopeReview(false);
     setSelected((prev) =>
@@ -528,6 +537,13 @@ export function ApiKeysModal({
       return;
     }
     const authGen = authGenRef.current;
+    const submittedDraftGen = createDraftGenRef.current;
+    const submittedNameGen = nameDraftGenRef.current;
+    const submittedWorkspaceId = singleWorkspaceId;
+    const submittedRootItemId =
+      singleWorkspaceId && subtreeState === "ready" && rootItemId
+        ? rootItemId
+        : null;
     const submittedPassword = currentPassword;
     setCurrentPassword("");
     keyList.invalidateRefreshes();
@@ -540,17 +556,14 @@ export function ApiKeysModal({
         scope,
         allWorkspaces,
         workspaceIds: allWorkspaces ? [] : effectiveSelected,
-        rootItemId:
-          singleWorkspaceId && subtreeState === "ready" && rootItemId
-            ? rootItemId
-            : null,
+        rootItemId: submittedRootItemId,
         expiresInDays: expiresInDays ? Number(expiresInDays) : null,
         currentPassword: submittedPassword,
       });
       if (authGen !== authGenRef.current || authLostRef.current) {
         clearCreatedBanner();
         markKeysUnverified();
-        setName("");
+        if (nameDraftGenRef.current === submittedNameGen) setName("");
         setError(
           `API key "${result.key.name}" (${result.key.keyPrefix}…) was created and remains active, but your session ended or changed accounts before verification finished, so its one-time token was cleared. Sign back in to the issuing account and rotate or revoke that key.`,
         );
@@ -561,16 +574,26 @@ export function ApiKeysModal({
       setCreatedPendingVerify(false);
       setCopiedKeyId(undefined);
       setCopyError(false);
-      setName("");
-      if (singleWorkspaceId) {
-        setRootByWorkspace((prev) => {
-          const copy = { ...prev };
-          delete copy[singleWorkspaceId];
-          return copy;
-        });
+      if (nameDraftGenRef.current === submittedNameGen) {
+        setName("");
       }
-      setConfirmFullOnSubtreeError(false);
-      setPendingScopeReview(false);
+      if (createDraftGenRef.current === submittedDraftGen) {
+        if (submittedWorkspaceId) {
+          if (submittedRootItemId) {
+            // Resetting a completed subtree draft back to Entire workspace
+            // changes the form's effective grant, so clear any password typed
+            // while waiting on the response.
+            setCurrentPassword("");
+          }
+          setRootByWorkspace((prev) => {
+            const copy = { ...prev };
+            delete copy[submittedWorkspaceId];
+            return copy;
+          });
+        }
+        setConfirmFullOnSubtreeError(false);
+        setPendingScopeReview(false);
+      }
       keyList.setItems((prev) => [
         result.key,
         ...(prev ?? []).filter((k) => k.id !== result.key.id),
@@ -1130,7 +1153,7 @@ export function ApiKeysModal({
             <small role="alert">Select and copy the key manually.</small>
           )}
           <pre className="key-snippet">
-            {`curl -H "Authorization: Bearer ${created.token}" \\\n  "${exampleUrl}"`}
+            {`# Store the copied key in CMS_API_KEY (avoid pasting secrets directly into shell history):\ncurl -H "Authorization: Bearer $CMS_API_KEY" \\\n  "${exampleUrl}"`}
           </pre>
         </section>
       )}
@@ -1146,7 +1169,10 @@ export function ApiKeysModal({
               maxLength={100}
               required
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                nameDraftGenRef.current += 1;
+                setName(e.target.value);
+              }}
             />
           </label>
           <label>
@@ -1154,6 +1180,7 @@ export function ApiKeysModal({
             <select
               value={scope}
               onChange={(e) => {
+                createDraftGenRef.current += 1;
                 setCurrentPassword("");
                 setPendingScopeReview(false);
                 setScope(e.target.value as ApiKeyScope);
@@ -1171,6 +1198,7 @@ export function ApiKeysModal({
               type="checkbox"
               checked={allWorkspaces}
               onChange={(e) => {
+                createDraftGenRef.current += 1;
                 setCurrentPassword("");
                 setPendingScopeReview(false);
                 setAllWorkspaces(e.target.checked);
@@ -1263,6 +1291,7 @@ export function ApiKeysModal({
                       type="checkbox"
                       checked={confirmFullOnSubtreeError}
                       onChange={(e) => {
+                        createDraftGenRef.current += 1;
                         setCurrentPassword("");
                         setPendingScopeReview(false);
                         setConfirmFullOnSubtreeError(e.target.checked);
@@ -1280,6 +1309,7 @@ export function ApiKeysModal({
             <select
               value={expiresInDays}
               onChange={(e) => {
+                createDraftGenRef.current += 1;
                 setCurrentPassword("");
                 setExpiresInDays(e.target.value);
               }}

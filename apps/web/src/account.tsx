@@ -65,10 +65,12 @@ export function AccountModal({
   me,
   close,
   onSessionExpired,
+  onSessionRotated,
 }: {
   me: Identity;
   close: () => void;
   onSessionExpired?: () => void;
+  onSessionRotated?: () => void;
 }) {
   const sessionList = useVerifiedList<SessionSummary>();
   const sessions = sessionList.items;
@@ -334,6 +336,7 @@ export function AccountModal({
         );
       }
       setStatus(parts.join(" "));
+      onSessionRotated?.();
       const refreshOutcome = await refresh(false);
       if (refreshOutcome === "auth_failed") {
         setError(
@@ -428,6 +431,7 @@ export function AccountModal({
           ? `Signed out ${result.revokedCount} other browser session${result.revokedCount === 1 ? "" : "s"}.`
           : "No other active browser sessions were found.",
       );
+      onSessionRotated?.();
       const refreshOutcome = await refresh(false);
       if (refreshOutcome === "auth_failed") {
         setError(

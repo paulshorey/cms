@@ -244,6 +244,7 @@ function Workspace({
             sync.stop();
             update();
           }}
+          onSessionRotated={() => void sync.sync(true)}
         />
       )}
       <Pending key={me.accountId} me={me} sync={sync} />

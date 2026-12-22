@@ -658,13 +658,33 @@ export class Sync {
       });
     } catch (e) {
       if (this.stopped) return;
-      if (
-        e instanceof HttpError &&
-        (e.status === 401 || e.code === "wrong_account")
-      ) {
+      if (e instanceof HttpError && e.code === "wrong_account") {
         this.stop();
         this.identity();
         return;
+      }
+      if (e instanceof HttpError && e.status === 401) {
+        // An in-flight sync request started before a password change or
+        // other-session sign-out rotated this tab's session cookie can return
+        // 401 after the replacement cookie is already valid. Probe /me bound to
+        // this.account before ending the browser session while preserving all
+        // queued mutation IDs and versions untouched.
+        try {
+          if (await this.verify()) this.again = true;
+          return;
+        } catch (verifyErr) {
+          if (this.stopped) return;
+          if (
+            verifyErr instanceof HttpError &&
+            (verifyErr.status === 401 || verifyErr.code === "wrong_account")
+          ) {
+            this.stop();
+            this.identity();
+            return;
+          }
+          this.retry(verifyErr instanceof HttpError ? verifyErr.delay : 0);
+          return;
+        }
       }
       if (e instanceof HttpError && e.status < 500 && e.status !== 429) {
         if (e.status === 403 || e.status === 404) {
