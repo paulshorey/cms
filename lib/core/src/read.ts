@@ -43,13 +43,13 @@ export async function subtreeIds(
       includeArchived
         ? `WITH RECURSIVE branch(id) AS (
             SELECT $2::uuid
-            UNION ALL
+            UNION
             SELECT i.id FROM items i JOIN branch b ON b.id = i.parent_id WHERE i.workspace_id = $1
            )
            SELECT id FROM branch`
         : `WITH RECURSIVE branch(id) AS (
             SELECT $2::uuid
-            UNION ALL
+            UNION
             SELECT i.id FROM items i JOIN branch b ON b.id = i.parent_id WHERE i.workspace_id = $1 AND NOT i.archived
            )
            SELECT id FROM branch`,
@@ -151,7 +151,7 @@ export async function snapshotFor(
       await db.query<Item>(
         `WITH RECURSIVE branch(id) AS (
   SELECT $2::uuid
-  UNION ALL
+  UNION
   SELECT i.id FROM items i JOIN branch b ON b.id=i.parent_id WHERE i.workspace_id=$1 AND NOT i.archived
  )
  SELECT ${visibleColumns} FROM items i JOIN branch b ON b.id=i.id WHERE i.workspace_id=$1 ORDER BY i.sort_date,i.sort_key,i.id`,
@@ -235,10 +235,13 @@ export async function detail(
   options: { rootItemId?: string | null; includeArchived?: boolean } = {},
 ): Promise<Detail | ArchivedDetail> {
   const rootItemId = options.rootItemId ?? null;
+  const allowedIds = rootItemId
+    ? await subtreeIds(db, w, rootItemId, Boolean(options.includeArchived))
+    : null;
+  if (allowedIds) {
+    requireThat(allowedIds.has(id), 404, "unavailable");
+  }
   if (options.includeArchived) {
-    if (rootItemId) {
-      await assertInSubtree(db, w, id, rootItemId, true);
-    }
     const item = (
       await db.query<Item>(
         `SELECT ${visibleColumns} FROM items i WHERE i.workspace_id=$1 AND i.id=$2`,
@@ -250,9 +253,6 @@ export async function detail(
       await db.query<{ id: string }>("SELECT id FROM active_ids($1)", [w])
     ).rows;
     const activeSet = new Set(activeRows.map((r) => r.id));
-    const allowedIds = rootItemId
-      ? await subtreeIds(db, w, rootItemId, true)
-      : null;
     const links = (
       await db.query<Link>(
         `SELECT source_id "sourceId",target_id "targetId"
@@ -287,14 +287,8 @@ export async function detail(
     };
   }
 
-  if (rootItemId) {
-    await assertInSubtree(db, w, id, rootItemId, false);
-  }
   const item = await active(db, w, id);
   const { links, attachments } = await relations(db, w, id);
-  const allowedIds = rootItemId
-    ? await subtreeIds(db, w, rootItemId, false)
-    : null;
   const filteredLinks = allowedIds
     ? links.filter(
         (l) => allowedIds.has(l.sourceId) && allowedIds.has(l.targetId),

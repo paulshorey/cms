@@ -1,13 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
 import type { ApiKeySummary, Identity, SessionSummary } from "@cms/core/model";
 import { Modal } from "./guest-panel";
-import { HttpError, request } from "./http";
-
-function isKeyActive(key: ApiKeySummary) {
-  if (key.revokedAt) return false;
-  if (key.expiresAt && Date.parse(key.expiresAt) <= Date.now()) return false;
-  return true;
-}
+import { isKeyActive } from "./api-keys";
+import { HttpError, rateLimitMessage, request } from "./http";
 
 function summarizeUserAgent(ua: string | null) {
   if (!ua) return "Browser session";
@@ -46,12 +41,7 @@ function accountError(error: unknown) {
       return "Enter your current password correctly.";
     if (error.status === 401)
       return "Your session expired. Sign in again to manage your account.";
-    if (error.status === 429) {
-      const secs = error.delay ? Math.max(1, Math.ceil(error.delay / 1000)) : 0;
-      return secs
-        ? `Too many attempts. Wait ${secs}s and try again.`
-        : "Too many attempts. Wait a moment and try again.";
-    }
+    if (error.status === 429) return rateLimitMessage(error);
     if (error.code === "wrong_account")
       return "This tab’s account changed. Reload and try again.";
     if (error.code === "invalid_password")

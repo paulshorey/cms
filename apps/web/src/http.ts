@@ -9,6 +9,12 @@ export class HttpError extends Error {
     super(code);
   }
 }
+export function rateLimitMessage(error: HttpError, noun = "attempts") {
+  const secs = error.delay ? Math.max(1, Math.ceil(error.delay / 1000)) : 0;
+  return secs
+    ? `Too many ${noun}. Wait ${secs}s and try again.`
+    : `Too many ${noun}. Wait a moment and try again.`;
+}
 export async function request<T>(
   path: string,
   account?: string,

@@ -55,6 +55,7 @@ import {
   transaction,
   type AuthenticatedApiKey,
   type DB,
+  type LoginThrottleScope,
 } from "@cms/core";
 import {
   apiKeyNameSchema,
@@ -80,7 +81,7 @@ import { routes, transferWorker } from "./transfers.ts";
 import {
   hash,
   login,
-  verifyAccountPassword,
+  verifyPasswordForAccount,
   verifySignupCode,
 } from "./config.ts";
 import { inspect, type Storage } from "./files.ts";
@@ -332,8 +333,14 @@ export function application({
     req: Request,
     res: Response,
     subject: string,
+    scope: LoginThrottleScope = "account",
   ) {
-    const throttle = await checkLoginThrottle(pool, subject, clientIp(req));
+    const throttle = await checkLoginThrottle(
+      pool,
+      subject,
+      clientIp(req),
+      scope,
+    );
     if (!throttle.allowed) {
       res.set("Retry-After", String(throttle.retryAfterSeconds));
       throw new Fault(429, "rate_limited");
@@ -349,7 +356,7 @@ export function application({
     const account = await findAccountByIdForLogin(pool, actor);
     requireThat(account, 401, "unauthenticated");
     await enforceAuthThrottle(req, res, account.auth_subject);
-    const verified = await verifyAccountPassword(pool, actor, currentPassword);
+    const verified = await verifyPasswordForAccount(account, currentPassword);
     if (!verified) {
       await recordFailedLoginAttempt(pool, account.auth_subject, clientIp(req));
       throw new Fault(401, "invalid_current_password");
@@ -358,9 +365,9 @@ export function application({
     return account;
   }
 
-  function stampSessionMetadata(req: Request) {
+  function stampSessionMetadata(req: Request, createdAt?: string) {
     const now = new Date().toISOString();
-    req.session.createdAt = now;
+    req.session.createdAt = createdAt ?? now;
     req.session.lastSeenAt = now;
     req.session.userAgent = sanitizeUserAgent(req.get("user-agent"));
     req.session.ip = clientIp(req);
@@ -370,6 +377,23 @@ export function application({
     return new Promise<void>((ok, fail) =>
       req.session.save((err) => (err ? fail(err) : ok())),
     );
+  }
+
+  async function rotateCurrentSession(
+    req: Request,
+    actor: string,
+    credentialVersion: number,
+  ) {
+    const captureAttempt = req.session.captureAttempt;
+    const createdAt = req.session.createdAt;
+    await new Promise<void>((ok, fail) =>
+      req.session.regenerate((err) => (err ? fail(err) : ok())),
+    );
+    req.session.accountId = actor;
+    req.session.credentialVersion = credentialVersion;
+    req.session.captureAttempt = captureAttempt;
+    stampSessionMetadata(req, createdAt);
+    await saveSession(req);
   }
 
   function requireCsrf(req: Request) {
@@ -504,12 +528,12 @@ export function application({
         .parse(req.body);
       requireThat(registration !== "off", 403, "registration_closed");
       if (registration === "invite") {
-        await enforceAuthThrottle(req, res, "__invite__");
+        await enforceAuthThrottle(req, res, "", "invite");
         if (!signupCode || !verifySignupCode(signupCode, inviteCode)) {
-          await recordFailedLoginAttempt(pool, "__invite__", clientIp(req));
+          await recordFailedLoginAttempt(pool, "", clientIp(req), "invite");
           throw new Fault(403, "invalid_invite_code");
         }
-        await clearLoginAttemptsForPair(pool, "__invite__", clientIp(req));
+        await clearLoginAttemptsForPair(pool, "", clientIp(req), "invite");
       }
       const parsedUsername = usernameSchema.safeParse(username);
       requireThat(parsedUsername.success, 422, "invalid_username");
@@ -711,6 +735,7 @@ export function application({
       req.session.ip = ip;
       req.session.userAgent =
         sanitizeUserAgent(req.get("user-agent")) ?? req.session.userAgent;
+      res.locals.sessionTouched = true;
     }
 
     res.locals.actor = actor;
@@ -819,23 +844,26 @@ export function application({
         revokeApiKeys: z.boolean().optional(),
       })
       .parse(req.body);
+    const parsedNew = newPasswordSchema.safeParse(newPassword);
+    requireThat(parsedNew.success, 422, "invalid_password");
     await verifyCurrentSessionPassword(
       req,
       res,
       res.locals.actor,
       currentPassword,
     );
-    const parsedNew = newPasswordSchema.safeParse(newPassword);
-    requireThat(parsedNew.success, 422, "invalid_password");
+    const priorSessionId = req.sessionID;
     const result = await changeAccountPassword(
       pool,
       res.locals.actor,
       () => hash(parsedNew.data),
-      { keepSessionId: req.sessionID, revokeApiKeys },
+      {
+        currentSessionId: priorSessionId,
+        revokeApiKeys,
+        idleTimeoutMs: sessionIdleTimeoutMs,
+      },
     );
-    req.session.credentialVersion = result.credentialVersion;
-    req.session.lastSeenAt = new Date().toISOString();
-    await saveSession(req);
+    await rotateCurrentSession(req, res.locals.actor, result.credentialVersion);
     res.json({
       ok: true,
       revokedSessions: result.revokedSessions,
@@ -845,20 +873,27 @@ export function application({
 
   api.get("/sessions", async (req, res) => {
     requireSession(res);
-    await saveSession(req);
-    res.json(await listAccountSessions(pool, res.locals.actor, req.sessionID));
+    if (res.locals.sessionTouched) await saveSession(req);
+    res.json(
+      await listAccountSessions(
+        pool,
+        res.locals.actor,
+        req.sessionID,
+        sessionIdleTimeoutMs,
+      ),
+    );
   });
 
   api.post("/sessions/revoke-others", async (req, res) => {
     requireSession(res);
+    const priorSessionId = req.sessionID;
     const result = await revokeOtherAccountSessions(
       pool,
       res.locals.actor,
-      req.sessionID,
+      priorSessionId,
+      sessionIdleTimeoutMs,
     );
-    req.session.credentialVersion = result.credentialVersion;
-    req.session.lastSeenAt = new Date().toISOString();
-    await saveSession(req);
+    await rotateCurrentSession(req, res.locals.actor, result.credentialVersion);
     res.json({ ok: true, revokedCount: result.revokedCount });
   });
 
@@ -875,6 +910,7 @@ export function application({
         res.locals.actor,
         req.sessionID,
         sessionKey,
+        sessionIdleTimeoutMs,
       )),
     });
   });
@@ -905,14 +941,14 @@ export function application({
         currentPassword: z.string().max(1024),
       })
       .parse(req.body);
+    const parsedName = apiKeyNameSchema.safeParse(keyName);
+    requireThat(parsedName.success, 422, "invalid_name");
     await verifyCurrentSessionPassword(
       req,
       res,
       res.locals.actor,
       currentPassword,
     );
-    const parsedName = apiKeyNameSchema.safeParse(keyName);
-    requireThat(parsedName.success, 422, "invalid_name");
     const expiresAt = expiresInDays
       ? new Date(Date.now() + expiresInDays * 86400000).toISOString()
       : null;

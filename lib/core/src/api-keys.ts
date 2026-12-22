@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type pg from "pg";
-import { access, requireThat, transaction } from "./db.ts";
+import { access, requireThat, transaction, type DB } from "./db.ts";
 import { active, fileColumns } from "./read.ts";
 import {
   label,
@@ -41,6 +41,109 @@ export type CreateApiKeyInput = {
   expiresAt?: string | null;
 };
 
+function validateFutureExpiry(expiresAt: string | null) {
+  if (expiresAt !== null) {
+    const ms = Date.parse(expiresAt);
+    requireThat(!Number.isNaN(ms) && ms > Date.now(), 422, "invalid_expiry");
+  }
+}
+
+async function insertVerifiedApiKey(
+  db: DB,
+  accountId: string,
+  spec: {
+    name: string;
+    scope: ApiKeyScope;
+    allWorkspaces: boolean;
+    workspaceIds: string[];
+    rootItemId: string | null;
+    expiresAt: string | null;
+    keyPrefix: string;
+    tokenHash: string;
+  },
+): Promise<ApiKeySummary> {
+  const activeCount = (
+    await db.query<{ n: number }>(
+      `SELECT count(*)::int n FROM api_keys
+       WHERE account_id=$1 AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > now())`,
+      [accountId],
+    )
+  ).rows[0].n;
+  requireThat(activeCount < MAX_ACTIVE_API_KEYS, 422, "api_key_limit");
+
+  const workspaces: { id: string; name: string }[] = [];
+  for (const workspaceId of spec.workspaceIds) {
+    const space = await access(
+      db,
+      accountId,
+      workspaceId,
+      spec.scope === "write" ? "editor" : "viewer",
+    );
+    workspaces.push({ id: space.id, name: space.name });
+  }
+
+  let rootItemLabel: string | null = null;
+  if (spec.rootItemId !== null) {
+    requireThat(
+      !spec.allWorkspaces && spec.workspaceIds.length === 1,
+      422,
+      "invalid_root_scope",
+    );
+    const rootItem = await active(db, spec.workspaceIds[0], spec.rootItemId);
+    const files = (
+      await db.query<FileInfo>(
+        `SELECT ${fileColumns} FROM attachments a
+         WHERE workspace_id=$1 AND item_id=$2 AND removed_at IS NULL
+         ORDER BY a.import_order NULLS LAST,a.created_at,a.id LIMIT 1`,
+        [spec.workspaceIds[0], spec.rootItemId],
+      )
+    ).rows;
+    rootItemLabel = label(rootItem, files);
+  }
+
+  const row = (
+    await db.query<{
+      id: string;
+      name: string;
+      keyPrefix: string;
+      scope: ApiKeyScope;
+      allWorkspaces: boolean;
+      rootItemId: string | null;
+      createdAt: string;
+      expiresAt: string | null;
+      lastUsedAt: string | null;
+      lastUsedIp: string | null;
+      revokedAt: string | null;
+    }>(
+      `INSERT INTO api_keys(account_id,name,key_prefix,token_hash,scope,all_workspaces,root_item_id,expires_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+       RETURNING id,name,key_prefix "keyPrefix",scope,all_workspaces "allWorkspaces",
+         root_item_id "rootItemId",created_at "createdAt",expires_at "expiresAt",
+         last_used_at "lastUsedAt",last_used_ip "lastUsedIp",revoked_at "revokedAt"`,
+      [
+        accountId,
+        spec.name,
+        spec.keyPrefix,
+        spec.tokenHash,
+        spec.scope,
+        spec.allWorkspaces,
+        spec.rootItemId,
+        spec.expiresAt,
+      ],
+    )
+  ).rows[0];
+
+  for (const space of workspaces) {
+    await db.query(
+      "INSERT INTO api_key_workspaces(api_key_id,workspace_id) VALUES($1,$2)",
+      [row.id, space.id],
+    );
+  }
+
+  return { ...row, workspaces, rootItemLabel };
+}
+
 export async function createApiKey(
   pool: pg.Pool,
   accountId: string,
@@ -48,10 +151,7 @@ export async function createApiKey(
 ): Promise<{ key: ApiKeySummary; token: string }> {
   const name = input.name.trim();
   const expiresAt = input.expiresAt ?? null;
-  if (expiresAt !== null) {
-    const ms = Date.parse(expiresAt);
-    requireThat(!Number.isNaN(ms) && ms > Date.now(), 422, "invalid_expiry");
-  }
+  validateFutureExpiry(expiresAt);
   const uniqueWorkspaces = input.allWorkspaces
     ? []
     : [...new Set(input.workspaceIds ?? [])];
@@ -67,86 +167,20 @@ export async function createApiKey(
   }
 
   const { keyPrefix, token, tokenHash } = generateToken();
-
   const key = await transaction(pool, async (db) => {
     await db.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [
       accountId,
     ]);
-    const activeCount = (
-      await db.query<{ n: number }>(
-        `SELECT count(*)::int n FROM api_keys
-         WHERE account_id=$1 AND revoked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > now())`,
-        [accountId],
-      )
-    ).rows[0].n;
-    requireThat(activeCount < MAX_ACTIVE_API_KEYS, 422, "api_key_limit");
-
-    const workspaces: { id: string; name: string }[] = [];
-    for (const workspaceId of uniqueWorkspaces) {
-      const space = await access(
-        db,
-        accountId,
-        workspaceId,
-        input.scope === "write" ? "editor" : "viewer",
-      );
-      workspaces.push({ id: space.id, name: space.name });
-    }
-
-    let rootItemLabel: string | null = null;
-    if (rootItemId !== null) {
-      const rootItem = await active(db, uniqueWorkspaces[0], rootItemId);
-      const files = (
-        await db.query<FileInfo>(
-          `SELECT ${fileColumns} FROM attachments a
-           WHERE workspace_id=$1 AND item_id=$2 AND removed_at IS NULL
-           ORDER BY a.import_order NULLS LAST,a.created_at,a.id LIMIT 1`,
-          [uniqueWorkspaces[0], rootItemId],
-        )
-      ).rows;
-      rootItemLabel = label(rootItem, files);
-    }
-
-    const row = (
-      await db.query<{
-        id: string;
-        name: string;
-        keyPrefix: string;
-        scope: ApiKeyScope;
-        allWorkspaces: boolean;
-        rootItemId: string | null;
-        createdAt: string;
-        expiresAt: string | null;
-        lastUsedAt: string | null;
-        lastUsedIp: string | null;
-        revokedAt: string | null;
-      }>(
-        `INSERT INTO api_keys(account_id,name,key_prefix,token_hash,scope,all_workspaces,root_item_id,expires_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-         RETURNING id,name,key_prefix "keyPrefix",scope,all_workspaces "allWorkspaces",
-           root_item_id "rootItemId",created_at "createdAt",expires_at "expiresAt",
-           last_used_at "lastUsedAt",last_used_ip "lastUsedIp",revoked_at "revokedAt"`,
-        [
-          accountId,
-          name,
-          keyPrefix,
-          tokenHash,
-          input.scope,
-          input.allWorkspaces,
-          rootItemId,
-          expiresAt,
-        ],
-      )
-    ).rows[0];
-
-    for (const space of workspaces) {
-      await db.query(
-        "INSERT INTO api_key_workspaces(api_key_id,workspace_id) VALUES($1,$2)",
-        [row.id, space.id],
-      );
-    }
-
-    return { ...row, workspaces, rootItemLabel };
+    return insertVerifiedApiKey(db, accountId, {
+      name,
+      scope: input.scope,
+      allWorkspaces: input.allWorkspaces,
+      workspaceIds: uniqueWorkspaces,
+      rootItemId,
+      expiresAt,
+      keyPrefix,
+      tokenHash,
+    });
   });
 
   return { key, token };
@@ -158,13 +192,9 @@ export async function rotateApiKey(
   keyId: string,
   options: { expiresAt?: string | null } = {},
 ): Promise<{ key: ApiKeySummary; token: string; revokedKeyId: string }> {
-  if (options.expiresAt !== undefined && options.expiresAt !== null) {
-    const ms = Date.parse(options.expiresAt);
-    requireThat(!Number.isNaN(ms) && ms > Date.now(), 422, "invalid_expiry");
-  }
+  if (options.expiresAt !== undefined) validateFutureExpiry(options.expiresAt);
 
   const { keyPrefix, token, tokenHash } = generateToken();
-
   const key = await transaction(pool, async (db) => {
     await db.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [
       accountId,
@@ -200,36 +230,6 @@ export async function rotateApiKey(
           )
         ).rows.map((r) => r.workspace_id);
 
-    const workspaces: { id: string; name: string }[] = [];
-    for (const workspaceId of workspaceIds) {
-      const space = await access(
-        db,
-        accountId,
-        workspaceId,
-        existing.scope === "write" ? "editor" : "viewer",
-      );
-      workspaces.push({ id: space.id, name: space.name });
-    }
-
-    let rootItemLabel: string | null = null;
-    if (existing.rootItemId !== null) {
-      requireThat(
-        !existing.allWorkspaces && workspaceIds.length === 1,
-        422,
-        "invalid_root_scope",
-      );
-      const rootItem = await active(db, workspaceIds[0], existing.rootItemId);
-      const files = (
-        await db.query<FileInfo>(
-          `SELECT ${fileColumns} FROM attachments a
-           WHERE workspace_id=$1 AND item_id=$2 AND removed_at IS NULL
-           ORDER BY a.import_order NULLS LAST,a.created_at,a.id LIMIT 1`,
-          [workspaceIds[0], existing.rootItemId],
-        )
-      ).rows;
-      rootItemLabel = label(rootItem, files);
-    }
-
     let nextExpiresAt: string | null;
     if (options.expiresAt !== undefined) {
       nextExpiresAt = options.expiresAt;
@@ -245,56 +245,16 @@ export async function rotateApiKey(
 
     await db.query("UPDATE api_keys SET revoked_at=now() WHERE id=$1", [keyId]);
 
-    const activeCount = (
-      await db.query<{ n: number }>(
-        `SELECT count(*)::int n FROM api_keys
-         WHERE account_id=$1 AND revoked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > now())`,
-        [accountId],
-      )
-    ).rows[0].n;
-    requireThat(activeCount < MAX_ACTIVE_API_KEYS, 422, "api_key_limit");
-
-    const row = (
-      await db.query<{
-        id: string;
-        name: string;
-        keyPrefix: string;
-        scope: ApiKeyScope;
-        allWorkspaces: boolean;
-        rootItemId: string | null;
-        createdAt: string;
-        expiresAt: string | null;
-        lastUsedAt: string | null;
-        lastUsedIp: string | null;
-        revokedAt: string | null;
-      }>(
-        `INSERT INTO api_keys(account_id,name,key_prefix,token_hash,scope,all_workspaces,root_item_id,expires_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-         RETURNING id,name,key_prefix "keyPrefix",scope,all_workspaces "allWorkspaces",
-           root_item_id "rootItemId",created_at "createdAt",expires_at "expiresAt",
-           last_used_at "lastUsedAt",last_used_ip "lastUsedIp",revoked_at "revokedAt"`,
-        [
-          accountId,
-          existing.name,
-          keyPrefix,
-          tokenHash,
-          existing.scope,
-          existing.allWorkspaces,
-          existing.rootItemId,
-          nextExpiresAt,
-        ],
-      )
-    ).rows[0];
-
-    for (const space of workspaces) {
-      await db.query(
-        "INSERT INTO api_key_workspaces(api_key_id,workspace_id) VALUES($1,$2)",
-        [row.id, space.id],
-      );
-    }
-
-    return { ...row, workspaces, rootItemLabel };
+    return insertVerifiedApiKey(db, accountId, {
+      name: existing.name,
+      scope: existing.scope,
+      allWorkspaces: existing.allWorkspaces,
+      workspaceIds,
+      rootItemId: existing.rootItemId,
+      expiresAt: nextExpiresAt,
+      keyPrefix,
+      tokenHash,
+    });
   });
 
   return { key, token, revokedKeyId: keyId };
@@ -310,6 +270,7 @@ export async function listApiKeys(
       const rows = (
         await db.query<
           Omit<ApiKeySummary, "workspaces" | "rootItemLabel"> & {
+            rootAccessible: boolean;
             rootBody: string | null;
             rootFile: string | null;
           }
@@ -317,27 +278,20 @@ export async function listApiKeys(
           `SELECT k.id, k.name, k.key_prefix "keyPrefix", k.scope, k.all_workspaces "allWorkspaces",
              k.root_item_id "rootItemId", k.created_at "createdAt", k.expires_at "expiresAt",
              k.last_used_at "lastUsedAt", k.last_used_ip "lastUsedIp", k.revoked_at "revokedAt",
-             CASE
-               WHEN k.root_item_id IS NOT NULL AND EXISTS (
-                 SELECT 1 FROM items ri
-                 JOIN workspaces rw ON rw.id = ri.workspace_id
-                 LEFT JOIN workspace_members rm ON rm.workspace_id = rw.id AND rm.account_id = $1
-                 WHERE ri.id = k.root_item_id AND (rw.owner_id = $1 OR rm.role IS NOT NULL)
-               ) THEN (SELECT ri.body FROM items ri WHERE ri.id = k.root_item_id)
-               ELSE NULL
-             END AS "rootBody",
-             CASE
-               WHEN k.root_item_id IS NOT NULL THEN (
-                 SELECT a.original_name FROM attachments a
-                 JOIN workspaces rw ON rw.id = a.workspace_id
-                 LEFT JOIN workspace_members rm ON rm.workspace_id = rw.id AND rm.account_id = $1
-                 WHERE a.item_id = k.root_item_id AND a.removed_at IS NULL
-                   AND (rw.owner_id = $1 OR rm.role IS NOT NULL)
-                 ORDER BY a.import_order NULLS LAST, a.created_at, a.id LIMIT 1
-               )
-               ELSE NULL
-             END AS "rootFile"
+             COALESCE(root_info.accessible, false) AS "rootAccessible",
+             root_info.body AS "rootBody",
+             root_info.file_name AS "rootFile"
            FROM api_keys k
+           LEFT JOIN LATERAL (
+             SELECT true AS accessible, ri.body,
+               (SELECT a.original_name FROM attachments a
+                WHERE a.item_id = ri.id AND a.removed_at IS NULL
+                ORDER BY a.import_order NULLS LAST, a.created_at, a.id LIMIT 1) AS file_name
+             FROM items ri
+             JOIN workspaces rw ON rw.id = ri.workspace_id
+             LEFT JOIN workspace_members rm ON rm.workspace_id = rw.id AND rm.account_id = $1
+             WHERE ri.id = k.root_item_id AND (rw.owner_id = $1 OR rm.role IS NOT NULL)
+           ) root_info ON k.root_item_id IS NOT NULL
            WHERE k.account_id = $1
            ORDER BY (k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())) DESC,
              k.created_at DESC, k.id`,
@@ -363,9 +317,9 @@ export async function listApiKeys(
         list.push({ id: m.id, name: m.name });
         byKey.set(m.apiKeyId, list);
       }
-      return rows.map(({ rootBody, rootFile, ...r }) => {
+      return rows.map(({ rootAccessible, rootBody, rootFile, ...r }) => {
         let rootItemLabel: string | null = null;
-        if (r.rootItemId) {
+        if (r.rootItemId && rootAccessible) {
           const line = (rootBody ?? "")
             .trim()
             .split(/\r?\n/, 1)[0]

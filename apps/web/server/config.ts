@@ -103,6 +103,20 @@ export async function login(pool: pg.Pool, subject: string, password: string) {
   return checkPasswordHash(row, password);
 }
 
+export async function verifyPasswordForAccount(
+  row:
+    | {
+        id: string;
+        auth_subject: string;
+        password_hash: string;
+        credential_version: number;
+      }
+    | undefined,
+  password: string,
+) {
+  return checkPasswordHash(row, password);
+}
+
 export async function verifyAccountPassword(
   pool: pg.Pool,
   accountId: string,

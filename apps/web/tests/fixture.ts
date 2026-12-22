@@ -28,7 +28,7 @@ export async function fixture(
   } = {},
 ) {
   const adminURL = new URL(
-    process.env.CMS_TEST_ADMIN_URL ?? "postgresql://localhost/postgres",
+    process.env.CMS_TEST_ADMIN_URL ?? "postgresql://127.0.0.1/postgres",
   );
   assert(["localhost", "127.0.0.1", "[::1]"].includes(adminURL.hostname));
   const admin = poolFor(adminURL.href),

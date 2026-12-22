@@ -2,37 +2,37 @@
 
 All paths start with `/api/v1`. Human browser sessions use same-origin JSON requests, the HTTP-only session cookie, `X-CMS: 1` (with matching Origin when sent), and `X-Expected-Account-Id` on writes and retries. Automated clients (AI agents and website backend scripts) authenticate with `Authorization: Bearer <token>` using a scoped API key (`cms_k1_...`) without cookies, `X-CMS: 1`, or `X-Expected-Account-Id` (though `X-Expected-Account-Id` is still checked if supplied). Never mix both: any request carrying an `Authorization` header is verified exclusively as a Bearer key with no cookie fallback. The session or API key defines the actor. Calendar dates are YYYY-MM-DD. Timestamps are ISO UTC. Versions, revision counters, sort keys, byte sizes and signed decimal values travel as strings.
 
-| Request                               | Result or body                                                                                              |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| GET /auth-config                      | public registration mode (`open`, `invite` or `off`)                                                        |
-| POST /register                        | username, password (8–1,024 chars), optional captureAttempt and inviteCode; creates Personal workspace, 201 |
-| POST /login                           | username (case-insensitive) and password, optional captureAttempt; returns accountId                        |
-| POST /password-reset/request          | username; returns public requestId and texts a 30-min code to the configured operator if valid              |
-| POST /password-reset/complete         | requestId, 32-hex code, new password, optional revokeApiKeys; updates password and revokes browser sessions |
-| GET /me                               | accountId, username, authMode (`session` or `api_key`), captureAttempt/scope/rootItemId, and workspaces     |
-| POST /logout                          | empty JSON object, destroys browser session (session-only)                                                  |
-| POST /account/password                | currentPassword, newPassword, optional revokeApiKeys; keeps current session, revokes others (session-only)  |
-| GET /sessions                         | active browser sessions with opaque ID, device summary, IP, lastSeenAt and expiresAt (session-only)         |
-| POST /sessions/revoke-others          | revokes all other active browser sessions and increments credential_version (session-only)                  |
-| DELETE /sessions/{sessionKey}         | revokes one other active browser session by opaque 16-hex key (session-only)                                |
-| GET /api-keys                         | list API keys for this account (metadata, prefix, subtree label and lastUsedIp; session-only)               |
-| POST /api-keys                        | name, scope, allWorkspaces, workspaceIds, optional rootItemId/expiresInDays, currentPassword (session-only) |
-| POST /api-keys/{keyId}/rotate         | currentPassword, optional expiresInDays; revokes key and mints replacement token atomically (session-only)  |
-| DELETE /api-keys/{keyId}              | soft-revoke one owned API key (session-only)                                                                |
-| POST /api-keys/revoke-all             | soft-revoke all active API keys for this account (session-only)                                             |
-| POST /workspaces                      | id and name. An exact owner retry is safe (session-only)                                                    |
-| GET W/members                         | Owner and grants, owner only (session-only)                                                                 |
-| PUT or DELETE W/members/{accountId}   | Owner sets role to editor or viewer, or revokes a grant (session-only)                                      |
-| GET W/snapshot                        | Complete active items, links and files (optional `?root={itemId}` subtree; supports `ETag` / `304`)         |
-| GET W/archived                        | Non-active items, attachments and links with `canUnarchive` and `hiddenByAncestor` (editor / `write` key)   |
-| GET W/items/{id}                      | Active item with outgoing IDs, backlinks and files (optional `?includeArchived=true` for editors)           |
-| POST W/commands                       | One command and a compact version receipt                                                                   |
-| POST W/commands/batch                 | `batchId` and 1–250 commands executed atomically in one workspace transaction with one revision bump        |
-| GET W/receipts/{mutationId}           | Same authorized editor and workspace only (supports single command and `batchId` receipts)                  |
-| GET W/items/{id}/history              | Descending pages of 25, optional beforeVersion; includes `apiKeyId` and `apiKeyName` when edited by a key   |
-| GET W/items/{id}/history/{version}    | Recorded state, action details and optional key attribution                                                 |
-| POST W/items/{id}/attachments         | One multipart file, mutationId, baseVersion, plus parentId on file-first creation                           |
-| GET W/items/{id}/attachments/{fileId} | Private authenticated download of that exact active file                                                    |
+| Request                               | Result or body                                                                                               |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| GET /auth-config                      | public registration mode (`open`, `invite` or `off`)                                                         |
+| POST /register                        | username, password (8–1,024 chars), optional captureAttempt and inviteCode; creates Personal workspace, 201  |
+| POST /login                           | username (case-insensitive) and password, optional captureAttempt; returns accountId                         |
+| POST /password-reset/request          | username; returns public requestId and texts a 30-min code to the configured operator if valid               |
+| POST /password-reset/complete         | requestId, 32-hex code, new password, optional revokeApiKeys; updates password and revokes browser sessions  |
+| GET /me                               | accountId, username, authMode (`session` or `api_key`), captureAttempt/scope/rootItemId, and workspaces      |
+| POST /logout                          | empty JSON object, destroys browser session (session-only)                                                   |
+| POST /account/password                | currentPassword, newPassword, optional revokeApiKeys; rotates current session, revokes others (session-only) |
+| GET /sessions                         | active browser sessions with opaque ID, device summary, IP, lastSeenAt and expiresAt (session-only)          |
+| POST /sessions/revoke-others          | revokes all other sessions, increments credential_version, and rotates current session ID (session-only)     |
+| DELETE /sessions/{sessionKey}         | revokes one other active browser session by opaque 16-hex key (session-only)                                 |
+| GET /api-keys                         | list API keys for this account (metadata, prefix, subtree label and lastUsedIp; session-only)                |
+| POST /api-keys                        | name, scope, allWorkspaces, workspaceIds, optional rootItemId/expiresInDays, currentPassword (session-only)  |
+| POST /api-keys/{keyId}/rotate         | currentPassword, optional expiresInDays; revokes key and mints replacement token atomically (session-only)   |
+| DELETE /api-keys/{keyId}              | soft-revoke one owned API key (session-only)                                                                 |
+| POST /api-keys/revoke-all             | soft-revoke all active API keys for this account (session-only)                                              |
+| POST /workspaces                      | id and name. An exact owner retry is safe (session-only)                                                     |
+| GET W/members                         | Owner and grants, owner only (session-only)                                                                  |
+| PUT or DELETE W/members/{accountId}   | Owner sets role to editor or viewer, or revokes a grant (session-only)                                       |
+| GET W/snapshot                        | Complete active items, links and files (optional `?root={itemId}` subtree; supports `ETag` / `304`)          |
+| GET W/archived                        | Non-active items, attachments and links with `canUnarchive` and `hiddenByAncestor` (editor / `write` key)    |
+| GET W/items/{id}                      | Active item with outgoing IDs, backlinks and files (optional `?includeArchived=true` for editors)            |
+| POST W/commands                       | One command and a compact version receipt                                                                    |
+| POST W/commands/batch                 | `batchId` and 1–250 commands executed atomically in one workspace transaction with one revision bump         |
+| GET W/receipts/{mutationId}           | Same authorized editor and workspace only (supports single command and `batchId` receipts)                   |
+| GET W/items/{id}/history              | Descending pages of 25, optional beforeVersion; includes `apiKeyId` and `apiKeyName` when edited by a key    |
+| GET W/items/{id}/history/{version}    | Recorded state, action details and optional key attribution                                                  |
+| POST W/items/{id}/attachments         | One multipart file, mutationId, baseVersion, plus parentId on file-first creation                            |
+| GET W/items/{id}/attachments/{fileId} | Private authenticated download of that exact active file                                                     |
 
 W means `/workspaces/{workspaceId}`. Viewers can read active data and download files. Editors can change content and inspect all revisions of active items, including earlier text. Ownership alone controls membership. A workspace grant covers future items too.
 

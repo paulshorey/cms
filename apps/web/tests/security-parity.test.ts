@@ -148,6 +148,8 @@ test("PostgreSQL login throttling, TRUST_PROXY_HOPS=2, registration modes, sessi
     assert.equal((await regOff.json()).code, "registration_closed");
 
     const invite = await fixture(t, {
+      secure: true,
+      trustProxyHops: 1,
       registration: "invite",
       signupCode: "team-secret-2027",
     });
@@ -155,28 +157,57 @@ test("PostgreSQL login throttling, TRUST_PROXY_HOPS=2, registration modes, sessi
       await fetch(invite.origin + "/api/v1/auth-config")
     ).json();
     assert.equal(cfgInv.registration, "invite");
-    const badInv = await fetch(invite.origin + "/api/v1/register", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-CMS": "1" },
-      body: JSON.stringify({
-        username: "invited",
-        password: "password123",
-        inviteCode: "wrong-code",
-      }),
-    });
-    assert.equal(badInv.status, 403);
-    assert.equal((await badInv.json()).code, "invalid_invite_code");
 
-    const goodInv = await fetch(invite.origin + "/api/v1/register", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-CMS": "1" },
-      body: JSON.stringify({
-        username: "invited",
-        password: "password123",
-        inviteCode: "  team-secret-2027  ",
-      }),
-    });
+    const postInvite = async (
+      username: string,
+      inviteCode: string,
+      ip: string,
+    ) => {
+      const r = await fetch(invite.origin + "/api/v1/register", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CMS": "1",
+          "X-Forwarded-Proto": "https",
+          "X-Forwarded-For": ip,
+        },
+        body: JSON.stringify({
+          username,
+          password: "password123",
+          inviteCode,
+        }),
+      });
+      return { status: r.status, body: await r.json() };
+    };
+
+    // 22 bad invite guesses across rotating external IPs do NOT DoS-lock out a legitimate invited user on their own IP!
+    for (let i = 0; i < 22; i++) {
+      const bad = await postInvite(
+        `bot_${i}`,
+        "wrong-code",
+        `192.0.2.${i + 1}`,
+      );
+      assert.equal(bad.status, 403);
+      assert.equal(bad.body.code, "invalid_invite_code");
+    }
+    const goodInv = await postInvite(
+      "invited",
+      "  team-secret-2027  ",
+      "203.0.113.50",
+    );
     assert.equal(goodInv.status, 201);
+
+    // 5 bad invite guesses from a single attacker IP lock out that IP on the 6th attempt.
+    for (let i = 0; i < LOGIN_SUBJECT_IP_LIMIT; i++) {
+      const bad = await postInvite("victim", "wrong-code", "198.51.100.55");
+      assert.equal(bad.status, 403);
+    }
+    const ipLockedInvite = await postInvite(
+      "victim",
+      "team-secret-2027",
+      "198.51.100.55",
+    );
+    assert.equal(ipLockedInvite.status, 429);
   }
 
   // 3. Session idle expiry
@@ -276,7 +307,8 @@ test("PostgreSQL login throttling, TRUST_PROXY_HOPS=2, registration modes, sessi
       200,
     );
 
-    // Revoke all other sessions keeps s1 alive and kills s3
+    // Revoke all other sessions rotates s1's cookie (invalidating any stolen copy of old s1.cookie) and kills s3
+    const oldS1Cookie = s1.cookie;
     const revOthers = await fetch(origin + "/api/v1/sessions/revoke-others", {
       method: "POST",
       headers: {
@@ -289,6 +321,14 @@ test("PostgreSQL login throttling, TRUST_PROXY_HOPS=2, registration modes, sessi
     });
     assert.equal(revOthers.status, 200);
     assert.equal((await revOthers.json()).revokedCount, 1);
+    const rotatedS1Cookie = revOthers.headers.get("set-cookie")!.split(";")[0];
+    assert.notEqual(rotatedS1Cookie, oldS1Cookie);
+    s1.cookie = rotatedS1Cookie;
+    assert.equal(
+      (await fetch(origin + "/api/v1/me", { headers: { cookie: oldS1Cookie } }))
+        .status,
+      401,
+    );
     assert.equal(
       (await fetch(origin + "/api/v1/me", { headers: { cookie: s3.cookie } }))
         .status,
@@ -299,6 +339,25 @@ test("PostgreSQL login throttling, TRUST_PROXY_HOPS=2, registration modes, sessi
         .status,
       200,
     );
+
+    // A stale session row with outdated credentialVersion never appears in GET /sessions
+    await db.query(
+      "INSERT INTO session(sid, sess, expire) VALUES($1, $2, now() + interval '1 day')",
+      [
+        "stale-zombie-sid",
+        JSON.stringify({
+          cookie: { originalMaxAge: 86400000 },
+          accountId: s1.accountId,
+          credentialVersion: 0,
+        }),
+      ],
+    );
+    const activeAfterRevoke = (await (
+      await fetch(origin + "/api/v1/sessions", {
+        headers: { cookie: s1.cookie, "X-Expected-Account-Id": s1.accountId },
+      })
+    ).json()) as { id: string }[];
+    assert.equal(activeAfterRevoke.length, 1);
 
     // Create an API key, rotate it, and verify revision attribution survives rotation
     const me1 = await (
@@ -391,8 +450,9 @@ test("PostgreSQL login throttling, TRUST_PROXY_HOPS=2, registration modes, sessi
       200,
     );
 
-    // Signed-in password change keeps s1 alive, revokes another session s4, and keeps API key when revokeApiKeys=false
+    // Signed-in password change rotates s1's cookie (invalidating pre-change s1.cookie), revokes s4, and keeps API key when revokeApiKeys=false
     const s4 = await signInUa("Mozilla/5.0 Second Mac", password);
+    const prePwCookie = s1.cookie;
     const newPass1 = "updated-secret-pass-1";
     const pwChange = await fetch(origin + "/api/v1/account/password", {
       method: "POST",
@@ -410,6 +470,14 @@ test("PostgreSQL login throttling, TRUST_PROXY_HOPS=2, registration modes, sessi
     });
     assert.equal(pwChange.status, 200);
     assert.equal((await pwChange.json()).revokedSessions, 1);
+    const postPwCookie = pwChange.headers.get("set-cookie")!.split(";")[0];
+    assert.notEqual(postPwCookie, prePwCookie);
+    s1.cookie = postPwCookie;
+    assert.equal(
+      (await fetch(origin + "/api/v1/me", { headers: { cookie: prePwCookie } }))
+        .status,
+      401,
+    );
     assert.equal(
       (await fetch(origin + "/api/v1/me", { headers: { cookie: s1.cookie } }))
         .status,

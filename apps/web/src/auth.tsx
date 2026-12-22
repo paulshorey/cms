@@ -7,7 +7,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import type { Identity, RegistrationMode } from "@cms/core/model";
-import { request, HttpError } from "./http";
+import { request, rateLimitMessage, HttpError } from "./http";
 import { remember, quarantine } from "./sync";
 import { signIn } from "./guest-sync";
 import { pendingSets } from "./guest-store";
@@ -56,12 +56,7 @@ function authError(
   if (error instanceof DOMException && error.name === "TimeoutError")
     return "Finish saving temporary edits in the other tab, then try again.";
   if (error instanceof HttpError) {
-    if (error.status === 429) {
-      const secs = error.delay ? Math.max(1, Math.ceil(error.delay / 1000)) : 0;
-      return secs
-        ? `Too many attempts. Wait ${secs}s and try again.`
-        : "Too many attempts. Wait a moment and try again.";
-    }
+    if (error.status === 429) return rateLimitMessage(error);
     if (mode === "signup") {
       if (error.code === "registration_closed")
         return "New account registration is disabled on this server. Sign in with an existing account.";
@@ -90,8 +85,7 @@ function authError(
 
 function resetError(error: unknown, step: "request" | "complete") {
   if (error instanceof HttpError) {
-    if (error.status === 429)
-      return "Too many attempts. Wait a moment and try again.";
+    if (error.status === 429) return rateLimitMessage(error);
     if (error.code === "recovery_unavailable")
       return "Password recovery is currently unavailable.";
     if (error.code === "invalid_username") return "Enter a username.";

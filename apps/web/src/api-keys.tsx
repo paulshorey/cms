@@ -9,12 +9,12 @@ import {
   type Snapshot,
 } from "@cms/core/model";
 import { Modal } from "./guest-panel";
-import { HttpError, request } from "./http";
+import { HttpError, rateLimitMessage, request } from "./http";
 
 type CreatedKey = { key: ApiKeySummary; token: string };
 type SubtreeOption = { id: string; text: string };
 
-function isKeyActive(key: ApiKeySummary) {
+export function isKeyActive(key: ApiKeySummary) {
   if (key.revokedAt) return false;
   if (key.expiresAt && Date.parse(key.expiresAt) <= Date.now()) return false;
   return true;
@@ -58,12 +58,7 @@ function keyError(error: unknown) {
       return "Enter your current password correctly.";
     if (error.status === 401)
       return "Your session expired. Sign in again to manage API keys.";
-    if (error.status === 429) {
-      const secs = error.delay ? Math.max(1, Math.ceil(error.delay / 1000)) : 0;
-      return secs
-        ? `Too many attempts. Wait ${secs}s and try again.`
-        : "Too many requests. Wait a moment and try again.";
-    }
+    if (error.status === 429) return rateLimitMessage(error, "requests");
     if (error.code === "wrong_account")
       return "This tab’s account changed. Reload and try again.";
     if (error.code === "unavailable")
