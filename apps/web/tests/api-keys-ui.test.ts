@@ -1967,3 +1967,343 @@ test("Account password change recovers cleanly from a post-commit session save o
     null,
   );
 });
+
+test("expired API key rows and rotation confirmation clearly distinguish workspace, all-workspaces, subtree ID, and renewed TTL grants across identically named credentials", async (t) => {
+  const { origin, db, password, client } = await fixture(t);
+  const paul = await client("paul");
+  const publishingId = randomUUID(),
+    deployA = randomUUID(),
+    deployB = randomUUID(),
+    laterOpsId = randomUUID();
+
+  await paul.call("/workspaces", { id: publishingId, name: "Publishing" });
+  await paul.call(`/workspaces/${publishingId}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: deployA,
+        baseVersion: "0",
+        data: { parentId: null, body: "Deploy Branch" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: deployB,
+        baseVersion: "0",
+        data: { parentId: null, body: "Deploy Branch" },
+      },
+    ],
+  });
+
+  // Mint two identically named "Website backend" write keys with different scopes:
+  // 1) Restricted to Publishing -> deployA subtree (30 days)
+  // 2) Unrestricted allWorkspaces: true (30 days)
+  const scopedCreated = await paul.call(
+    "/api-keys",
+    {
+      name: "Website backend",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [publishingId],
+      rootItemId: deployA,
+      expiresInDays: 30,
+      currentPassword: password,
+    },
+    201,
+  );
+  const broadCreated = await paul.call(
+    "/api-keys",
+    {
+      name: "Website backend",
+      scope: "write",
+      allWorkspaces: true,
+      expiresInDays: 30,
+      currentPassword: password,
+    },
+    201,
+  );
+  // Create a sensitive workspace AFTER broadCreated was minted, then expire both keys!
+  await paul.call("/workspaces", { id: laterOpsId, name: "Confidential Ops" });
+  await db.query(
+    "UPDATE api_keys SET created_at = now() - interval '31 days', expires_at = now() - interval '1 day' WHERE account_id = $1",
+    [paul.actor],
+  );
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  await click(p, "API keys");
+  const dialog = p.getByRole("dialog", { name: "API keys" });
+  await dialog.getByText("Revoked or expired keys (2)").waitFor();
+  await dialog.getByText("Revoked or expired keys (2)").click();
+
+  const broadRow = dialog
+    .locator(".key-row")
+    .filter({ hasText: `${broadCreated.key.keyPrefix}…` });
+  const scopedRow = dialog
+    .locator(".key-row")
+    .filter({ hasText: `${scopedCreated.key.keyPrefix}…` });
+
+  // Both expired rows disclose their exact workspace / subtree scope before even opening Rotate!
+  await broadRow.getByText(/Read & write · All workspaces/).waitFor();
+  await scopedRow
+    .getByText(
+      new RegExp(
+        `Read & write · Publishing · Subtree: Deploy Branch \\(${deployA.slice(0, 8)}\\)`,
+      ),
+    )
+    .waitFor();
+
+  // Opening Rotate on the broad key explicitly warns about all-workspaces access (including newly added workspaces) and ~30-day renewal!
+  await broadRow.getByRole("button", { name: "Rotate", exact: true }).click();
+  await broadRow
+    .getByTestId("rotation-grant-summary")
+    .filter({
+      hasText:
+        /Reactivating with: Read & write access to all workspaces in this account \(including any workspaces added since this key was issued\) · renewed for ~30 days/,
+    })
+    .waitFor();
+  assert.equal(
+    await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    true,
+  );
+  await broadRow.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  // Open Rotate on the Publishing subtree key, verify its exact workspace + subtree ID + ~30-day renewal summary, and reactivate ONLY that key!
+  await scopedRow.getByRole("button", { name: "Rotate", exact: true }).click();
+  await scopedRow
+    .getByTestId("rotation-grant-summary")
+    .filter({
+      hasText: new RegExp(
+        `Reactivating with: Read & write access to Publishing → subtree Deploy Branch \\(${deployA.slice(0, 8)}\\) · renewed for ~30 days`,
+      ),
+    })
+    .waitFor();
+  await scopedRow
+    .getByLabel("Confirm password to rotate Website backend")
+    .fill(password);
+  await scopedRow
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+
+  await dialog.getByText(/Copy this API key now/).waitFor();
+  const reactivatedToken = await dialog
+    .getByLabel("API key for Website backend")
+    .inputValue();
+  assert.match(reactivatedToken, /^cms_s1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+
+  // Reactivated credential accesses Publishing -> deployA, and has NO access to Confidential Ops!
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/workspaces/${publishingId}/snapshot`, {
+        headers: { Authorization: `Bearer ${reactivatedToken}` },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/workspaces/${laterOpsId}/snapshot`, {
+        headers: { Authorization: `Bearer ${reactivatedToken}` },
+      })
+    ).status,
+    404,
+  );
+});
+
+test("failed rotation on an archived subtree root preserves the displayed plaintext token and unrevoked credential across successful and failed refreshes until the root is restored", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const paul = await client("paul");
+  const branchId = randomUUID();
+  await paul.call(`${paul.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: branchId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Rotatable Subtree" },
+  });
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  await click(p, "API keys");
+  const dialog = p.getByRole("dialog", { name: "API keys" });
+  await dialog.getByLabel("Key name").fill("Live Subtree Key");
+  await dialog.getByLabel("Permission").selectOption("write");
+  await dialog.getByLabel("Subtree scope").selectOption(branchId);
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByText(/Copy this API key now/).waitFor();
+  const liveToken = await dialog
+    .getByLabel("API key for Live Subtree Key")
+    .inputValue();
+  assert.match(liveToken, /^cms_s1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+
+  // Collaborator / another session archives branchId while the one-time plaintext banner is still displayed!
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: branchId,
+    baseVersion: "1",
+    data: { archived: true },
+  });
+
+  // 1. Attempt rotation while follow-up GET /api-keys succeeds ->
+  // returns 409 scope_unavailable, rolls back without revoking liveToken, and preserves the plaintext banner!
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await dialog
+    .getByLabel("Confirm password to rotate Live Subtree Key")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /Can’t rotate this API key while its workspace or subtree is archived/i,
+    )
+    .waitFor();
+  assert.equal(
+    await dialog.getByLabel("API key for Live Subtree Key").inputValue(),
+    liveToken,
+    "rolled-back rotation on archived subtree must preserve the displayed plaintext token",
+  );
+  await dialog
+    .getByText(new RegExp(`Subtree: unavailable \\(${branchId.slice(0, 8)}\\)`))
+    .waitFor();
+  const afterFirstFail = (await paul.call("/api-keys")) as {
+    id: string;
+    revokedAt: string | null;
+  }[];
+  assert.equal(afterFirstFail.length, 1);
+  assert.equal(afterFirstFail[0].revokedAt, null);
+
+  // 2. Attempt rotation again while follow-up GET /api-keys fails, then click Reload keys ->
+  // plaintext banner and active unrevoked credential remain intact throughout!
+  let failRefreshOnce = true;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failRefreshOnce && route.request().method() === "GET") {
+      failRefreshOnce = false;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await dialog
+    .getByLabel("Confirm password to rotate Live Subtree Key")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /Can’t rotate this API key while its workspace or subtree is archived/i,
+    )
+    .waitFor();
+  assert.equal(
+    await dialog.getByLabel("API key for Live Subtree Key").inputValue(),
+    liveToken,
+    "plaintext banner must remain preserved when post-rejection refresh fails",
+  );
+  await dialog.getByText("Active keys (1)").waitFor();
+
+  await p.unroute("**/api/v1/api-keys");
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  assert.equal(
+    await dialog.getByLabel("API key for Live Subtree Key").inputValue(),
+    liveToken,
+    "Reload keys must retain the still-active unrevoked plaintext token banner",
+  );
+  assert.equal(
+    ((await paul.call("/api-keys")) as { revokedAt: string | null }[])[0]
+      .revokedAt,
+    null,
+  );
+
+  // 3. Unarchive branchId -> verify liveToken immediately regains subtree access, then rotate cleanly into replacementToken!
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: branchId,
+    baseVersion: "2",
+    data: { archived: false },
+  });
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1${paul.path}/snapshot`, {
+        headers: { Authorization: `Bearer ${liveToken}` },
+      })
+    ).status,
+    200,
+  );
+
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await dialog
+    .getByLabel("Confirm password to rotate Live Subtree Key")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      new RegExp(`Subtree: Rotatable Subtree \\(${branchId.slice(0, 8)}\\)`),
+    )
+    .first()
+    .waitFor();
+  const replacementToken = await dialog
+    .getByLabel("API key for Live Subtree Key")
+    .inputValue();
+  assert.notEqual(replacementToken, liveToken);
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${liveToken}` },
+      })
+    ).status,
+    401,
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1${paul.path}/snapshot`, {
+        headers: { Authorization: `Bearer ${replacementToken}` },
+      })
+    ).status,
+    200,
+  );
+});

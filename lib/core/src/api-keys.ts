@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type pg from "pg";
-import { access, requireThat, transaction, type DB } from "./db.ts";
+import { access, Fault, requireThat, transaction, type DB } from "./db.ts";
 import { assertLiveAccountSession, revokeActiveKeysInTx } from "./auth.ts";
 import { active, fileColumns } from "./read.ts";
 import {
@@ -299,16 +299,28 @@ export async function rotateApiKey(
 
     await db.query("UPDATE api_keys SET revoked_at=now() WHERE id=$1", [keyId]);
 
-    const summary = await insertVerifiedApiKey(db, accountId, {
-      name: existing.name,
-      scope: existing.scope,
-      allWorkspaces: existing.allWorkspaces,
-      workspaceIds,
-      rootItemId: existing.rootItemId,
-      expiresAt: nextExpiresAt,
-      keyPrefix,
-      tokenHash,
-    });
+    let summary: ApiKeySummary;
+    try {
+      summary = await insertVerifiedApiKey(db, accountId, {
+        name: existing.name,
+        scope: existing.scope,
+        allWorkspaces: existing.allWorkspaces,
+        workspaceIds,
+        rootItemId: existing.rootItemId,
+        expiresAt: nextExpiresAt,
+        keyPrefix,
+        tokenHash,
+      });
+    } catch (err) {
+      if (
+        err instanceof Fault &&
+        err.status === 404 &&
+        err.code === "unavailable"
+      ) {
+        throw new Fault(409, "scope_unavailable");
+      }
+      throw err;
+    }
     return { key: summary, token: nextToken };
   });
 

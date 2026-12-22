@@ -59,6 +59,41 @@ function buildSubtreeOptions(snapshot: Snapshot): SubtreeOption[] {
   });
 }
 
+function formatSubtreeTarget(key: ApiKeySummary) {
+  if (!key.rootItemId) return "";
+  const shortId = key.rootItemId.slice(0, 8);
+  return key.rootItemLabel
+    ? `${key.rootItemLabel} (${shortId})`
+    : `unavailable (${shortId})`;
+}
+
+function formatKeyWorkspaceTarget(key: ApiKeySummary) {
+  return key.allWorkspaces
+    ? "All workspaces"
+    : key.workspaces.map((w) => w.name).join(", ") ||
+        "No accessible workspaces";
+}
+
+function formatRotationGrantSummary(key: ApiKeySummary) {
+  const permission = key.scope === "write" ? "Read & write" : "Read-only";
+  const target = key.allWorkspaces
+    ? "all workspaces in this account (including any workspaces added since this key was issued)"
+    : (key.workspaces.map((w) => w.name).join(", ") ||
+        "no currently accessible workspaces") +
+      (key.rootItemId ? ` → subtree ${formatSubtreeTarget(key)}` : "");
+  let renewal = "no expiration";
+  if (key.expiresAt) {
+    const durationMs = Math.max(
+      86_400_000,
+      Date.parse(key.expiresAt) - Date.parse(key.createdAt),
+    );
+    const days = Math.max(1, Math.round(durationMs / 86_400_000));
+    const until = new Date(Date.now() + durationMs).toLocaleDateString();
+    renewal = `renewed for ~${days} day${days === 1 ? "" : "s"} (expires ${until})`;
+  }
+  return `${permission} access to ${target} · ${renewal}.`;
+}
+
 function keyError(error: unknown) {
   if (error instanceof HttpError) {
     if (error.code === "invalid_current_password")
@@ -68,6 +103,8 @@ function keyError(error: unknown) {
     if (error.status === 429) return rateLimitMessage(error, "requests");
     if (error.code === "wrong_account")
       return "This tab’s account changed. Reload and try again.";
+    if (error.code === "scope_unavailable")
+      return "Can’t rotate this API key while its workspace or subtree is archived or inaccessible. The existing key was not revoked—restore access or unarchive the subtree first, or revoke the key if it’s no longer needed.";
     if (error.code === "unavailable")
       return "That API key, workspace, or subtree item is no longer available.";
     if (error.code === "api_key_limit")
@@ -419,18 +456,24 @@ export function ApiKeysModal({
     } catch (e) {
       const confirmedKeyRevoked =
         e instanceof HttpError && e.code === "key_already_revoked";
-      const confirmedKeyUnavailable =
-        e instanceof HttpError && e.code === "unavailable";
+      const scopeOrTargetUnavailable =
+        e instanceof HttpError &&
+        (e.code === "scope_unavailable" || e.code === "unavailable");
       const definitePreCommitReject = isDefinitePreCommitReject(
         e,
         "key_already_revoked",
-        "unavailable",
       );
       if (!definitePreCommitReject && created?.key.id === key.id) {
         clearCreatedBanner();
       }
       if (definitePreCommitReject) {
+        if (scopeOrTargetUnavailable) {
+          setRotatingId((prev) => (prev === key.id ? undefined : prev));
+        }
         await handleDefiniteKeyReject(e);
+        if (scopeOrTargetUnavailable && keys !== undefined) {
+          await refresh(false);
+        }
       } else {
         setRotatingId((prev) => (prev === key.id ? undefined : prev));
         if (confirmedKeyRevoked) {
@@ -440,8 +483,6 @@ export function ApiKeysModal({
               k.id === key.id && !k.revokedAt ? { ...k, revokedAt: nowIso } : k,
             ),
           );
-        } else if (confirmedKeyUnavailable) {
-          keyList.setItems((prev) => prev?.filter((k) => k.id !== key.id));
         }
         const refreshed = await refresh(false);
         if (!refreshed) {
@@ -453,7 +494,7 @@ export function ApiKeysModal({
           );
         } else {
           setError(
-            confirmedKeyRevoked || confirmedKeyUnavailable
+            confirmedKeyRevoked
               ? keyError(e)
               : "The rotation response was interrupted, so Active keys were reloaded. If the previous key moved to Revoked and a replacement key appeared below, rotate that replacement key to get a fresh token.",
           );
@@ -618,6 +659,46 @@ export function ApiKeysModal({
     created && !created.key.allWorkspaces && created.key.workspaces[0]
       ? `${location.origin}/api/v1/workspaces/${created.key.workspaces[0].id}/snapshot`
       : `${location.origin}/api/v1/me`;
+
+  function renderRotationForm(key: ApiKeySummary) {
+    const expired = Boolean(
+      key.expiresAt && Date.parse(key.expiresAt) <= Date.now(),
+    );
+    return (
+      <form onSubmit={(e) => void rotate(e, key)}>
+        <p className="field-hint" data-testid="rotation-grant-summary">
+          {expired ? "Reactivating with: " : "Replacement grant: "}
+          <strong>{formatRotationGrantSummary(key)}</strong>
+        </p>
+        <label>
+          Confirm password to rotate {key.name}
+          <input
+            type="password"
+            autoComplete="current-password"
+            maxLength={1024}
+            required
+            value={rotatePassword}
+            onChange={(e) => setRotatePassword(e.target.value)}
+          />
+        </label>
+        <div className="actions">
+          <button className="primary" disabled={busy}>
+            Confirm rotate
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setRotatingId(undefined);
+              setRotatePassword("");
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      </form>
+    );
+  }
 
   return (
     <Modal name="API keys" close={close}>
@@ -918,14 +999,8 @@ export function ApiKeysModal({
               </span>
             </div>
             <small>
-              <code>{key.keyPrefix}…</code> ·{" "}
-              {key.allWorkspaces
-                ? "All workspaces"
-                : key.workspaces.map((w) => w.name).join(", ") ||
-                  "No accessible workspaces"}
-              {key.rootItemId
-                ? ` · Subtree: ${key.rootItemLabel ?? `unavailable (${key.rootItemId.slice(0, 8)})`}`
-                : ""}
+              <code>{key.keyPrefix}…</code> · {formatKeyWorkspaceTarget(key)}
+              {key.rootItemId ? ` · Subtree: ${formatSubtreeTarget(key)}` : ""}
             </small>
             <small>
               Created {new Date(key.createdAt).toLocaleString()} ·{" "}
@@ -938,34 +1013,7 @@ export function ApiKeysModal({
                 : "Never used"}
             </small>
             {rotatingId === key.id ? (
-              <form onSubmit={(e) => void rotate(e, key)}>
-                <label>
-                  Confirm password to rotate {key.name}
-                  <input
-                    type="password"
-                    autoComplete="current-password"
-                    maxLength={1024}
-                    required
-                    value={rotatePassword}
-                    onChange={(e) => setRotatePassword(e.target.value)}
-                  />
-                </label>
-                <div className="actions">
-                  <button className="primary" disabled={busy}>
-                    Confirm rotate
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setRotatingId(undefined);
-                      setRotatePassword("");
-                    }}
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </form>
+              renderRotationForm(key)
             ) : (
               <div className="actions">
                 <button
@@ -1006,45 +1054,21 @@ export function ApiKeysModal({
               </div>
               <small>
                 <code>{key.keyPrefix}…</code> ·{" "}
-                {key.scope === "write" ? "Read & write" : "Read only"}
+                {key.scope === "write" ? "Read & write" : "Read only"} ·{" "}
+                {formatKeyWorkspaceTarget(key)}
                 {key.rootItemId
-                  ? ` · Subtree: ${key.rootItemLabel ?? `unavailable (${key.rootItemId.slice(0, 8)})`}`
-                  : ""}{" "}
-                ·{" "}
+                  ? ` · Subtree: ${formatSubtreeTarget(key)}`
+                  : ""}
+              </small>
+              <small>
+                Created {new Date(key.createdAt).toLocaleString()} ·{" "}
                 {key.revokedAt
                   ? `Revoked ${new Date(key.revokedAt).toLocaleString()}`
                   : `Expired ${new Date(key.expiresAt!).toLocaleDateString()}`}
               </small>
               {!key.revokedAt &&
                 (rotatingId === key.id ? (
-                  <form onSubmit={(e) => void rotate(e, key)}>
-                    <label>
-                      Confirm password to rotate {key.name}
-                      <input
-                        type="password"
-                        autoComplete="current-password"
-                        maxLength={1024}
-                        required
-                        value={rotatePassword}
-                        onChange={(e) => setRotatePassword(e.target.value)}
-                      />
-                    </label>
-                    <div className="actions">
-                      <button className="primary" disabled={busy}>
-                        Confirm rotate
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => {
-                          setRotatingId(undefined);
-                          setRotatePassword("");
-                        }}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </form>
+                  renderRotationForm(key)
                 ) : (
                   <div className="actions">
                     <button
@@ -1052,6 +1076,7 @@ export function ApiKeysModal({
                       disabled={busy}
                       onClick={() => {
                         setError("");
+                        setCurrentPassword("");
                         setRotatingId(key.id);
                         setRotatePassword("");
                       }}

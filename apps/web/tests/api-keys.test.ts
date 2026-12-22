@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { fixture } from "./fixture.ts";
 import { API_KEY_PATTERN, MAX_ACTIVE_API_KEYS } from "@cms/core";
+import { sortedTree } from "@cms/core/order";
 import type { SmsConfig } from "../server/sms.ts";
 
 const sampleSmsConfig: SmsConfig = {
@@ -869,6 +870,19 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
     ["Alpha post", "Beta comment", "Zeta comment"],
   );
   assert.deepEqual(nestedData.links, []);
+  // Calling sortedTree with snapshot.items[0].parentId reconstructs the exact nested subtree hierarchy & inherited order.
+  const nestedReconstructed = sortedTree(
+    nestedData,
+    (id: string) =>
+      nestedData.attachments.find((f: { itemId: string }) => f.itemId === id)
+        ?.originalName,
+    nestedData.items[0]?.parentId ?? null,
+  );
+  assert.deepEqual(
+    [...nestedReconstructed.visible.values()].map((i) => i.body),
+    ["Alpha post", "Beta comment", "Zeta comment"],
+  );
+  assert.equal(nestedReconstructed.modes.get(postA), "name");
 
   const sub304 = await fetch(
     origin + "/api/v1" + paul.path + "/snapshot?root=" + blogId,

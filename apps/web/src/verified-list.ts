@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState, type SetStateAction } from "react";
+import { useEffect, useRef, useState } from "react";
 import { isSessionAuthFailure } from "./http";
 
 export type VerifiedListState = "loading" | "ready" | "error";
 
 export type RefreshResult<T> =
   { ok: true; items: T[] } | { ok: false; stale: boolean; error?: unknown };
+
+export type RejectRecoveryResult =
+  "session_invalid" | "refreshed" | "refresh_failed" | "kept";
 
 export function useVerifiedList<T>() {
   const [items, setItemsState] = useState<T[]>();
@@ -19,15 +22,12 @@ export function useVerifiedList<T>() {
     [],
   );
 
-  function setItems(next: SetStateAction<T[] | undefined>) {
-    setItemsState((prev) => {
-      const resolved =
-        typeof next === "function"
-          ? (next as (p: T[] | undefined) => T[] | undefined)(prev)
-          : next;
-      itemsRef.current = resolved;
-      return resolved;
-    });
+  function setItems(
+    next: T[] | undefined | ((prev: T[] | undefined) => T[] | undefined),
+  ) {
+    const resolved = typeof next === "function" ? next(itemsRef.current) : next;
+    itemsRef.current = resolved;
+    setItemsState(resolved);
   }
 
   function invalidateRefreshes() {
@@ -77,14 +77,14 @@ export function useVerifiedList<T>() {
   async function recoverAfterDefiniteReject(
     error: unknown,
     refreshSilent: () => Promise<boolean>,
-  ): Promise<"session_invalid" | "recovered" | "kept"> {
+  ): Promise<RejectRecoveryResult> {
     if (isSessionAuthFailure(error)) {
       markUnverified();
       return "session_invalid";
     }
     if (itemsRef.current === undefined) {
-      await refreshSilent();
-      return "recovered";
+      const ok = await refreshSilent();
+      return ok ? "refreshed" : "refresh_failed";
     }
     return "kept";
   }

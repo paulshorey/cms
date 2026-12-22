@@ -570,6 +570,9 @@ export class Sync {
     if (data.role === "viewer" && this.meta.queue.length) this.meta.held = true;
     if (this.data && this.meta.queue.length && !this.meta.held) return;
     this.data = data;
+    if (this.meta.undo && data.items.some((i) => i.id === this.meta.undo!.id)) {
+      this.meta.undo = undefined;
+    }
     this.meta.high = data.revision;
     this.meta.lastSync = Date.now();
     if (this.leader) await this.save(true);
@@ -762,7 +765,11 @@ export class Sync {
           }
         : {
             ...this.data,
-            items: this.data.items.map((i) => (i.id === d.id ? item : i)),
+            items: this.data.items.some((i) => i.id === d.id)
+              ? this.data.items.map((i) => (i.id === d.id ? item : i))
+              : !d.parentId || this.data.items.some((i) => i.id === d.parentId)
+                ? [...this.data.items, item]
+                : this.data.items,
             links: [
               ...links,
               ...outgoing.map((targetId) => ({ sourceId: d.id, targetId })),
@@ -773,6 +780,12 @@ export class Sync {
               ...attachments,
             ],
           };
+    }
+    if (
+      this.meta.undo?.id === c.itemId &&
+      ((!keep && c.op === "setArchived") || (d && !d.archived))
+    ) {
+      this.meta.undo = undefined;
     }
     // Cancelling a cascade removes the projected version bumps. Never let a
     // following text save use a guessed version belonging to another device.
