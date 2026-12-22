@@ -6,6 +6,12 @@ import type { Role, Space } from "./model.ts";
 pg.types.setTypeParser(1082, (s) => s);
 pg.types.setTypeParser(1184, (s) => new Date(s).toISOString());
 export type DB = pg.PoolClient;
+export class SchemaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SchemaError";
+  }
+}
 export class Fault extends Error {
   constructor(
     public status: number,
@@ -51,18 +57,59 @@ export async function transaction<T>(
     await wait(20 * (attempt + 1) + Math.random() * 40);
   }
 }
-export async function migrate(pool: pg.Pool) {
+async function migrationEntries() {
   const path = new URL("../migrations/", import.meta.url);
+  const names = (await readdir(path)).filter((n) => n.endsWith(".sql")).sort();
+  return Promise.all(
+    names.map(async (name) => {
+      const sql = await readFile(new URL(name, path), "utf8");
+      const hash = createHash("sha256").update(sql).digest("hex");
+      return { name, sql, hash };
+    }),
+  );
+}
+export async function verifySchema(pool: pg.Pool) {
+  const entries = await migrationEntries();
+  let rows: { name: string; sha: string }[];
+  try {
+    rows = (
+      await pool.query<{ name: string; sha: string }>(
+        "SELECT name, sha FROM schema_migrations",
+      )
+    ).rows;
+  } catch (err) {
+    if ((err as pg.DatabaseError).code === "42P01") {
+      throw new SchemaError(
+        "Database is missing required migrations: " +
+          entries.map((e) => e.name).join(", ") +
+          ". Run pnpm db:migrate.",
+      );
+    }
+    throw err;
+  }
+  const applied = new Map(rows.map((r) => [r.name, r.sha]));
+  const missing: string[] = [];
+  for (const { name, hash } of entries) {
+    const sha = applied.get(name);
+    if (sha === undefined) missing.push(name);
+    else if (sha !== hash) throw new SchemaError("Modified migration " + name);
+  }
+  if (missing.length) {
+    throw new SchemaError(
+      "Database is missing required migrations: " +
+        missing.join(", ") +
+        ". Run pnpm db:migrate.",
+    );
+  }
+}
+export async function migrate(pool: pg.Pool) {
+  const entries = await migrationEntries();
   await transaction(pool, async (db) => {
     await db.query("SELECT pg_advisory_xact_lock(1891401521)");
     await db.query(
       "CREATE TABLE IF NOT EXISTS schema_migrations(name text primary key, sha text not null, applied_at timestamptz default now())",
     );
-    for (const name of (await readdir(path))
-      .filter((n) => n.endsWith(".sql"))
-      .sort()) {
-      const sql = await readFile(new URL(name, path), "utf8");
-      const hash = createHash("sha256").update(sql).digest("hex");
+    for (const { name, sql, hash } of entries) {
       const existing = (
         await db.query("SELECT sha FROM schema_migrations WHERE name=$1", [
           name,
@@ -70,7 +117,7 @@ export async function migrate(pool: pg.Pool) {
       ).rows[0];
       if (existing) {
         if (existing.sha !== hash)
-          throw new Error("Modified migration " + name);
+          throw new SchemaError("Modified migration " + name);
         continue;
       }
       await db.query(sql);

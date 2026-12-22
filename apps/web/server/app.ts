@@ -115,6 +115,58 @@ function effectiveKeyRole(role: Role, scope: ApiKeyScope): Role {
 }
 const invalidBearerWindowMs = 60_000;
 const invalidBearerLimit = 30;
+const knownApiSegments = new Set([
+  "api",
+  "v1",
+  "health",
+  "login",
+  "register",
+  "logout",
+  "me",
+  "password-reset",
+  "request",
+  "complete",
+  "api-keys",
+  "revoke-all",
+  "workspaces",
+  "members",
+  "snapshot",
+  "items",
+  "history",
+  "receipts",
+  "commands",
+  "attachments",
+  "transfers",
+  "export",
+  "import",
+  "download",
+  "plan",
+  "commit",
+  "archive",
+  "cancel",
+  "guest",
+  "targets",
+  "files",
+]);
+const uuidSegment =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function safeLogPath(path: string) {
+  return (
+    "/" +
+    path
+      .split("/")
+      .filter(Boolean)
+      .slice(0, 8)
+      .map((segment) =>
+        knownApiSegments.has(segment)
+          ? segment
+          : uuidSegment.test(segment)
+            ? ":id"
+            : ":param",
+      )
+      .join("/")
+  );
+}
 export function application({
   pool,
   storage,
@@ -235,7 +287,8 @@ export function application({
       console.log(
         JSON.stringify({
           event: "api",
-          route: req.route?.path,
+          method: req.method,
+          route: req.route?.path ?? safeLogPath(req.path),
           status: res.statusCode,
           ms: Math.round(performance.now() - start),
           mutationId: res.locals.mutation,
@@ -914,7 +967,7 @@ export function application({
   app.get("/{*path}", (_req, res) =>
     res.sendFile("index.html", { root: resolve("dist") }),
   );
-  const errors: ErrorRequestHandler = (err, _req, res, next) => {
+  const errors: ErrorRequestHandler = (err, req, res, next) => {
     if (res.headersSent) return next(err);
     let e: Fault;
     if (err instanceof Fault) e = err;
@@ -927,6 +980,8 @@ export function application({
       console.error(
         JSON.stringify({
           event: "request_error",
+          method: req.method,
+          route: req.route?.path ?? safeLogPath(req.path),
           kind: err.name,
           code: err.code,
         }),

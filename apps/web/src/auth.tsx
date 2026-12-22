@@ -38,7 +38,21 @@ export const authModalTitle: Record<AuthMode, string> = {
   reset: "Reset your password",
 };
 
-function authError(error: unknown, mode: "signin" | "signup") {
+function authError(
+  error: unknown,
+  mode: "signin" | "signup",
+  accountCreated = false,
+) {
+  if (accountCreated) {
+    if (error instanceof HttpError) {
+      if (error.status >= 500)
+        return `Account created, but finishing sign-in failed because the server returned an error (HTTP ${error.status}). Try signing in or check the server logs.`;
+      if (error.status === 401 || error.status === 403)
+        return `Account created, but your browser session wasn’t accepted (HTTP ${error.status}). Check cookies and try signing in.`;
+      return `Account created, but finishing sign-in failed (HTTP ${error.status}). Try signing in.`;
+    }
+    return "Account created, but finishing sign-in was interrupted. Reload the page or try signing in.";
+  }
   if (error instanceof DOMException && error.name === "TimeoutError")
     return "Finish saving temporary edits in the other tab, then try again.";
   if (error instanceof HttpError) {
@@ -51,11 +65,19 @@ function authError(error: unknown, mode: "signin" | "signup") {
         return "Enter a valid username (up to 64 characters).";
       if (error.code === "invalid_password")
         return "Enter a password between 8 and 1,024 characters.";
+      if (error.status >= 500)
+        return `Couldn’t create account — the server returned an error (HTTP ${error.status}). Try again shortly.`;
+      return `Couldn’t create account (HTTP ${error.status}${error.code ? `, ${error.code}` : ""}). Reload and try again.`;
     }
+    if (error.status === 401 && error.code === "invalid_login")
+      return "Couldn’t sign in. Check your username and password.";
+    if (error.status >= 500)
+      return `Couldn’t sign in — the server returned an error (HTTP ${error.status}). Try again shortly.`;
+    return `Couldn’t sign in (HTTP ${error.status}${error.code ? `, ${error.code}` : ""}). Reload and try again.`;
   }
   return mode === "signup"
     ? "Couldn’t create account. Check your connection and try again."
-    : "Couldn’t sign in. Check your connection and credentials.";
+    : "Couldn’t sign in. Check your connection and try again.";
 }
 
 function resetError(error: unknown, step: "request" | "complete") {
@@ -69,6 +91,8 @@ function resetError(error: unknown, step: "request" | "complete") {
       return "That reset code is invalid or has expired.";
     if (error.code === "invalid_password")
       return "Enter a password between 8 and 1,024 characters.";
+    if (error.status >= 500)
+      return `The server returned an error (HTTP ${error.status}). Try again shortly.`;
   }
   return step === "complete"
     ? "Password recovery is currently unavailable. Try again shortly."
@@ -181,6 +205,7 @@ export function Auth({
     }
     setError("");
     wait(true);
+    let accountCreated = false;
     try {
       const i = await signIn(
         async (captureAttempt) => {
@@ -189,6 +214,7 @@ export function Auth({
             undefined,
             { username: trimmed, password, captureAttempt },
           );
+          if (kind === "signup") accountCreated = true;
           return request<Identity>("/me", result.accountId);
         },
         { autoMerge: kind === "signup" },
@@ -204,7 +230,7 @@ export function Auth({
         window.history.replaceState(null, "", "/");
       enter(i);
     } catch (e) {
-      setError(authError(e, kind));
+      setError(authError(e, kind, accountCreated));
     } finally {
       wait(false);
     }

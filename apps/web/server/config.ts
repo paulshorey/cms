@@ -1,7 +1,12 @@
 import pg from "pg";
 import { promisify } from "node:util";
 import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
-import { findAccountForLogin, migrate, provision } from "@cms/core";
+import {
+  accountExists,
+  findAccountForLogin,
+  migrate,
+  provision,
+} from "@cms/core";
 import { z } from "zod";
 const derive = promisify(scrypt);
 export function serverConfig(env: NodeJS.ProcessEnv) {
@@ -47,10 +52,9 @@ export async function login(pool: pg.Pool, subject: string, password: string) {
 }
 export async function install(pool: pg.Pool) {
   await migrate(pool);
-  if (process.env.OWNER_PASSWORD)
-    await provision(
-      pool,
-      "paul",
-      await hash(z.string().min(16).parse(process.env.OWNER_PASSWORD)),
-    );
+  if (process.env.OWNER_PASSWORD) {
+    const ownerPassword = z.string().min(16).parse(process.env.OWNER_PASSWORD);
+    if (!(await accountExists(pool, "paul")))
+      await provision(pool, "paul", await hash(ownerPassword));
+  }
 }
