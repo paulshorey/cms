@@ -323,31 +323,11 @@ export async function listApiKeys(
     pool,
     async (db) => {
       const rows = (
-        await db.query<
-          Omit<ApiKeySummary, "workspaces" | "rootItemLabel"> & {
-            rootAccessible: boolean;
-            rootBody: string | null;
-            rootFile: string | null;
-          }
-        >(
+        await db.query<Omit<ApiKeySummary, "workspaces" | "rootItemLabel">>(
           `SELECT k.id, k.name, k.key_prefix "keyPrefix", k.scope, k.all_workspaces "allWorkspaces",
              k.root_item_id "rootItemId", k.created_at "createdAt", k.expires_at "expiresAt",
-             k.last_used_at "lastUsedAt", k.last_used_ip "lastUsedIp", k.revoked_at "revokedAt",
-             COALESCE(root_info.accessible, false) AS "rootAccessible",
-             root_info.body AS "rootBody",
-             root_info.file_name AS "rootFile"
+             k.last_used_at "lastUsedAt", k.last_used_ip "lastUsedIp", k.revoked_at "revokedAt"
            FROM api_keys k
-           LEFT JOIN LATERAL (
-             SELECT true AS accessible, ri.body,
-               (SELECT a.original_name FROM attachments a
-                WHERE a.workspace_id = ri.workspace_id AND a.item_id = ri.id AND a.removed_at IS NULL
-                ORDER BY a.import_order NULLS LAST, a.created_at, a.id LIMIT 1) AS file_name
-             FROM items ri
-             JOIN active_ids(ri.workspace_id) av ON av.id = ri.id
-             JOIN workspaces rw ON rw.id = ri.workspace_id
-             LEFT JOIN workspace_members rm ON rm.workspace_id = rw.id AND rm.account_id = $1
-             WHERE ri.id = k.root_item_id AND (rw.owner_id = $1 OR rm.role IS NOT NULL)
-           ) root_info ON k.root_item_id IS NOT NULL
            WHERE k.account_id = $1
            ORDER BY (k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())) DESC,
              k.created_at DESC, k.id`,
@@ -373,16 +353,62 @@ export async function listApiKeys(
         list.push({ id: m.id, name: m.name });
         byKey.set(m.apiKeyId, list);
       }
-      return rows.map(({ rootAccessible, rootBody, rootFile, ...r }) => ({
+      const rootIds = [
+        ...new Set(
+          rows
+            .map((r) => r.rootItemId)
+            .filter((id): id is string => id !== null),
+        ),
+      ];
+      const labelByRoot = new Map<string, string>();
+      if (rootIds.length) {
+        const rootRows = (
+          await db.query<{
+            id: string;
+            body: string;
+            fileName: string | null;
+          }>(
+            `WITH target_roots AS (
+               SELECT ri.id, ri.workspace_id, ri.body
+               FROM items ri
+               JOIN workspaces rw ON rw.id = ri.workspace_id
+               LEFT JOIN workspace_members rm ON rm.workspace_id = rw.id AND rm.account_id = $1
+               WHERE ri.id = ANY($2::uuid[])
+                 AND (rw.owner_id = $1 OR rm.role IS NOT NULL)
+             ),
+             visible_workspaces AS (
+               SELECT DISTINCT workspace_id FROM target_roots
+             ),
+             visible_active AS (
+               SELECT vw.workspace_id, av.id
+               FROM visible_workspaces vw
+               CROSS JOIN LATERAL active_ids(vw.workspace_id) av
+             )
+             SELECT tr.id, tr.body,
+               (SELECT a.original_name FROM attachments a
+                WHERE a.workspace_id = tr.workspace_id AND a.item_id = tr.id AND a.removed_at IS NULL
+                ORDER BY a.import_order NULLS LAST, a.created_at, a.id LIMIT 1) AS "fileName"
+             FROM target_roots tr
+             JOIN visible_active va ON va.workspace_id = tr.workspace_id AND va.id = tr.id`,
+            [accountId, rootIds],
+          )
+        ).rows;
+        for (const root of rootRows) {
+          labelByRoot.set(
+            root.id,
+            label(
+              { body: root.body },
+              root.fileName ? [{ originalName: root.fileName }] : [],
+            ),
+          );
+        }
+      }
+      return rows.map((r) => ({
         ...r,
         workspaces: byKey.get(r.id) ?? [],
-        rootItemLabel:
-          r.rootItemId && rootAccessible
-            ? label(
-                { body: rootBody ?? "" },
-                rootFile ? [{ originalName: rootFile }] : [],
-              )
-            : null,
+        rootItemLabel: r.rootItemId
+          ? (labelByRoot.get(r.rootItemId) ?? null)
+          : null,
       }));
     },
     true,

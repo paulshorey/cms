@@ -12,6 +12,7 @@ import { Modal } from "./guest-panel";
 import {
   HttpError,
   isDefinitePreCommitReject,
+  isSessionAuthFailure,
   rateLimitMessage,
   request,
 } from "./http";
@@ -89,10 +90,12 @@ export function ApiKeysModal({
   me,
   activeWorkspaceId,
   close,
+  onSessionExpired,
 }: {
   me: Identity;
   activeWorkspaceId: string;
   close: () => void;
+  onSessionExpired?: () => void;
 }) {
   const keyList = useVerifiedList<ApiKeySummary>();
   const keys = keyList.items;
@@ -120,6 +123,7 @@ export function ApiKeysModal({
   const [copyError, setCopyError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [reloading, setReloading] = useState(false);
+  const [sessionLost, setSessionLost] = useState(false);
   const [error, setError] = useState("");
 
   function clearCreatedBanner() {
@@ -134,19 +138,40 @@ export function ApiKeysModal({
     setRotatePassword("");
   }
 
+  async function handleDefiniteKeyReject(e: HttpError) {
+    setError(keyError(e));
+    const outcome = await keyList.recoverAfterDefiniteReject(e, () =>
+      refresh(false),
+    );
+    if (outcome === "session_invalid") {
+      clearCreatedBanner();
+      setRotatingId(undefined);
+      setRotatePassword("");
+      setSessionLost(e.status === 401);
+    }
+  }
+
   async function refresh(clearError = true): Promise<boolean> {
     const res = await keyList.runRefresh(() =>
       request<ApiKeySummary[]>("/api-keys", me.accountId),
     );
     if (!res.ok) {
-      if (!res.stale && clearError) {
-        setError(
-          "Couldn’t load API keys. Check your connection and try again.",
-        );
+      if (!res.stale) {
+        if (isSessionAuthFailure(res.error)) {
+          markKeysUnverified();
+          clearCreatedBanner();
+          setSessionLost(res.error.status === 401);
+          if (clearError) setError(keyError(res.error));
+        } else if (clearError) {
+          setError(
+            "Couldn’t load API keys. Check your connection and try again.",
+          );
+        }
       }
       return false;
     }
     const loaded = res.items;
+    setSessionLost(false);
     setCreated((prev) =>
       prev && loaded.some((k) => k.id === prev.key.id && isKeyActive(k))
         ? prev
@@ -332,7 +357,7 @@ export function ApiKeysModal({
       }
     } catch (e) {
       if (isDefinitePreCommitReject(e)) {
-        setError(keyError(e));
+        await handleDefiniteKeyReject(e);
       } else {
         const refreshed = await refresh(false);
         if (!refreshed) {
@@ -405,7 +430,7 @@ export function ApiKeysModal({
         clearCreatedBanner();
       }
       if (definitePreCommitReject) {
-        setError(keyError(e));
+        await handleDefiniteKeyReject(e);
       } else {
         setRotatingId((prev) => (prev === key.id ? undefined : prev));
         if (confirmedKeyRevoked) {
@@ -490,7 +515,7 @@ export function ApiKeysModal({
         clearCreatedBanner();
       }
       if (definitePreCommitReject) {
-        setError(keyError(e));
+        await handleDefiniteKeyReject(e);
       } else {
         const refreshed = await refresh(false);
         if (!refreshed) {
@@ -542,7 +567,7 @@ export function ApiKeysModal({
       }
     } catch (e) {
       if (isDefinitePreCommitReject(e)) {
-        setError(keyError(e));
+        await handleDefiniteKeyReject(e);
       } else {
         clearCreatedBanner();
         const refreshed = await refresh(false);
@@ -826,6 +851,20 @@ export function ApiKeysModal({
       </form>
 
       {error && <p role="alert">{error}</p>}
+      {sessionLost && onSessionExpired && (
+        <div className="actions">
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              close();
+              onSessionExpired();
+            }}
+          >
+            Sign in again
+          </button>
+        </div>
+      )}
 
       <div className="line">
         <h2>Active keys{keys ? ` (${activeKeys.length})` : ""}</h2>
@@ -856,10 +895,14 @@ export function ApiKeysModal({
 
       {keys === undefined ? (
         keysState === "error" ? (
-          <p>
-            Active API keys couldn’t be verified. Use Reload keys to check
-            current credentials.
-          </p>
+          sessionLost ? (
+            <p>Active API keys aren’t available until you sign in again.</p>
+          ) : (
+            <p>
+              Active API keys couldn’t be verified. Use Reload keys to check
+              current credentials.
+            </p>
+          )
         ) : (
           <p>Loading API keys…</p>
         )

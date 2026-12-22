@@ -230,6 +230,10 @@ function Workspace({
           me={me}
           activeWorkspaceId={space.id}
           close={() => setShowApiKeys(false)}
+          onSessionExpired={() => {
+            sync.stop();
+            update();
+          }}
         />
       )}
       {showAccount && (

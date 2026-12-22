@@ -743,6 +743,100 @@ test("API keys & Account UI preserve freshly minted plaintext tokens against out
   await dialog.getByText(/Copy this API key now/).waitFor();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
 
+  // --- 3b. Delayed initial GET /api-keys + definite creation rejection (401 invalid_current_password) ->
+  // automatically recovers missing inventory (or transitions to error if replacement refresh fails) while preserving creation error! ---
+  let releaseDelayedInit1!: () => void;
+  let markDelayedInit1Started!: () => void;
+  const delayedInit1Started = new Promise<void>((r) => {
+    markDelayedInit1Started = r;
+  });
+  const delayedInit1Gate = new Promise<void>((r) => {
+    releaseDelayedInit1 = r;
+  });
+  let initKeyGets1 = 0;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "GET") {
+      initKeyGets1 += 1;
+      if (initKeyGets1 === 1) {
+        markDelayedInit1Started();
+        await delayedInit1Gate;
+      }
+    }
+    await route.continue();
+  });
+
+  await click(p, "API keys");
+  await delayedInit1Started;
+  await dialog.getByText("Loading API keys…").waitFor();
+  await dialog.getByLabel("Key name").fill("Wrong Password While Loading");
+  await dialog.getByLabel("Current password").fill("wrong-pass-during-load");
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  releaseDelayedInit1();
+
+  await dialog.getByText("Enter your current password correctly.").waitFor();
+  await dialog.getByText("Active keys (1)").waitFor();
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).waitFor();
+  assert.equal(await dialog.getByText("Loading API keys…").count(), 0);
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await p.unroute("**/api/v1/api-keys");
+
+  // Also cover when the replacement refresh after a rejected creation fails -> transitions to error state, then Reload keys recovers!
+  let releaseDelayedInit2!: () => void;
+  let markDelayedInit2Started!: () => void;
+  const delayedInit2Started = new Promise<void>((r) => {
+    markDelayedInit2Started = r;
+  });
+  const delayedInit2Gate = new Promise<void>((r) => {
+    releaseDelayedInit2 = r;
+  });
+  let initKeyGets2 = 0;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "GET") {
+      initKeyGets2 += 1;
+      if (initKeyGets2 === 1) {
+        markDelayedInit2Started();
+        await delayedInit2Gate;
+        await route.abort("failed");
+        return;
+      }
+      if (initKeyGets2 === 2) {
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+    }
+    await route.continue();
+  });
+
+  await click(p, "API keys");
+  await delayedInit2Started;
+  await dialog.getByText("Loading API keys…").waitFor();
+  await dialog.getByLabel("Key name").fill("Wrong Password Replacement Fails");
+  await dialog.getByLabel("Current password").fill("wrong-pass-again");
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  releaseDelayedInit2();
+
+  await dialog.getByText("Enter your current password correctly.").waitFor();
+  await dialog
+    .getByText(/Active API keys couldn’t be verified\. Use Reload keys/i)
+    .waitFor();
+  assert.equal(await dialog.getByText("Loading API keys…").count(), 0);
+
+  await p.unroute("**/api/v1/api-keys");
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog.getByText("Active keys (1)").waitFor();
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).waitFor();
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+
   // --- 4. Account password form also consumes passwords immediately on failed submission ---
   await click(p, "Account");
   const accDialog = p.getByRole("dialog", { name: "Account & security" });
@@ -768,8 +862,8 @@ test("API keys & Account UI preserve freshly minted plaintext tokens against out
   );
 });
 
-test("Account & security modal keeps session management usable across delayed loads, supplementary key-load failures, initial session errors, and post-revocation reload failures", async (t) => {
-  const { origin, password } = await fixture(t);
+test("Account & security modal keeps session management usable across delayed loads, supplementary key-load failures, initial session errors, post-revocation reload failures, manual reload failures, and expired-session invalidations", async (t) => {
+  const { origin, password, client } = await fixture(t);
 
   const browser = await chromium.launch();
   const ctx1 = await browser.newContext();
@@ -782,8 +876,10 @@ test("Account & security modal keeps session management usable across delayed lo
   ctx3.setDefaultTimeout(10000);
   const p3 = await ctx3.newPage();
   const errors: string[] = [];
-  for (const page of [p1, p2, p3])
+  for (const page of [p1, p2, p3]) {
     page.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+    page.on("dialog", (d) => void d.accept());
+  }
   t.after(async () => {
     await browser.close();
     assert.deepEqual(errors, []);
@@ -844,9 +940,20 @@ test("Account & security modal keeps session management usable across delayed lo
   await accDialog.getByRole("button", { name: "Close", exact: true }).click();
   await p1.unroute("**/api/v1/sessions");
 
-  // --- 2. Fail supplementary GET /api-keys while allowing GET /sessions to succeed -> session list & actions work normally! ---
+  // --- 2. Hold supplementary GET /api-keys while allowing GET /sessions to succeed ->
+  // session list renders IMMEDIATELY without waiting for slow /api-keys, and stays usable when /api-keys fails 503! ---
+  let releaseSupplementaryKeys!: () => void;
+  let markSupplementaryKeysStarted!: () => void;
+  const supplementaryKeysStarted = new Promise<void>((r) => {
+    markSupplementaryKeysStarted = r;
+  });
+  const supplementaryKeysGate = new Promise<void>((r) => {
+    releaseSupplementaryKeys = r;
+  });
   await p1.route("**/api/v1/api-keys", async (route) => {
     if (route.request().method() === "GET") {
+      markSupplementaryKeysStarted();
+      await supplementaryKeysGate;
       await route.fulfill({
         status: 503,
         contentType: "application/json",
@@ -857,6 +964,8 @@ test("Account & security modal keeps session management usable across delayed lo
     await route.continue();
   });
   await click(p1, "Account");
+  await supplementaryKeysStarted;
+  // Sessions render immediately even while GET /api-keys is still hanging!
   await accDialog.getByText("Active sessions (3)").waitFor();
   assert.equal(
     await accDialog
@@ -864,6 +973,7 @@ test("Account & security modal keeps session management usable across delayed lo
       .count(),
     2,
   );
+  releaseSupplementaryKeys();
   await accDialog.getByRole("button", { name: "Close", exact: true }).click();
   await p1.unroute("**/api/v1/api-keys");
 
@@ -948,6 +1058,215 @@ test("Account & security modal keeps session management usable across delayed lo
     await accDialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
     true,
   );
+
+  // --- 5. Two failed manual reloads of an already populated inventory label it as last-known until a third reload succeeds! ---
+  let manualReloadFails = 2;
+  await p1.route("**/api/v1/sessions", async (route) => {
+    if (manualReloadFails > 0 && route.request().method() === "GET") {
+      manualReloadFails -= 1;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await accDialog
+    .getByRole("button", { name: "Reload sessions", exact: true })
+    .click();
+  await accDialog
+    .getByText(/Couldn’t load active sessions\. Check your connection/i)
+    .waitFor();
+  await accDialog.getByText("Last known sessions (1)").waitFor();
+  assert.equal(await accDialog.getByText("Active sessions (1)").count(), 0);
+  await accDialog
+    .getByText(/showing last known sessions until Reload sessions succeeds/i)
+    .waitFor();
+
+  // Second manual Reload sessions also fails -> wait for the 503 response and verify Last known warning persists!
+  const secondFailResp = p1.waitForResponse(
+    (res) =>
+      res.url().endsWith("/api/v1/sessions") &&
+      res.request().method() === "GET" &&
+      res.status() === 503,
+  );
+  await accDialog
+    .getByRole("button", { name: "Reload sessions", exact: true })
+    .click();
+  await secondFailResp;
+  await accDialog.getByText("Last known sessions (1)").waitFor();
+  assert.equal(await accDialog.getByText("Active sessions (1)").count(), 0);
+  await accDialog
+    .getByText(/showing last known sessions until Reload sessions succeeds/i)
+    .waitFor();
+
+  // Third manual Reload sessions succeeds -> warning clears and Active sessions (1) returns!
+  await p1.unroute("**/api/v1/sessions");
+  await accDialog
+    .getByRole("button", { name: "Reload sessions", exact: true })
+    .click();
+  await accDialog.getByText("Active sessions (1)").waitFor();
+  assert.equal(await accDialog.getByText("Last known sessions (1)").count(), 0);
+  assert.equal(await accDialog.locator('[role="alert"]').count(), 0);
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+
+  // --- 6. Start with a loaded session inventory + active key count across p1/p2/p3, invalidate browser sessions externally,
+  // attempt each security action (Sign out session, Sign out other sessions, Update password), verify stale counts/badges/controls disappear,
+  // and confirm reauthentication preserves unsaved local edits and loads the authoritative server inventory! ---
+  const viewerApi = await client("viewer");
+  const draftItemId = randomUUID();
+  await viewerApi.call(`${viewerApi.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: draftItemId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Synced before session expiry" },
+  });
+  await viewerApi.call(
+    "/api-keys",
+    {
+      name: "Viewer Supplementary Key",
+      scope: "read",
+      allWorkspaces: true,
+      currentPassword: password,
+    },
+    201,
+  );
+
+  for (const page of [p2, p3]) {
+    await page.goto(origin + "/login");
+    await page.getByLabel("Username").fill("viewer");
+    await page.getByLabel("Password").fill(password);
+    await click(page, "Sign in");
+    await load(page);
+  }
+  await click(p1, "Sync");
+  await click(p1, "Synced before session expiry");
+
+  let blockCommandsOnP1 = true;
+  await p1.route("**/api/v1/workspaces/*/commands", async (route) => {
+    if (blockCommandsOnP1) {
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  await p1
+    .getByLabel("Text")
+    .fill("Unsaved edit preserved across expired-session Account action");
+  await p1
+    .getByRole("status")
+    .filter({ hasText: /Saved on this device/ })
+    .waitFor();
+
+  // Open Account & security on p1, p2, and p3 while all 4 sessions (p1, p2, p3, viewerApi) are active!
+  const acc2 = p2.getByRole("dialog", { name: "Account & security" });
+  const acc3 = p3.getByRole("dialog", { name: "Account & security" });
+  for (const [page, dlg] of [
+    [p1, accDialog],
+    [p2, acc2],
+    [p3, acc3],
+  ] as const) {
+    await click(page, "Account");
+    await dlg.getByText("Active sessions (4)").waitFor();
+    await dlg.getByText(/\(1 active\)/).waitFor();
+  }
+
+  // Invalidate p1, p2, and p3 from viewerApi while all three dialogs display Active sessions (4)!
+  await viewerApi.call("/sessions/revoke-others", {});
+
+  // 6a. Attempt individual session revocation on p1 -> clears stale Active sessions (4), This browser badge, key count, and buttons!
+  await accDialog
+    .getByRole("button", { name: "Sign out session", exact: true })
+    .first()
+    .click();
+  await accDialog
+    .getByText(/Your session expired\. Sign in again to manage your account/i)
+    .waitFor();
+  for (const stale of [
+    "Active sessions (4)",
+    "Last known sessions",
+    "This browser",
+    "(1 active)",
+  ]) {
+    assert.equal(await accDialog.getByText(stale).count(), 0);
+  }
+  assert.equal(
+    await accDialog
+      .getByRole("button", { name: "Sign out session", exact: true })
+      .count(),
+    0,
+  );
+  assert.equal(
+    await accDialog
+      .getByRole("button", { name: "Sign out other sessions", exact: true })
+      .count(),
+    0,
+  );
+  await accDialog
+    .getByText("Active sessions aren’t available until you sign in again.")
+    .waitFor();
+
+  // 6b. Attempt Sign out other sessions on p2 -> clears stale inventory and controls identically!
+  await acc2
+    .getByRole("button", { name: "Sign out other sessions", exact: true })
+    .click();
+  await acc2
+    .getByText(/Your session expired\. Sign in again to manage your account/i)
+    .waitFor();
+  assert.equal(await acc2.getByText("Active sessions (4)").count(), 0);
+  assert.equal(await acc2.getByText("This browser").count(), 0);
+  assert.equal(await acc2.getByText("(1 active)").count(), 0);
+  assert.equal(
+    await acc2
+      .getByRole("button", { name: "Sign out session", exact: true })
+      .count(),
+    0,
+  );
+
+  // 6c. Attempt Update password on p3 -> clears stale inventory and controls identically!
+  await acc3.getByLabel("Current password").fill(password);
+  await acc3
+    .getByLabel("New password", { exact: true })
+    .fill("another-valid-pass-2027!");
+  await acc3
+    .getByLabel("Confirm new password")
+    .fill("another-valid-pass-2027!");
+  await acc3
+    .getByRole("button", { name: "Update password", exact: true })
+    .click();
+  await acc3
+    .getByText(/Your session expired\. Sign in again to manage your account/i)
+    .waitFor();
+  assert.equal(await acc3.getByText("Active sessions (4)").count(), 0);
+  assert.equal(await acc3.getByText("This browser").count(), 0);
+  assert.equal(await acc3.getByText("(1 active)").count(), 0);
+  assert.equal(
+    await acc3
+      .getByRole("button", { name: "Sign out session", exact: true })
+      .count(),
+    0,
+  );
+
+  // Reauthenticate on p1, verify unsaved local edit syncs, and verify next Account load shows authoritative Active sessions (2)!
+  blockCommandsOnP1 = false;
+  await p1.unroute("**/api/v1/workspaces/*/commands");
+  await accDialog
+    .getByRole("button", { name: "Sign in again", exact: true })
+    .click();
+  await p1.getByLabel("Username").fill("viewer");
+  await p1.getByLabel("Password").fill(password);
+  await click(p1, "Sign in");
+  await load(p1);
+  assert.equal(
+    (await viewerApi.call(`${viewerApi.path}/items/${draftItemId}`)).body,
+    "Unsaved edit preserved across expired-session Account action",
+  );
+  await click(p1, "Account");
+  await accDialog.getByText("Active sessions (2)").waitFor();
+  await accDialog.getByText(/\(1 active\)/).waitFor();
 });
 
 test("API keys UI preserves per-workspace subtree selection across form changes and reconciles individual and bulk key revocation across failed or interrupted reloads", async (t) => {

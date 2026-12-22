@@ -19,6 +19,13 @@ export function isDefinitePreCommitReject(
     !excludedCodes.includes(error.code)
   );
 }
+export function isSessionAuthFailure(error: unknown): error is HttpError {
+  return (
+    error instanceof HttpError &&
+    ((error.status === 401 && error.code !== "invalid_current_password") ||
+      error.code === "wrong_account")
+  );
+}
 export function rateLimitMessage(error: HttpError, noun = "attempts") {
   const secs = error.delay ? Math.max(1, Math.ceil(error.delay / 1000)) : 0;
   return secs

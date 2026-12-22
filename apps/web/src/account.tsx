@@ -5,6 +5,7 @@ import { isKeyActive } from "./api-keys";
 import {
   HttpError,
   isDefinitePreCommitReject,
+  isSessionAuthFailure,
   rateLimitMessage,
   request,
 } from "./http";
@@ -85,46 +86,48 @@ export function AccountModal({
 
   async function refresh(clearError = true): Promise<boolean> {
     const ticket = sessionList.beginRefresh();
-    const [sessionsRes, keysRes] = await Promise.allSettled([
-      request<SessionSummary[]>("/sessions", me.accountId),
-      request<ApiKeySummary[]>("/api-keys", me.accountId),
-    ]);
-    if (!ticket.isCurrent()) return false;
+    setActiveKeyCount(undefined);
+    void request<ApiKeySummary[]>("/api-keys", me.accountId)
+      .then((keys) => {
+        if (ticket.isCurrent()) {
+          setActiveKeyCount(keys.filter(isKeyActive).length);
+        }
+      })
+      .catch(() => {
+        if (ticket.isCurrent()) {
+          setActiveKeyCount(undefined);
+        }
+      });
 
-    if (keysRes.status === "fulfilled") {
-      setActiveKeyCount(keysRes.value.filter(isKeyActive).length);
-    } else {
-      setActiveKeyCount(undefined);
-    }
-
-    if (sessionsRes.status === "fulfilled") {
-      ticket.succeed(sessionsRes.value);
+    try {
+      const loaded = await request<SessionSummary[]>("/sessions", me.accountId);
+      if (!ticket.succeed(loaded)) return false;
       setSessionLost(false);
       if (clearError) setError("");
       return true;
-    }
-
-    if (
-      sessionsRes.reason instanceof HttpError &&
-      sessionsRes.reason.status === 401
-    ) {
-      sessionList.markUnverified();
-      setSessionLost(true);
+    } catch (err) {
+      if (!ticket.isCurrent()) return false;
+      if (isSessionAuthFailure(err)) {
+        sessionList.markUnverified();
+        setActiveKeyCount(undefined);
+        setSessionLost(err.status === 401);
+        if (clearError) {
+          setError(
+            err.status === 401
+              ? "This browser session has ended. Sign in again to continue—any unsaved local edits on this device are preserved."
+              : accountError(err),
+          );
+        }
+        return false;
+      }
+      ticket.fail();
       if (clearError) {
         setError(
-          "This browser session has ended. Sign in again to continue—any unsaved local edits on this device are preserved.",
+          "Couldn’t load active sessions. Check your connection and try again.",
         );
       }
       return false;
     }
-
-    ticket.fail();
-    if (clearError) {
-      setError(
-        "Couldn’t load active sessions. Check your connection and try again.",
-      );
-    }
-    return false;
   }
 
   async function reloadSessions() {
@@ -145,14 +148,34 @@ export function AccountModal({
     kind: "password" | "revoke-one" | "revoke-others",
     e: unknown,
   ) {
+    if (
+      kind === "revoke-one" &&
+      e instanceof HttpError &&
+      e.code === "unavailable"
+    ) {
+      setError(accountError(e));
+      const refreshed = await refresh(false);
+      if (!refreshed) {
+        sessionList.markUnverified();
+        setActiveKeyCount(undefined);
+      }
+      return;
+    }
+
     if (isDefinitePreCommitReject(e)) {
-      if (e.status === 401 && e.code !== "invalid_current_password") {
-        setSessionLost(true);
+      if (isSessionAuthFailure(e)) {
+        sessionList.markUnverified();
+        setActiveKeyCount(undefined);
+        setSessionLost(e.status === 401);
+        setError(
+          e.status === 401
+            ? "Your session expired. Sign in again to manage your account—any unsaved local edits on this device are preserved."
+            : accountError(e),
+        );
+        return;
       }
       setError(accountError(e));
-      if (sessions === undefined) {
-        await refresh(false);
-      }
+      await sessionList.recoverAfterDefiniteReject(e, () => refresh(false));
       return;
     }
 
@@ -175,6 +198,7 @@ export function AccountModal({
       }
     } catch (probeErr) {
       sessionList.markUnverified();
+      setActiveKeyCount(undefined);
       if (probeErr instanceof HttpError && probeErr.status === 401) {
         setSessionLost(true);
         setError(
@@ -182,6 +206,11 @@ export function AccountModal({
             ? "The password-change response was interrupted after your previous session ended. Your new password is likely already active—sign in with your new password first (if that fails, try your previous password). Any unsaved local edits on this device are preserved."
             : "The session-revocation response was interrupted after this browser’s previous session ended. Sign in again to continue—any unsaved local edits on this device are preserved.",
         );
+      } else if (
+        probeErr instanceof HttpError &&
+        probeErr.code === "wrong_account"
+      ) {
+        setError(accountError(probeErr));
       } else {
         setError(
           kind === "password"
@@ -421,7 +450,11 @@ export function AccountModal({
       </form>
 
       <div className="line">
-        <h2>Active sessions{sessions ? ` (${sessions.length})` : ""}</h2>
+        <h2>
+          {sessions && sessionsState === "error"
+            ? `Last known sessions (${sessions.length})`
+            : `Active sessions${sessions ? ` (${sessions.length})` : ""}`}
+        </h2>
         <button
           type="button"
           disabled={busy || reloading}
@@ -440,12 +473,23 @@ export function AccountModal({
         )}
       </div>
 
+      {sessions !== undefined && sessionsState === "error" && (
+        <p className="note">
+          Couldn’t verify current sessions with the server—showing last known
+          sessions until Reload sessions succeeds.
+        </p>
+      )}
+
       {sessions === undefined ? (
         sessionsState === "error" ? (
-          <p>
-            Active sessions couldn’t be loaded. Use Reload sessions to try
-            again.
-          </p>
+          sessionLost ? (
+            <p>Active sessions aren’t available until you sign in again.</p>
+          ) : (
+            <p>
+              Active sessions couldn’t be loaded. Use Reload sessions to try
+              again.
+            </p>
+          )
         ) : (
           <p>Loading active sessions…</p>
         )
