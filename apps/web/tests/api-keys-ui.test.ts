@@ -11,7 +11,7 @@ const load = (p: Page) =>
   p.getByRole("status").filter({ hasText: "Synced" }).waitFor();
 
 test("API keys & Account security UI: password confirmation, subtree scoping, key rotation, active session revocation, and password change", async (t) => {
-  const { origin, password, client } = await fixture(t, {
+  const { origin, db, password, client } = await fixture(t, {
     registration: "invite",
     signupCode: "invite-only-2027",
   });
@@ -297,6 +297,45 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
     200,
   );
 
+  // Expire the active key and verify it can be rotated directly from "Revoked or expired keys"
+  // while genuinely revoked entries expose no Rotate button!
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  await db.query(
+    "UPDATE api_keys SET expires_at = now() - interval '1 minute' WHERE account_id = $1 AND revoked_at IS NULL",
+    [paul.actor],
+  );
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog.getByText("Revoked or expired keys (4)").waitFor();
+  await dialog.getByText("Revoked or expired keys (4)").click();
+  assert.equal(
+    await dialog.getByRole("button", { name: "Rotate", exact: true }).count(),
+    1,
+    "only the single expired unrevoked key should expose Rotate inside Revoked or expired keys",
+  );
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await dialog
+    .getByLabel("Confirm password to rotate Blog Agent")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog.getByText(/Copy this API key now/).waitFor();
+  const renewedToken = await dialog
+    .getByLabel("API key for Blog Agent")
+    .inputValue();
+  assert.match(renewedToken, /^cms_s1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(renewedToken, finalToken);
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${renewedToken}` },
+      })
+    ).status,
+    200,
+  );
+
   // Close modal, sync Website, inspect item History, and confirm attribution.
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await click(p, "Sync");
@@ -342,7 +381,7 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   assert.equal(
     (
       await fetch(`${origin}/api/v1/me`, {
-        headers: { Authorization: `Bearer ${finalToken}` },
+        headers: { Authorization: `Bearer ${renewedToken}` },
       })
     ).status,
     401,

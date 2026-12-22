@@ -24,9 +24,11 @@ import {
   type Space,
 } from "./model.ts";
 
+// Individual command receipts (both single-command POST W/commands and per-item
+// receipts written by POST W/commands/batch) retain the pre-007 Object.entries
+// canonical hash so retries work in BOTH directions across 007 <-> pre-007
+// rolling deployments or rollbacks (including setSort/setRootSort data.reset).
 function canonical(value: unknown): string {
-  if (Array.isArray(value))
-    return "[" + value.map((item) => canonical(item)).join(",") + "]";
   if (value && typeof value === "object")
     return (
       "{" +
@@ -39,16 +41,17 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
-// Pre-007 single-command receipts serialized arrays (such as setSort and
-// setRootSort data.reset) via Object.entries; accept that digest on retries
-// so queued offline mutations across upgrades never fail with mutation_reused.
-function legacyCanonical(value: unknown): string {
+// Array-aware canonical serializer for the new batch envelope receipt (which has
+// no pre-007 reader) and accepted as a read fallback on single-command retries.
+function batchCanonical(value: unknown): string {
+  if (Array.isArray(value))
+    return "[" + value.map((item) => batchCanonical(item)).join(",") + "]";
   if (value && typeof value === "object")
     return (
       "{" +
       Object.entries(value)
         .sort(([a], [b]) => a.localeCompare(b))
-        .map(([key, v]) => JSON.stringify(key) + ":" + legacyCanonical(v))
+        .map(([key, v]) => JSON.stringify(key) + ":" + batchCanonical(v))
         .join(",") +
       "}"
     );
@@ -286,7 +289,8 @@ async function applyCommand(
       version: "0",
     };
   } else {
-    if (c.op === "setArchived" && !c.data.archived) {
+    const unarchiving = c.op === "setArchived" && !c.data.archived;
+    if (unarchiving) {
       prev = (
         await db.query<Item>(
           `SELECT ${itemColumns} FROM items i WHERE i.workspace_id=$1 AND i.id=$2 AND i.archived AND (i.parent_id IS NULL OR i.parent_id IN (SELECT id FROM active_ids($1)))`,
@@ -296,11 +300,13 @@ async function applyCommand(
       requireThat(prev);
     } else prev = await active(db, w, id);
     if (prev.version !== baseVersion) {
-      if (prev.archived || deferRevisionAndReceipt)
+      if (deferRevisionAndReceipt)
         throw new Fault(409, "stale_version", { itemId: id });
       throw new Fault(409, "stale_version", {
         itemId: id,
-        current: await detail(db, w, id, { rootItemId }),
+        current: unarchiving
+          ? await detail(db, w, id, { rootItemId, includeArchived: true })
+          : await detail(db, w, id, { rootItemId }),
       });
     }
     next = { ...prev };
@@ -504,7 +510,7 @@ export function mutate(
       const matches =
         receipt.request_hash === hash ||
         receipt.request_hash ===
-          createHash("sha256").update(legacyCanonical(payload)).digest("hex");
+          createHash("sha256").update(batchCanonical(payload)).digest("hex");
       requireThat(matches, 409, "mutation_reused");
       await assertReceiptInSubtree(
         db,
@@ -537,7 +543,7 @@ export async function mutateBatch(
 ): Promise<BatchAck> {
   const batchHash = createHash("sha256")
     .update(
-      canonical({
+      batchCanonical({
         w,
         batchId: batch.batchId,
         commands: batch.commands,
@@ -546,7 +552,13 @@ export async function mutateBatch(
     .digest("hex");
 
   let staleFailure:
-    { commandIndex: number; mutationId: string; itemId: string } | undefined;
+    | {
+        commandIndex: number;
+        mutationId: string;
+        itemId: string;
+        includeArchived: boolean;
+      }
+    | undefined;
 
   try {
     return await transaction(pool, async (db) => {
@@ -625,6 +637,7 @@ export async function mutateBatch(
                 commandIndex: index,
                 mutationId: cmd.mutationId,
                 itemId: cmd.itemId,
+                includeArchived: cmd.op === "setArchived" && !cmd.data.archived,
               };
             }
             throw new Fault(err.status, err.code, {
@@ -720,9 +733,14 @@ export async function mutateBatch(
         pool,
         async (db) => {
           await access(db, actor, w, "editor");
-          return detail(db, w, failure.itemId, {
-            rootItemId: options.rootItemId,
-          });
+          return failure.includeArchived
+            ? detail(db, w, failure.itemId, {
+                rootItemId: options.rootItemId,
+                includeArchived: true,
+              })
+            : detail(db, w, failure.itemId, {
+                rootItemId: options.rootItemId,
+              });
         },
         true,
       ).catch((readErr) => {

@@ -3916,3 +3916,541 @@ test("revoke-all serializes cleanly with concurrent key rotation and creation, d
     BigInt(mixedAck.workspaceRevision) + 1n,
   );
 });
+
+test("single-command and batch individual receipts retain pre-007 reset hash format, stale unarchive conflicts return committed archived state, and pre-007 sessions are rejected once session_version advances", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const editor = await client("editor");
+  const w = paul.w;
+  await paul.call(
+    `/workspaces/${w}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+
+  // Exact pre-007 canonical serializer from origin/main (Object.entries on arrays).
+  const pre007Canonical = (value: unknown): string => {
+    if (value && typeof value === "object")
+      return (
+        "{" +
+        Object.entries(value)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, v]) => JSON.stringify(key) + ":" + pre007Canonical(v))
+          .join(",") +
+        "}"
+      );
+    return JSON.stringify(value);
+  };
+
+  // --- Part 1: Reverse-direction receipt compatibility (007 -> pre-007) for setSort & setRootSort with reset arrays ---
+  const parentSortId = randomUUID(),
+    childSortId = randomUUID(),
+    batchChildSortId = randomUUID();
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: parentSortId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Sorted Parent" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: childSortId,
+        baseVersion: "0",
+        data: { parentId: parentSortId, body: "Child Override" },
+      },
+      {
+        op: "setSort",
+        mutationId: randomUUID(),
+        itemId: childSortId,
+        baseVersion: "1",
+        data: { mode: "created-desc" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: batchChildSortId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Root Override" },
+      },
+      {
+        op: "setSort",
+        mutationId: randomUUID(),
+        itemId: batchChildSortId,
+        baseVersion: "1",
+        data: { mode: "modified-desc" },
+      },
+    ],
+  });
+
+  // 1a. Single-command setSort with reset committed on 007 stores exact pre-007 request_hash!
+  const setSortMutId = randomUUID();
+  const setSortCmd = {
+    op: "setSort" as const,
+    mutationId: setSortMutId,
+    itemId: parentSortId,
+    baseVersion: "1",
+    data: {
+      mode: "name" as const,
+      reset: [{ id: childSortId, version: "2" }],
+    },
+  };
+  const setSortAck = await paul.call(`${paul.path}/commands`, setSortCmd);
+  const expectedPre007SortHash = createHash("sha256")
+    .update(pre007Canonical({ w, ...setSortCmd }))
+    .digest("hex");
+
+  const storedSortReceipt = (
+    await db.query<{ request_hash: string; result: unknown }>(
+      "SELECT request_hash, result FROM mutation_receipts WHERE workspace_id = $1 AND actor_id = $2 AND mutation_id = $3",
+      [w, paul.actor, setSortMutId],
+    )
+  ).rows[0];
+  assert.equal(storedSortReceipt.request_hash, expectedPre007SortHash);
+
+  const histCountBeforeRetry = (
+    await db.query<{ n: number }>(
+      "SELECT count(*)::int n FROM item_revisions WHERE workspace_id = $1",
+      [w],
+    )
+  ).rows[0].n;
+  const revBeforeRetry = (await paul.call(`${paul.path}/snapshot`)).revision;
+
+  // Lost-response retry returns identical receipt with zero extra revisions or history rows.
+  const retriedSortAck = await paul.call(`${paul.path}/commands`, setSortCmd);
+  assert.deepEqual(retriedSortAck, setSortAck);
+  assert.equal(
+    (await paul.call(`${paul.path}/snapshot`)).revision,
+    revBeforeRetry,
+  );
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int n FROM item_revisions WHERE workspace_id = $1",
+        [w],
+      )
+    ).rows[0].n,
+    histCountBeforeRetry,
+  );
+
+  // 1b. Single-command setRootSort with reset inside a batch ALSO stores exact pre-007 request_hash on its individual receipt!
+  const snapBeforeRootSort = await paul.call(`${paul.path}/snapshot`);
+  const rootSortMutId = randomUUID();
+  const rootSortCmd = {
+    op: "setRootSort" as const,
+    mutationId: rootSortMutId,
+    itemId: w,
+    baseVersion: String(snapBeforeRootSort.sortVersion),
+    data: {
+      mode: "name" as const,
+      reset: [
+        { id: parentSortId, version: "2" },
+        { id: batchChildSortId, version: "2" },
+      ],
+    },
+  };
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [rootSortCmd],
+  });
+  const storedRootReceipt = (
+    await db.query<{ request_hash: string }>(
+      "SELECT request_hash FROM mutation_receipts WHERE workspace_id = $1 AND actor_id = $2 AND mutation_id = $3",
+      [w, paul.actor, rootSortMutId],
+    )
+  ).rows[0];
+  assert.equal(
+    storedRootReceipt.request_hash,
+    createHash("sha256")
+      .update(pre007Canonical({ w, ...rootSortCmd }))
+      .digest("hex"),
+  );
+
+  // --- Part 2: Stale unarchive conflict recovery (single & batch, session & subtree write key) ---
+  const subRoot = randomUUID(),
+    archTarget = randomUUID(),
+    outsideNote = randomUUID();
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: outsideNote,
+        baseVersion: "0",
+        data: { parentId: null, body: "Outside subtree note" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: subRoot,
+        baseVersion: "0",
+        data: { parentId: null, body: "Subtree Root" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: archTarget,
+        baseVersion: "0",
+        data: {
+          parentId: subRoot,
+          body: "Draft v1",
+          targetId: outsideNote,
+        },
+      },
+    ],
+  });
+
+  const subWriteKey = await editor.call(
+    "/api-keys",
+    {
+      name: "Subtree Recovery Writer",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      rootItemId: subRoot,
+      currentPassword: password,
+    },
+    201,
+  );
+  const callBearer = async (path: string, body?: unknown) => {
+    const res = await fetch(origin + "/api/v1" + path, {
+      method: body !== undefined ? "POST" : "GET",
+      headers: {
+        Authorization: `Bearer ${subWriteKey.token}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  // Archive archTarget at v1 -> becomes v2; then restore (v3), edit (v4), and re-archive (v5)!
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: archTarget,
+    baseVersion: "1",
+    data: { archived: true },
+  });
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "setArchived",
+        mutationId: randomUUID(),
+        itemId: archTarget,
+        baseVersion: "2",
+        data: { archived: false },
+      },
+      {
+        op: "setText",
+        mutationId: randomUUID(),
+        itemId: archTarget,
+        baseVersion: "3",
+        data: { body: "Edited before re-archiving v4" },
+      },
+      {
+        op: "setArchived",
+        mutationId: randomUUID(),
+        itemId: archTarget,
+        baseVersion: "4",
+        data: { archived: true },
+      },
+    ],
+  });
+
+  // 2a. Stale single-command unarchive under workspace session returns committed archived detail at v5!
+  const staleSessionUnarch = await paul.call(
+    `${paul.path}/commands`,
+    {
+      op: "setArchived",
+      mutationId: randomUUID(),
+      itemId: archTarget,
+      baseVersion: "2",
+      data: { archived: false },
+    },
+    409,
+  );
+  assert.equal(staleSessionUnarch.code, "stale_version");
+  assert.ok(staleSessionUnarch.current);
+  assert.equal(staleSessionUnarch.current.version, "5");
+  assert.equal(staleSessionUnarch.current.archived, true);
+  assert.equal(staleSessionUnarch.current.canUnarchive, true);
+  assert.equal(
+    staleSessionUnarch.current.body,
+    "Edited before re-archiving v4",
+  );
+  assert.deepEqual(staleSessionUnarch.current.outgoing, [outsideNote]);
+
+  // 2b. Stale single-command unarchive under subtree write key returns subtree-filtered committed archived detail!
+  const staleSubSingle = await callBearer(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: archTarget,
+    baseVersion: "2",
+    data: { archived: false },
+  });
+  assert.equal(staleSubSingle.status, 409);
+  assert.equal(staleSubSingle.body.code, "stale_version");
+  assert.equal(staleSubSingle.body.current.version, "5");
+  assert.equal(staleSubSingle.body.current.archived, true);
+  assert.equal(staleSubSingle.body.current.canUnarchive, true);
+  assert.deepEqual(
+    staleSubSingle.body.current.outgoing,
+    [],
+    "links outside the pinned subtree must remain filtered in stale unarchive current",
+  );
+
+  // 2c. Stale batch unarchive (with an earlier create command that must roll back) under BOTH workspace session and subtree write key!
+  const rolledBackCreateId = randomUUID();
+  const staleUnarchMut = randomUUID();
+  const staleSubBatch = await callBearer(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: rolledBackCreateId,
+        baseVersion: "0",
+        data: { parentId: subRoot, body: "Must roll back" },
+      },
+      {
+        op: "setArchived",
+        mutationId: staleUnarchMut,
+        itemId: archTarget,
+        baseVersion: "2",
+        data: { archived: false },
+      },
+    ],
+  });
+  assert.equal(staleSubBatch.status, 409);
+  assert.equal(staleSubBatch.body.code, "stale_version");
+  assert.equal(staleSubBatch.body.commandIndex, 1);
+  assert.equal(staleSubBatch.body.mutationId, staleUnarchMut);
+  assert.equal(staleSubBatch.body.current.version, "5");
+  assert.equal(staleSubBatch.body.current.archived, true);
+  assert.equal(staleSubBatch.body.current.canUnarchive, true);
+  assert.deepEqual(staleSubBatch.body.current.outgoing, []);
+  assert.equal(
+    (await db.query("SELECT 1 FROM items WHERE id = $1", [rolledBackCreateId]))
+      .rowCount,
+    0,
+  );
+
+  const staleSessionBatch = await paul.call(
+    `${paul.path}/commands/batch`,
+    {
+      batchId: randomUUID(),
+      commands: [
+        {
+          op: "create",
+          mutationId: randomUUID(),
+          itemId: randomUUID(),
+          baseVersion: "0",
+          data: { parentId: null, body: "Session rollback item" },
+        },
+        {
+          op: "setArchived",
+          mutationId: staleUnarchMut,
+          itemId: archTarget,
+          baseVersion: "2",
+          data: { archived: false },
+        },
+      ],
+    },
+    409,
+  );
+  assert.equal(staleSessionBatch.code, "stale_version");
+  assert.equal(staleSessionBatch.current.version, "5");
+  assert.deepEqual(staleSessionBatch.current.outgoing, [outsideNote]);
+
+  // 2d. Ephemeral item created + archived ONLY inside a failed batch omits current on stale unarchive!
+  const ephemeralArchId = randomUUID();
+  const ephemeralStale = await callBearer(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: ephemeralArchId,
+        baseVersion: "0",
+        data: { parentId: subRoot, body: "Ephemeral archived item" },
+      },
+      {
+        op: "setArchived",
+        mutationId: randomUUID(),
+        itemId: ephemeralArchId,
+        baseVersion: "1",
+        data: { archived: true },
+      },
+      {
+        op: "setArchived",
+        mutationId: randomUUID(),
+        itemId: ephemeralArchId,
+        baseVersion: "99",
+        data: { archived: false },
+      },
+    ],
+  });
+  assert.equal(ephemeralStale.status, 409);
+  assert.equal(ephemeralStale.body.code, "stale_version");
+  assert.equal(ephemeralStale.body.commandIndex, 2);
+  assert.equal("current" in ephemeralStale.body, false);
+
+  // Inaccessible archived item outside the pinned subtree never leaks current on single or batch unarchive attempts!
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: outsideNote,
+    baseVersion: "1",
+    data: { archived: true },
+  });
+  const outsideSingleUnarch = await callBearer(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: outsideNote,
+    baseVersion: "1",
+    data: { archived: false },
+  });
+  assert.equal(outsideSingleUnarch.status, 404);
+  assert.equal("current" in outsideSingleUnarch.body, false);
+  const outsideBatchUnarch = await callBearer(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "setArchived",
+        mutationId: randomUUID(),
+        itemId: outsideNote,
+        baseVersion: "1",
+        data: { archived: false },
+      },
+    ],
+  });
+  assert.equal(outsideBatchUnarch.status, 404);
+  assert.equal("current" in outsideBatchUnarch.body, false);
+
+  // 2e. Reviewed retry using staleSubBatch.body.current.version ("5") succeeds cleanly!
+  const recoveredUnarch = await callBearer(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: archTarget,
+    baseVersion: staleSubBatch.body.current.version,
+    data: { archived: false },
+  });
+  assert.equal(recoveredUnarch.status, 200);
+  assert.equal(recoveredUnarch.body.version, "6");
+  assert.equal(
+    (await callBearer(`${paul.path}/items/${archTarget}`)).status,
+    200,
+  );
+
+  // --- Part 3: Pre-007 session format vs. nonzero accounts.session_version during release transition ---
+  const loginRaw = async (username: string, pass: string) => {
+    const res = await fetch(origin + "/api/v1/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({ username, password: pass }),
+    });
+    assert.equal(res.status, 200);
+    return {
+      cookie: res.headers.get("set-cookie")!.split(";")[0],
+      accountId: ((await res.json()) as { accountId: string }).accountId,
+    };
+  };
+
+  const viewerLogin1 = await loginRaw("viewer", password);
+  // While accounts.session_version === 0, a pre-007 session lacking sessionVersion works seamlessly.
+  await db.query(
+    "UPDATE session SET sess = (sess::jsonb - 'sessionVersion')::json WHERE sess->>'accountId' = $1",
+    [viewerLogin1.accountId],
+  );
+  assert.equal(
+    (
+      await fetch(origin + "/api/v1/me", {
+        headers: { cookie: viewerLogin1.cookie },
+      })
+    ).status,
+    200,
+  );
+
+  // Viewer invokes POST /sessions/revoke-others on 007+ -> accounts.session_version advances to 1.
+  const revViewer = await fetch(origin + "/api/v1/sessions/revoke-others", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      cookie: viewerLogin1.cookie,
+      "X-CMS": "1",
+      "X-Expected-Account-Id": viewerLogin1.accountId,
+    },
+    body: "{}",
+  });
+  assert.equal(revViewer.status, 200);
+  const viewer007Cookie = revViewer.headers.get("set-cookie")!.split(";")[0];
+
+  // Simulate a fresh login created by an older pre-007 instance during mixed-version overlap or rollback:
+  // valid signed cookie + valid credentialVersion + future expire, but NO sessionVersion key in sess JSON!
+  const legacyTransitionLogin = await loginRaw("viewer", password);
+  await db.query(
+    "UPDATE session SET sess = (sess::jsonb - 'sessionVersion' - 'createdAt' - 'lastSeenAt')::json WHERE sess->>'accountId' = $1 AND NOT (sess::jsonb ? 'replacedMarker')",
+    [viewerLogin1.accountId],
+  );
+  // Keep viewer007Cookie untouched by restoring its sessionVersion=1; strip sessionVersion only on legacyTransitionLogin's row:
+  const allViewerSessions = (
+    await db.query<{ sid: string; sess: Record<string, unknown> }>(
+      "SELECT sid, sess FROM session WHERE sess->>'accountId' = $1 ORDER BY expire DESC",
+      [viewerLogin1.accountId],
+    )
+  ).rows;
+  assert.equal(allViewerSessions.length, 2);
+  // Restore sessionVersion: 1 on the older sid (viewer007Cookie) and leave the newer sid without sessionVersion:
+  const rawLegacySid = decodeURIComponent(
+    legacyTransitionLogin.cookie.split("=")[1],
+  )
+    .slice(2)
+    .split(".")[0];
+  for (const row of allViewerSessions) {
+    if (row.sid !== rawLegacySid) {
+      await db.query(
+        "UPDATE session SET sess = jsonb_set(sess::jsonb, '{sessionVersion}', '1'::jsonb)::json WHERE sid = $1",
+        [row.sid],
+      );
+    }
+  }
+
+  // 007+ strictly rejects the pre-007-format session (0 !== 1) with 401 and destroys its row without clearing cookies!
+  const rejectedLegacy = await fetch(origin + "/api/v1/me", {
+    headers: { cookie: legacyTransitionLogin.cookie },
+  });
+  assert.equal(rejectedLegacy.status, 401);
+  assert.equal(rejectedLegacy.headers.get("set-cookie"), null);
+  assert.equal(
+    (await db.query("SELECT 1 FROM session WHERE sid = $1", [rawLegacySid]))
+      .rowCount,
+    0,
+  );
+
+  // Meanwhile the 007+ session with sessionVersion=1 remains live, and signing in on 007+ recovers cleanly!
+  assert.equal(
+    (
+      await fetch(origin + "/api/v1/me", {
+        headers: { cookie: viewer007Cookie },
+      })
+    ).status,
+    200,
+  );
+  const recovered007Login = await loginRaw("viewer", password);
+  assert.equal(
+    (
+      await fetch(origin + "/api/v1/me", {
+        headers: { cookie: recovered007Login.cookie },
+      })
+    ).status,
+    200,
+  );
+});

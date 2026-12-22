@@ -739,23 +739,40 @@ export class Sync {
     if (keep && !d) return;
     const currentVersion = d?.version ?? c.baseVersion;
     if (d) {
-      const { outgoing, backlinks, attachments, ...item } = d;
+      const {
+        outgoing,
+        backlinks,
+        attachments,
+        canUnarchive: _canUnarchive,
+        hiddenByAncestor: _hiddenByAncestor,
+        ...item
+      } = d as Detail & {
+        canUnarchive?: boolean;
+        hiddenByAncestor?: boolean;
+      };
       const links = this.data.links.filter(
         (l) => l.sourceId !== d.id && l.targetId !== d.id,
       );
-      this.data = {
-        ...this.data,
-        items: this.data.items.map((i) => (i.id === d.id ? item : i)),
-        links: [
-          ...links,
-          ...outgoing.map((targetId) => ({ sourceId: d.id, targetId })),
-          ...backlinks.map((sourceId) => ({ sourceId, targetId: d.id })),
-        ],
-        attachments: [
-          ...this.data.attachments.filter((f) => f.itemId !== d.id),
-          ...attachments,
-        ],
-      };
+      this.data = d.archived
+        ? {
+            ...this.data,
+            items: this.data.items.filter((i) => i.id !== d.id),
+            links,
+            attachments: this.data.attachments.filter((f) => f.itemId !== d.id),
+          }
+        : {
+            ...this.data,
+            items: this.data.items.map((i) => (i.id === d.id ? item : i)),
+            links: [
+              ...links,
+              ...outgoing.map((targetId) => ({ sourceId: d.id, targetId })),
+              ...backlinks.map((sourceId) => ({ sourceId, targetId: d.id })),
+            ],
+            attachments: [
+              ...this.data.attachments.filter((f) => f.itemId !== d.id),
+              ...attachments,
+            ],
+          };
     }
     // Cancelling a cascade removes the projected version bumps. Never let a
     // following text save use a guessed version belonging to another device.

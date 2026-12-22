@@ -121,7 +121,7 @@ export function ApiKeysModal({
           : undefined,
       );
       setRotatingId((prev) =>
-        prev && loaded.some((k) => k.id === prev && isKeyActive(k))
+        prev && loaded.some((k) => k.id === prev && !k.revokedAt)
           ? prev
           : undefined,
       );
@@ -701,6 +701,51 @@ export function ApiKeysModal({
                   ? `Revoked ${new Date(key.revokedAt).toLocaleString()}`
                   : `Expired ${new Date(key.expiresAt!).toLocaleDateString()}`}
               </small>
+              {!key.revokedAt &&
+                (rotatingId === key.id ? (
+                  <form onSubmit={(e) => void rotate(e, key)}>
+                    <label>
+                      Confirm password to rotate {key.name}
+                      <input
+                        type="password"
+                        autoComplete="current-password"
+                        maxLength={1024}
+                        required
+                        value={rotatePassword}
+                        onChange={(e) => setRotatePassword(e.target.value)}
+                      />
+                    </label>
+                    <div className="actions">
+                      <button className="primary" disabled={busy}>
+                        Confirm rotate
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setRotatingId(undefined);
+                          setRotatePassword("");
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="actions">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setError("");
+                        setRotatingId(key.id);
+                        setRotatePassword("");
+                      }}
+                    >
+                      Rotate
+                    </button>
+                  </div>
+                ))}
             </div>
           ))}
         </details>
