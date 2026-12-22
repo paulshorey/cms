@@ -89,11 +89,16 @@ export function ApiKeysModal({
   close: () => void;
 }) {
   const [keys, setKeys] = useState<ApiKeySummary[]>();
+  const [keysState, setKeysState] = useState<"loading" | "ready" | "error">(
+    "loading",
+  );
   const [name, setName] = useState("");
   const [scope, setScope] = useState<ApiKeyScope>("read");
   const [allWorkspaces, setAllWorkspaces] = useState(false);
   const [selected, setSelected] = useState<string[]>([activeWorkspaceId]);
-  const [rootItemId, setRootItemId] = useState("");
+  const [rootByWorkspace, setRootByWorkspace] = useState<
+    Record<string, string>
+  >({});
   const [subtreeOptions, setSubtreeOptions] = useState<SubtreeOption[]>([]);
   const [subtreeState, setSubtreeState] = useState<
     "idle" | "loading" | "ready" | "error"
@@ -122,10 +127,12 @@ export function ApiKeysModal({
 
   async function refresh(clearError = true): Promise<boolean> {
     const gen = ++refreshGen.current;
+    setKeysState((prev) => (prev === "ready" ? prev : "loading"));
     try {
       const loaded = await request<ApiKeySummary[]>("/api-keys", me.accountId);
       if (gen !== refreshGen.current) return false;
       setKeys(loaded);
+      setKeysState("ready");
       setCreated((prev) =>
         prev && loaded.some((k) => k.id === prev.key.id && isKeyActive(k))
           ? prev
@@ -140,6 +147,7 @@ export function ApiKeysModal({
       return true;
     } catch {
       if (gen !== refreshGen.current) return false;
+      setKeysState("error");
       if (clearError)
         setError(
           "Couldn’t load API keys. Check your connection and try again.",
@@ -172,13 +180,37 @@ export function ApiKeysModal({
     !allWorkspaces && effectiveSelected.length === 1
       ? effectiveSelected[0]
       : undefined;
+  const rootItemId = singleWorkspaceId
+    ? (rootByWorkspace[singleWorkspaceId] ?? "")
+    : "";
+  const selectedSubtreeOption = rootItemId
+    ? subtreeOptions.find((o) => o.id === rootItemId)
+    : undefined;
+  const missingSelectedSubtree = Boolean(
+    singleWorkspaceId &&
+    subtreeState === "ready" &&
+    rootItemId &&
+    !selectedSubtreeOption,
+  );
+
+  function setWorkspaceRoot(workspaceId: string, nextRootId: string) {
+    setCurrentPassword("");
+    setRootByWorkspace((prev) => {
+      if (!nextRootId) {
+        if (!(workspaceId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[workspaceId];
+        return copy;
+      }
+      return { ...prev, [workspaceId]: nextRootId };
+    });
+  }
 
   useEffect(() => {
     setConfirmFullOnSubtreeError(false);
     if (!singleWorkspaceId) {
       setSubtreeOptions([]);
       setSubtreeState("idle");
-      setRootItemId("");
       return;
     }
     let active = true;
@@ -192,9 +224,6 @@ export function ApiKeysModal({
         const opts = buildSubtreeOptions(snap);
         setSubtreeOptions(opts);
         setSubtreeState("ready");
-        setRootItemId((prev) =>
-          prev && opts.some((o) => o.id === prev) ? prev : "",
-        );
       })
       .catch(() => {
         if (active) {
@@ -208,6 +237,7 @@ export function ApiKeysModal({
   }, [singleWorkspaceId, me.accountId, subtreeNonce]);
 
   function toggleWorkspace(id: string) {
+    setCurrentPassword("");
     setSelected((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
     );
@@ -225,7 +255,10 @@ export function ApiKeysModal({
       setError("Choose at least one workspace or allow all workspaces.");
       return;
     }
-    if (singleWorkspaceId && subtreeState === "loading") {
+    if (
+      singleWorkspaceId &&
+      (subtreeState === "idle" || subtreeState === "loading")
+    ) {
       setError(
         "Wait for workspace items to finish loading before creating a single-workspace key.",
       );
@@ -238,6 +271,12 @@ export function ApiKeysModal({
     ) {
       setError(
         "Workspace items couldn’t be loaded. Retry loading items or confirm entire-workspace access.",
+      );
+      return;
+    }
+    if (missingSelectedSubtree) {
+      setError(
+        "The previously selected subtree is no longer available. Choose another subtree or select Entire workspace.",
       );
       return;
     }
@@ -268,7 +307,13 @@ export function ApiKeysModal({
       setCopied(false);
       setCopyError(false);
       setName("");
-      setRootItemId("");
+      if (singleWorkspaceId) {
+        setRootByWorkspace((prev) => {
+          const copy = { ...prev };
+          delete copy[singleWorkspaceId];
+          return copy;
+        });
+      }
       setConfirmFullOnSubtreeError(false);
       await refresh();
     } catch (e) {
@@ -388,14 +433,55 @@ export function ApiKeysModal({
         undefined,
         "DELETE",
       );
-      if (created?.key.id === key.id) setCreated(undefined);
+      if (created?.key.id === key.id) {
+        setCreated(undefined);
+        setCopied(false);
+        setCopyError(false);
+      }
       if (rotatingId === key.id) {
         setRotatingId(undefined);
         setRotatePassword("");
       }
-      await refresh();
+      const nowIso = new Date().toISOString();
+      setKeys((prev) =>
+        prev?.map((k) =>
+          k.id === key.id && !k.revokedAt ? { ...k, revokedAt: nowIso } : k,
+        ),
+      );
+      const refreshed = await refresh(false);
+      if (!refreshed) {
+        setError(
+          "API key revoked, but the full key list couldn’t be reloaded. Click Reload keys once your connection returns to verify remaining keys.",
+        );
+      }
     } catch (e) {
-      setError(keyError(e));
+      const confirmedGone = e instanceof HttpError && e.code === "unavailable";
+      const definitePreCommitReject =
+        e instanceof HttpError && e.status < 500 && !confirmedGone;
+      if (!definitePreCommitReject && created?.key.id === key.id) {
+        setCreated(undefined);
+        setCopied(false);
+        setCopyError(false);
+      }
+      if (definitePreCommitReject) {
+        setError(keyError(e));
+      } else {
+        const refreshed = await refresh(false);
+        if (!refreshed) {
+          setKeys(undefined);
+          setKeysState("error");
+          setRotatingId(undefined);
+          setError(
+            "The revocation response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys to verify which keys remain active.",
+          );
+        } else {
+          setError(
+            confirmedGone
+              ? keyError(e)
+              : "The revocation response was interrupted, so Active keys were reloaded. Verify below that the key moved to Revoked.",
+          );
+        }
+      }
     } finally {
       setBusy(false);
     }
@@ -418,11 +504,42 @@ export function ApiKeysModal({
     try {
       await request("/api-keys/revoke-all", me.accountId, {});
       setCreated(undefined);
+      setCopied(false);
+      setCopyError(false);
       setRotatingId(undefined);
       setRotatePassword("");
-      await refresh();
+      const nowIso = new Date().toISOString();
+      setKeys((prev) =>
+        prev?.map((k) => (isKeyActive(k) ? { ...k, revokedAt: nowIso } : k)),
+      );
+      const refreshed = await refresh(false);
+      if (!refreshed) {
+        setError(
+          "All active API keys were revoked, but the key list couldn’t be reloaded. Click Reload keys once your connection returns to confirm.",
+        );
+      }
     } catch (e) {
-      setError(keyError(e));
+      const definitePreCommitReject = e instanceof HttpError && e.status < 500;
+      if (definitePreCommitReject) {
+        setError(keyError(e));
+      } else {
+        setCreated(undefined);
+        setCopied(false);
+        setCopyError(false);
+        setRotatingId(undefined);
+        const refreshed = await refresh(false);
+        if (!refreshed) {
+          setKeys(undefined);
+          setKeysState("error");
+          setError(
+            "The revoke-all response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys to verify that no active keys remain.",
+          );
+        } else {
+          setError(
+            "The revoke-all response was interrupted, so Active keys were reloaded. Verify below that no active keys remain.",
+          );
+        }
+      }
     } finally {
       setBusy(false);
     }
@@ -430,6 +547,31 @@ export function ApiKeysModal({
 
   const activeKeys = (keys ?? []).filter(isKeyActive);
   const inactiveKeys = (keys ?? []).filter((k) => !isKeyActive(k));
+  const selectedWorkspaceNames = effectiveSelected
+    .map((id) => eligibleWorkspaces.find((w) => w.id === id)?.name)
+    .filter((n): n is string => Boolean(n));
+  const cleanSubtreeLabel = selectedSubtreeOption
+    ? selectedSubtreeOption.text.replace(/^(—\s+)+/, "")
+    : "";
+  const displayRootValue =
+    subtreeState === "error" && confirmFullOnSubtreeError ? "" : rootItemId;
+  const grantTargetSummary = allWorkspaces
+    ? "all workspaces in this account"
+    : effectiveSelected.length === 0
+      ? "no workspaces selected"
+      : singleWorkspaceId
+        ? subtreeState === "idle" || subtreeState === "loading"
+          ? `${selectedWorkspaceNames[0]} (loading subtree options…)`
+          : subtreeState === "error"
+            ? confirmFullOnSubtreeError
+              ? `${selectedWorkspaceNames[0]} (entire workspace)`
+              : `${selectedWorkspaceNames[0]} (subtree scope unresolved)`
+            : missingSelectedSubtree
+              ? `${selectedWorkspaceNames[0]} (selected subtree unavailable)`
+              : selectedSubtreeOption
+                ? `${selectedWorkspaceNames[0]} → subtree “${cleanSubtreeLabel}”`
+                : `${selectedWorkspaceNames[0]} (entire workspace)`
+        : `${selectedWorkspaceNames.length} workspaces (${selectedWorkspaceNames.join(", ")})`;
   const exampleUrl =
     created && !created.key.allWorkspaces && created.key.workspaces[0]
       ? `${location.origin}/api/v1/workspaces/${created.key.workspaces[0].id}/snapshot`
@@ -504,7 +646,10 @@ export function ApiKeysModal({
           Permission
           <select
             value={scope}
-            onChange={(e) => setScope(e.target.value as ApiKeyScope)}
+            onChange={(e) => {
+              setCurrentPassword("");
+              setScope(e.target.value as ApiKeyScope);
+            }}
           >
             <option value="read">Read only (active items &amp; files)</option>
             <option value="write">
@@ -517,7 +662,10 @@ export function ApiKeysModal({
           <input
             type="checkbox"
             checked={allWorkspaces}
-            onChange={(e) => setAllWorkspaces(e.target.checked)}
+            onChange={(e) => {
+              setCurrentPassword("");
+              setAllWorkspaces(e.target.checked);
+            }}
           />
           All workspaces in this account
         </label>
@@ -547,19 +695,31 @@ export function ApiKeysModal({
             <label>
               Subtree scope
               <select
-                value={rootItemId}
+                value={displayRootValue}
                 disabled={
-                  subtreeState !== "ready" || subtreeOptions.length === 0
+                  subtreeState !== "ready" ||
+                  (subtreeOptions.length === 0 && !missingSelectedSubtree)
                 }
-                onChange={(e) => setRootItemId(e.target.value)}
+                onChange={(e) =>
+                  setWorkspaceRoot(singleWorkspaceId, e.target.value)
+                }
               >
                 <option value="">
-                  {subtreeState === "loading"
+                  {subtreeState === "idle" || subtreeState === "loading"
                     ? "Entire workspace (loading items…)"
                     : subtreeState === "ready" && subtreeOptions.length === 0
                       ? "Entire workspace (no items yet)"
                       : "Entire workspace"}
                 </option>
+                {displayRootValue && !selectedSubtreeOption && (
+                  <option value={displayRootValue}>
+                    {subtreeState === "ready"
+                      ? "Previously selected subtree (unavailable — choose a new scope)"
+                      : subtreeState === "error"
+                        ? "Previously selected subtree (couldn’t verify)"
+                        : "Previously selected subtree (loading items…)"}
+                  </option>
+                )}
                 {subtreeOptions.map((opt) => (
                   <option key={opt.id} value={opt.id}>
                     {opt.text}
@@ -567,6 +727,12 @@ export function ApiKeysModal({
                 ))}
               </select>
             </label>
+            {missingSelectedSubtree && (
+              <small role="alert">
+                The previously selected subtree is no longer available in this
+                workspace. Choose another subtree or select Entire workspace.
+              </small>
+            )}
             {subtreeState === "error" && (
               <div className="subtree-error" role="alert">
                 <small>
@@ -583,9 +749,10 @@ export function ApiKeysModal({
                   <input
                     type="checkbox"
                     checked={confirmFullOnSubtreeError}
-                    onChange={(e) =>
-                      setConfirmFullOnSubtreeError(e.target.checked)
-                    }
+                    onChange={(e) => {
+                      setCurrentPassword("");
+                      setConfirmFullOnSubtreeError(e.target.checked);
+                    }}
                   />
                   Grant access to the entire workspace without subtree
                   restriction
@@ -598,7 +765,10 @@ export function ApiKeysModal({
           Expiration
           <select
             value={expiresInDays}
-            onChange={(e) => setExpiresInDays(e.target.value)}
+            onChange={(e) => {
+              setCurrentPassword("");
+              setExpiresInDays(e.target.value);
+            }}
           >
             <option value="30">30 days</option>
             <option value="90">90 days</option>
@@ -621,6 +791,11 @@ export function ApiKeysModal({
         <small className="field-hint">
           Confirm your account password to create an API key.
         </small>
+        <p className="field-hint" data-testid="grant-summary">
+          Effective grant:{" "}
+          <strong>{scope === "write" ? "Read & write" : "Read-only"}</strong>{" "}
+          access to <strong>{grantTargetSummary}</strong>.
+        </p>
         <div className="actions">
           <button
             className="primary"
@@ -636,7 +811,7 @@ export function ApiKeysModal({
       {error && <p role="alert">{error}</p>}
 
       <div className="line">
-        <h2>Active keys ({activeKeys.length})</h2>
+        <h2>Active keys{keys ? ` (${activeKeys.length})` : ""}</h2>
         <button
           type="button"
           disabled={busy || reloading}
@@ -656,7 +831,14 @@ export function ApiKeysModal({
       </div>
 
       {keys === undefined ? (
-        <p>Loading API keys…</p>
+        keysState === "error" ? (
+          <p>
+            Active API keys couldn’t be verified. Use Reload keys to check
+            current credentials.
+          </p>
+        ) : (
+          <p>Loading API keys…</p>
+        )
       ) : activeKeys.length === 0 ? (
         <p>No active API keys.</p>
       ) : (

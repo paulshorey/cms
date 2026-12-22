@@ -233,7 +233,14 @@ function Workspace({
         />
       )}
       {showAccount && (
-        <AccountModal me={me} close={() => setShowAccount(false)} />
+        <AccountModal
+          me={me}
+          close={() => setShowAccount(false)}
+          onSessionExpired={() => {
+            sync.stop();
+            update();
+          }}
+        />
       )}
       <Pending key={me.accountId} me={me} sync={sync} />
       <header>

@@ -83,21 +83,29 @@ function authError(
     : "Couldn’t sign in. Check your connection and try again.";
 }
 
-function resetError(error: unknown, step: "request" | "complete") {
+function resetError(
+  error: unknown,
+  step: "request" | "complete",
+  afterInterruptedComplete = false,
+) {
   if (error instanceof HttpError) {
     if (error.status === 429) return rateLimitMessage(error);
     if (error.code === "recovery_unavailable")
       return "Password recovery is currently unavailable.";
     if (error.code === "invalid_username") return "Enter a username.";
     if (error.code === "invalid_reset_code")
-      return "That reset code is invalid or has expired.";
+      return afterInterruptedComplete
+        ? "That reset code has already been used or expired. Because the previous response was interrupted, your new password may already be active—try signing in with your new password before requesting another code."
+        : "That reset code is invalid or has expired.";
     if (error.code === "invalid_password")
       return "Enter a password between 8 and 1,024 characters.";
     if (error.status >= 500)
-      return `The server returned an error (HTTP ${error.status}). Try again shortly.`;
+      return step === "complete"
+        ? `The password-reset response failed (HTTP ${error.status})—your new password may already be saved. Try signing in with your new password first; if it wasn’t applied, retry the code or request a new one.`
+        : `The server returned an error (HTTP ${error.status}). Try again shortly.`;
   }
   return step === "complete"
-    ? "Password recovery is currently unavailable. Try again shortly."
+    ? "The password-reset response was interrupted—your new password may already be saved. Try signing in with your new password first; if it wasn’t applied, retry the code or request a new one."
     : "Something went wrong. Try again shortly.";
 }
 
@@ -128,6 +136,7 @@ export function Auth({
   const [revokeKeysOnReset, setRevokeKeysOnReset] = useState(false);
   const [revokedKeysOnComplete, setRevokedKeysOnComplete] = useState(false);
   const [resetComplete, setResetComplete] = useState(false);
+  const [hadAmbiguousReset, setHadAmbiguousReset] = useState(false);
   const [localTemporary, setLocalTemporary] = useState<string>();
   const baseId = useId();
   const signinTabId = baseId + "-signin-tab";
@@ -170,6 +179,7 @@ export function Auth({
     setMode(next);
     setError("");
     setResetComplete(false);
+    setHadAmbiguousReset(false);
     if (next === "reset") {
       const saved = readSavedResetRequest();
       setRequestId(saved);
@@ -303,6 +313,7 @@ export function Auth({
         );
         saveResetRequest(result.requestId);
         setRequestId(result.requestId);
+        setHadAmbiguousReset(false);
         setResetStep("complete");
       } catch (e) {
         setError(resetError(e, "request"));
@@ -342,12 +353,16 @@ export function Auth({
       });
       saveResetRequest("");
       setRequestId("");
+      setHadAmbiguousReset(false);
       setRevokedKeysOnComplete(revokeKeysOnReset);
       setRevokeKeysOnReset(false);
       setResetStep("request");
       setResetComplete(true);
     } catch (e) {
-      setError(resetError(e, "complete"));
+      const definitePreCommitReject = e instanceof HttpError && e.status < 500;
+      const wasAmbiguous = hadAmbiguousReset;
+      if (!definitePreCommitReject) setHadAmbiguousReset(true);
+      setError(resetError(e, "complete", wasAmbiguous));
     } finally {
       wait(false);
     }
@@ -570,6 +585,7 @@ export function Auth({
                       onChange={(e) => {
                         const next = e.target.value;
                         setRequestId(next);
+                        setHadAmbiguousReset(false);
                         saveResetRequest(next.trim());
                       }}
                       onFocus={(e) => {
@@ -632,6 +648,7 @@ export function Auth({
                       onClick={() => {
                         saveResetRequest("");
                         setRequestId("");
+                        setHadAmbiguousReset(false);
                         setResetStep("request");
                         setError("");
                       }}

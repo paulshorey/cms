@@ -4849,8 +4849,8 @@ test("verified SMS password reset retires account-specific login throttles acros
   );
 
   // First let sprayIp accumulate 25 failures over the 15-minute PostgreSQL window while staying below
-  // /login's 12/min process-local burst limiter (17 earlier failures 5 min ago, including 4 against acct:paul,
-  // plus 8 live HTTP failures = 25, leaving 3 headroom under 12/min for the post-reset checks),
+  // /login's 20/min process-local burst limiter (17 earlier failures 5 min ago, including 4 against acct:paul,
+  // plus 8 live HTTP failures = 25, leaving ample headroom under 20/min for the post-reset checks),
   // so ONLY PostgreSQL's LOGIN_IP_GLOBAL_LIMIT (25) blocks sprayIp!
   const sprayIp = "203.0.113.250";
   for (let i = 0; i < 4; i++) {

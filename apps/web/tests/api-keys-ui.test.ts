@@ -3,6 +3,15 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { chromium, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
+import type { SmsConfig } from "../server/sms.ts";
+
+const sampleSmsConfig: SmsConfig = {
+  accountSid: "AC" + "1".repeat(32),
+  username: "AC" + "1".repeat(32),
+  password: "secret-auth-token",
+  from: "+15551234567",
+  to: "+15557654321",
+};
 
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
@@ -927,4 +936,492 @@ test("Account & security modal keeps session management usable across delayed lo
     await accDialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
     true,
   );
+});
+
+test("API keys UI preserves per-workspace subtree selection across form changes and reconciles individual and bulk key revocation across failed or interrupted reloads", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const paul = await client("paul");
+  const personalId = paul.w;
+  const secondSpaceId = randomUUID(),
+    blogId = randomUUID(),
+    docsId = randomUUID();
+
+  await paul.call("/workspaces", { id: secondSpaceId, name: "Second Space" });
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: blogId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Blog Branch" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: docsId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Docs Branch" },
+      },
+    ],
+  });
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  p.on("dialog", (d) => void d.accept());
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  await click(p, "API keys");
+  const dialog = p.getByRole("dialog", { name: "API keys" });
+  await dialog.getByLabel("Subtree scope").selectOption(blogId);
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByTestId("grant-summary")
+    .filter({ hasText: /Personal → subtree “Blog Branch”/ })
+    .waitFor();
+
+  // 1. Temporarily select Second Space (clearing password), then deselect it -> Blog Branch restriction survives!
+  const secondCheckbox = dialog.getByLabel(/Second Space/);
+  await secondCheckbox.check();
+  assert.equal(
+    await dialog.getByLabel("Current password").inputValue(),
+    "",
+    "changing workspace grant must clear entered password confirmation",
+  );
+  await dialog
+    .getByTestId("grant-summary")
+    .filter({ hasText: /2 workspaces/ })
+    .waitFor();
+  await secondCheckbox.uncheck();
+  assert.equal(await dialog.getByLabel("Subtree scope").inputValue(), blogId);
+
+  // Toggle All workspaces on/off and Permission Read -> Read & write -> Blog Branch restriction still survives!
+  await dialog.getByLabel("All workspaces in this account").check();
+  await dialog.getByLabel("All workspaces in this account").uncheck();
+  await dialog.getByLabel("Permission").selectOption("write");
+  assert.equal(await dialog.getByLabel("Subtree scope").inputValue(), blogId);
+  await dialog
+    .getByTestId("grant-summary")
+    .filter({
+      hasText: /Read & write access to Personal → subtree “Blog Branch”/,
+    })
+    .waitFor();
+
+  // 2. Simulate failed rediscovery when toggling All workspaces off, verify creation stays blocked, then Retry loading items restores blogId!
+  await dialog.getByLabel("All workspaces in this account").check();
+  let failRediscover = true;
+  await p.route(
+    `**/api/v1/workspaces/${personalId}/snapshot`,
+    async (route) => {
+      if (failRediscover) {
+        failRediscover = false;
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      await route.continue();
+    },
+  );
+  await dialog.getByLabel("All workspaces in this account").uncheck();
+  await dialog
+    .getByText(/Couldn’t load workspace items for subtree scoping/)
+    .waitFor();
+  await dialog.getByLabel("Key name").fill("Preserved Subtree Key");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog
+    .getByText(/Retry loading items or confirm entire-workspace access\./)
+    .waitFor();
+
+  await p.unroute(`**/api/v1/workspaces/${personalId}/snapshot`);
+  await dialog
+    .getByRole("button", { name: "Retry loading items", exact: true })
+    .click();
+  assert.equal(await dialog.getByLabel("Subtree scope").inputValue(), blogId);
+
+  // 3. If blogId was archived before rediscovery, creation is blocked until an explicit new scope (docsId) is chosen!
+  await paul.call(`${paul.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: blogId,
+    baseVersion: "1",
+    data: { archived: true },
+  });
+  await dialog.getByLabel("All workspaces in this account").check();
+  await dialog.getByLabel("All workspaces in this account").uncheck();
+  await dialog
+    .getByText(/previously selected subtree is no longer available/i)
+    .waitFor();
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /The previously selected subtree is no longer available\. Choose another subtree or select Entire workspace\./,
+    )
+    .waitFor();
+
+  // Select docsId explicitly and inspect the actual POST /api-keys payload!
+  await dialog.getByLabel("Subtree scope").selectOption(docsId);
+  let capturedCreatePayload: Record<string, unknown> | undefined;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "POST") {
+      capturedCreatePayload = JSON.parse(route.request().postData() ?? "{}");
+    }
+    await route.continue();
+  });
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByText(/Copy this API key now/).waitFor();
+  assert.equal(capturedCreatePayload?.rootItemId, docsId);
+  await p.unroute("**/api/v1/api-keys");
+
+  // Mint two more keys so we can test individual revocation + failed refresh, bulk revocation + failed refresh, and interrupted bulk revocation!
+  for (const extraName of ["Extra Key One", "Extra Key Two"]) {
+    await dialog.getByLabel("Key name").fill(extraName);
+    await dialog.getByLabel("Current password").fill(password);
+    await dialog
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialog.getByLabel(`API key for ${extraName}`).waitFor();
+  }
+  await dialog.getByText("Active keys (3)").waitFor();
+
+  // 4. Individual key revocation succeeds (200) while follow-up GET /api-keys fails ->
+  // revoked key ("Extra Key Two") immediately disappears from Active keys and its plaintext banner clears!
+  let failGetAfterDelete = true;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failGetAfterDelete && route.request().method() === "GET") {
+      failGetAfterDelete = false;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  // Active keys are sorted newest-first, so first() is Extra Key Two (currently displayed in the plaintext banner).
+  await dialog
+    .getByRole("button", { name: "Revoke", exact: true })
+    .first()
+    .click();
+  await dialog
+    .getByText(/API key revoked, but the full key list couldn’t be reloaded/i)
+    .waitFor();
+  await dialog.getByText("Active keys (2)").waitFor();
+  assert.equal(await dialog.getByText(/Copy this API key now/).count(), 0);
+  await p.unroute("**/api/v1/api-keys");
+
+  // 5. Bulk key revocation succeeds (200) while follow-up GET /api-keys fails -> Active keys (0) immediately!
+  let failGetAfterRevokeAll = true;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failGetAfterRevokeAll && route.request().method() === "GET") {
+      failGetAfterRevokeAll = false;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  await dialog
+    .getByRole("button", { name: "Revoke all API keys", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /All active API keys were revoked, but the key list couldn’t be reloaded/i,
+    )
+    .waitFor();
+  await dialog.getByText("Active keys (0)").waitFor();
+  await p.unroute("**/api/v1/api-keys");
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog.getByText("Revoked or expired keys (3)").waitFor();
+
+  // 6. Create one more key, then interrupt POST /api-keys/revoke-all AFTER server commits AND fail two GET /api-keys reloads before succeeding!
+  await dialog.getByLabel("Key name").fill("Uncertain Revoke Target");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByLabel("API key for Uncertain Revoke Target").waitFor();
+
+  let failReloadAttempts = 2;
+  await p.route("**/api/v1/api-keys/revoke-all", async (route) => {
+    const committed = await route.fetch();
+    assert.equal(committed.status(), 200);
+    await route.abort("connectionreset");
+  });
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failReloadAttempts > 0 && route.request().method() === "GET") {
+      failReloadAttempts -= 1;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+
+  await dialog
+    .getByRole("button", { name: "Revoke all API keys", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /The revoke-all response was interrupted and active keys couldn’t be reloaded/i,
+    )
+    .waitFor();
+  assert.equal(
+    await dialog.getByText(/Copy this API key now/).count(),
+    0,
+    "plaintext banner must be cleared when revoke-all outcome is uncertain",
+  );
+  await dialog
+    .getByText(/Active API keys couldn’t be verified\. Use Reload keys/i)
+    .waitFor();
+
+  // First manual Reload keys also fails -> unverified warning stays in place!
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog
+    .getByText(/Couldn’t load API keys\. Check your connection/i)
+    .waitFor();
+  await dialog
+    .getByText(/Active API keys couldn’t be verified\. Use Reload keys/i)
+    .waitFor();
+
+  // Second manual Reload keys succeeds -> warning clears and authoritative Active keys (0) / Revoked (4) displays!
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog.getByText("Active keys (0)").waitFor();
+  await dialog.getByText("Revoked or expired keys (4)").waitFor();
+  assert.equal(await dialog.locator('[role="alert"]').count(), 0);
+});
+
+test("Account password change recovers cleanly from a post-commit session save or response failure while preserving unsaved local edits, and password reset handles interrupted code retries", async (t) => {
+  const smsMessages: string[] = [];
+  const { origin, db, password, client, drainPasswordResets } = await fixture(
+    t,
+    {
+      passwordReset: {
+        readConfig: () => sampleSmsConfig,
+        send: async (msg) => {
+          smsMessages.push(msg);
+        },
+      },
+    },
+  );
+  const editor = await client("editor");
+  const itemId = randomUUID();
+  await editor.call(`${editor.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Initial synced note" },
+  });
+  const preKey = await editor.call(
+    "/api-keys",
+    {
+      name: "Editor Active Key",
+      scope: "read",
+      allWorkspaces: true,
+      currentPassword: password,
+    },
+    201,
+  );
+
+  const browser = await chromium.launch();
+  const ctx1 = await browser.newContext();
+  ctx1.setDefaultTimeout(10000);
+  const p1 = await ctx1.newPage();
+  const ctx2 = await browser.newContext();
+  ctx2.setDefaultTimeout(10000);
+  const p2 = await ctx2.newPage();
+  const ctxReset = await browser.newContext();
+  ctxReset.setDefaultTimeout(10000);
+  const pReset = await ctxReset.newPage();
+  const errors: string[] = [];
+  for (const page of [p1, p2, pReset])
+    page.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  // Sign in editor on p1 and p2
+  for (const page of [p1, p2]) {
+    await page.setViewportSize({ width: 390, height: 840 });
+    await page.goto(origin + "/login");
+    await page.getByLabel("Username").fill("editor");
+    await page.getByLabel("Password").fill(password);
+    await click(page, "Sign in");
+    await load(page);
+  }
+
+  // 1. Create an unsaved local edit in IndexedDB on p1 and hold /commands so it stays queued locally during password change!
+  await click(p1, "Initial synced note");
+  let holdCommands = true;
+  await p1.route("**/api/v1/workspaces/*/commands", async (route) => {
+    if (holdCommands) {
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  await p1
+    .getByLabel("Text")
+    .fill("Unsaved local draft survives post-commit session failure");
+  await p1
+    .getByRole("status")
+    .filter({ hasText: /Saved on this device/ })
+    .waitFor();
+
+  // 2. Simulate PostgreSQL committing changeAccountPassword (updating password, deleting old sessions, revoking API keys),
+  // followed by replacement session persistence failing (deleting the replacement session row and returning 500 without Set-Cookie)!
+  const newEditorPass = "editor-post-commit-pass-2027!";
+  await p1.route("**/api/v1/account/password", async (route) => {
+    const committed = await route.fetch();
+    assert.equal(committed.status(), 200);
+    // Simulate SessionStore.set failure after changeAccountPassword committed: remove the replacement session row
+    // and return HTTP 500 without delivering the new Set-Cookie header!
+    await db.query("DELETE FROM session WHERE sess->>'accountId' = $1", [
+      editor.actor,
+    ]);
+    await route.fulfill({
+      status: 500,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "server_error" }),
+    });
+  });
+
+  await click(p1, "Account");
+  const accDialog = p1.getByRole("dialog", { name: "Account & security" });
+  await accDialog.getByText(/Active sessions/).waitFor();
+  await accDialog.getByLabel("Current password").fill(password);
+  await accDialog
+    .getByLabel("New password", { exact: true })
+    .fill(newEditorPass);
+  await accDialog.getByLabel("Confirm new password").fill(newEditorPass);
+  await accDialog.getByLabel(/Also revoke all active API keys/).check();
+  await accDialog
+    .getByRole("button", { name: "Update password", exact: true })
+    .click();
+
+  // AccountModal probes /me (401), explains that the password change likely took effect and local edits are preserved, and offers Sign in again!
+  await accDialog
+    .getByText(/sign in with your new password first.*unsaved local edits/i)
+    .waitFor();
+
+  // Verify old session on p2 AND API key are immediately invalidated (401)!
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${preKey.token}` },
+      })
+    ).status,
+    401,
+  );
+  await click(p2, "Sync");
+  await p2.getByLabel("Password").waitFor();
+
+  // Unblock /commands on p1, click Sign in again, authenticate with newEditorPass, and confirm the queued IndexedDB edit syncs!
+  holdCommands = false;
+  await p1.unroute("**/api/v1/workspaces/*/commands");
+  await p1.unroute("**/api/v1/account/password");
+  await accDialog
+    .getByRole("button", { name: "Sign in again", exact: true })
+    .click();
+  await p1.getByLabel("Username").fill("editor");
+  await p1.getByLabel("Password").fill(newEditorPass);
+  await click(p1, "Sign in");
+  await load(p1);
+
+  assert.equal(
+    (
+      await (
+        await fetch(`${origin}/api/v1/workspaces/${editor.w}/items/${itemId}`, {
+          headers: {
+            cookie: (await ctx1.cookies())
+              .map((c) => `${c.name}=${c.value}`)
+              .join("; "),
+          },
+        })
+      ).json()
+    ).body,
+    "Unsaved local draft survives post-commit session failure",
+  );
+
+  // 3. Password reset commits on server, success response is interrupted, and code is retried ->
+  // UI accounts for the code having already been consumed by the interrupted reset!
+  await pReset.setViewportSize({ width: 390, height: 840 });
+  await pReset.goto(origin + "/login");
+  await click(pReset, "Forgot password?");
+  await pReset.getByLabel("Username").fill("viewer");
+  await click(pReset, "Request reset code");
+  await pReset.getByLabel("Reset code").waitFor();
+  await drainPasswordResets();
+  const viewerCode = /^Code: ([0-9a-f]{32})$/m.exec(smsMessages[0])![1];
+
+  const viewerResetPass = "viewer-reset-committed-2027!";
+  let interruptResetOnce = true;
+  await pReset.route("**/api/v1/password-reset/complete", async (route) => {
+    if (interruptResetOnce) {
+      interruptResetOnce = false;
+      const committed = await route.fetch();
+      assert.equal(committed.status(), 200);
+      await route.abort("connectionreset");
+      return;
+    }
+    await route.continue();
+  });
+
+  await pReset.getByLabel("Reset code").fill(viewerCode);
+  await pReset
+    .getByLabel("New password", { exact: true })
+    .fill(viewerResetPass);
+  await pReset.getByLabel("Confirm new password").fill(viewerResetPass);
+  await click(pReset, "Reset password");
+
+  await pReset
+    .getByText(
+      /password-reset response was interrupted—your new password may already be saved/i,
+    )
+    .waitFor();
+
+  // Retry the same reset code -> receives 422 invalid_reset_code and explains that the interrupted attempt may have already activated the new password!
+  await click(pReset, "Reset password");
+  await pReset
+    .getByText(
+      /Because the previous response was interrupted, your new password may already be active—try signing in with your new password/i,
+    )
+    .waitFor();
+
+  // Switch to Sign in and sign in with viewerResetPass!
+  await click(pReset, "Back to sign in");
+  await pReset.getByLabel("Username").fill("viewer");
+  await pReset.getByLabel("Password").fill(viewerResetPass);
+  await click(pReset, "Sign in");
+  await load(pReset);
 });

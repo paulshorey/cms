@@ -57,9 +57,11 @@ function accountError(error: unknown) {
 export function AccountModal({
   me,
   close,
+  onSessionExpired,
 }: {
   me: Identity;
   close: () => void;
+  onSessionExpired?: () => void;
 }) {
   const [sessions, setSessions] = useState<SessionSummary[]>();
   const [sessionsState, setSessionsState] = useState<
@@ -72,6 +74,7 @@ export function AccountModal({
   const [revokeApiKeys, setRevokeApiKeys] = useState(false);
   const [busy, setBusy] = useState(false);
   const [reloading, setReloading] = useState(false);
+  const [sessionLost, setSessionLost] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const refreshGen = useRef(0);
@@ -101,8 +104,24 @@ export function AccountModal({
     if (sessionsRes.status === "fulfilled") {
       setSessions(sessionsRes.value);
       setSessionsState("ready");
+      setSessionLost(false);
       if (clearError) setError("");
       return true;
+    }
+
+    if (
+      sessionsRes.reason instanceof HttpError &&
+      sessionsRes.reason.status === 401
+    ) {
+      setSessions(undefined);
+      setSessionsState("error");
+      setSessionLost(true);
+      if (clearError) {
+        setError(
+          "This browser session has ended. Sign in again to continue—any unsaved local edits on this device are preserved.",
+        );
+      }
+      return false;
     }
 
     setSessionsState("error");
@@ -127,6 +146,64 @@ export function AccountModal({
   useEffect(() => {
     void refresh();
   }, [me.accountId]);
+
+  async function handleAccountFailure(
+    kind: "password" | "revoke-one" | "revoke-others",
+    e: unknown,
+  ) {
+    const definitePreCommitReject = e instanceof HttpError && e.status < 500;
+    if (definitePreCommitReject) {
+      if (
+        e instanceof HttpError &&
+        e.status === 401 &&
+        e.code !== "invalid_current_password"
+      ) {
+        setSessionLost(true);
+      }
+      setError(accountError(e));
+      if (sessions === undefined) {
+        await refresh(false);
+      }
+      return;
+    }
+
+    try {
+      await request<Identity>("/me", me.accountId);
+      const refreshed = await refresh(false);
+      if (!refreshed) {
+        setSessions(undefined);
+        setSessionsState("error");
+      }
+      if (kind === "password") {
+        setError(
+          "The password-change response was interrupted. This browser session is still active, though your new password may already be saved—check which password applies before trying again.",
+        );
+      } else {
+        setError(
+          refreshed
+            ? "The session-revocation response was interrupted, so Active sessions were reloaded. Verify the remaining sessions below."
+            : "The session-revocation response was interrupted and active sessions couldn’t be reloaded. Click Reload sessions once your connection returns to verify.",
+        );
+      }
+    } catch (probeErr) {
+      setSessions(undefined);
+      setSessionsState("error");
+      if (probeErr instanceof HttpError && probeErr.status === 401) {
+        setSessionLost(true);
+        setError(
+          kind === "password"
+            ? "The password-change response was interrupted after your previous session ended. Your new password is likely already active—sign in with your new password first (if that fails, try your previous password). Any unsaved local edits on this device are preserved."
+            : "The session-revocation response was interrupted after this browser’s previous session ended. Sign in again to continue—any unsaved local edits on this device are preserved.",
+        );
+      } else {
+        setError(
+          kind === "password"
+            ? "The password-change response was interrupted and session status couldn’t be verified. Your new password may already be active—once your connection returns, click Reload sessions or sign in with your new password first (unsaved local edits stay on this device)."
+            : "The session-revocation response was interrupted and active sessions couldn’t be reloaded. Once your connection returns, click Reload sessions to verify.",
+        );
+      }
+    }
+  }
 
   async function submitPasswordChange(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -189,10 +266,7 @@ export function AccountModal({
         );
       }
     } catch (e) {
-      setError(accountError(e));
-      if (sessions === undefined) {
-        await refresh(false);
-      }
+      await handleAccountFailure("password", e);
     } finally {
       setBusy(false);
     }
@@ -223,10 +297,7 @@ export function AccountModal({
         );
       }
     } catch (e) {
-      setError(accountError(e));
-      if (sessions === undefined) {
-        await refresh(false);
-      }
+      await handleAccountFailure("revoke-one", e);
     } finally {
       setBusy(false);
     }
@@ -265,10 +336,7 @@ export function AccountModal({
         );
       }
     } catch (e) {
-      setError(accountError(e));
-      if (sessions === undefined) {
-        await refresh(false);
-      }
+      await handleAccountFailure("revoke-others", e);
     } finally {
       setBusy(false);
     }
@@ -290,6 +358,20 @@ export function AccountModal({
         </p>
       )}
       {error && <p role="alert">{error}</p>}
+      {sessionLost && onSessionExpired && (
+        <div className="actions">
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              close();
+              onSessionExpired();
+            }}
+          >
+            Sign in again
+          </button>
+        </div>
+      )}
 
       <form
         className="transfer-block"

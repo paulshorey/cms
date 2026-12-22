@@ -101,7 +101,10 @@ export async function reserveLoginAttempt(
       [subjectKey, safeIp],
     );
     await db.query(
-      "DELETE FROM login_attempts WHERE attempted_at <= now() - interval '15 minutes'",
+      `DELETE FROM login_attempts
+       WHERE (($1 <> '' AND subject_lower = $1) OR ip = $2)
+         AND attempted_at <= now() - interval '15 minutes'`,
+      [subjectKey, safeIp],
     );
     const row = (
       await db.query<{
@@ -146,6 +149,18 @@ export async function reserveLoginAttempt(
     if (retrySeconds > 0) {
       return { allowed: false, retryAfterSeconds: retrySeconds };
     }
+    // Opportunistically prune a small non-blocking batch of expired rows from
+    // abandoned IPs only when admitting an attempt, avoiding global table work
+    // on throttled 429 requests.
+    await db.query(
+      `DELETE FROM login_attempts
+       WHERE id IN (
+         SELECT id FROM login_attempts
+         WHERE attempted_at <= now() - interval '15 minutes'
+         LIMIT 64
+         FOR UPDATE SKIP LOCKED
+       )`,
+    );
     const inserted = (
       await db.query<{ id: string }>(
         "INSERT INTO login_attempts(subject_lower, ip) VALUES($1, $2) RETURNING id::text",
