@@ -638,7 +638,7 @@ export function application({
     jsonBody,
     rateLimit({
       windowMs: 60_000,
-      limit: 20,
+      limit: 60,
       skipSuccessfulRequests: true,
       message: { code: "rate_limited" },
     }),
@@ -808,7 +808,7 @@ export function application({
     jsonBody,
     rateLimit({
       windowMs: 60_000,
-      limit: 20,
+      limit: 60,
       skipSuccessfulRequests: true,
       message: { code: "rate_limited" },
     }),

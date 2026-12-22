@@ -81,27 +81,39 @@ export function AccountModal({
   const [busy, setBusy] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [sessionLost, setSessionLost] = useState(false);
+  const [accountChanged, setAccountChanged] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+  const authLost = sessionLost || accountChanged;
 
-  function handleAccountAuthFailure(err: HttpError, updateError = true) {
+  function handleAccountAuthFailure(
+    err: HttpError,
+    updateError = true,
+    customMessage?: string,
+  ) {
     sessionList.invalidateRefreshes();
     sessionList.markUnverified();
     setActiveKeyCount(undefined);
     setCurrentPassword("");
     setNewPassword("");
     setConfirmPassword("");
+    setRevokeApiKeys(false);
+    setStatus("");
     setSessionLost(err.status === 401);
+    setAccountChanged(err.code === "wrong_account");
     if (updateError) {
       setError(
-        err.status === 401
-          ? "This browser session has ended. Sign in again to continue—any unsaved local edits on this device are preserved."
-          : accountError(err),
+        customMessage ??
+          (err.status === 401
+            ? "This browser session has ended. Sign in again to continue—any unsaved local edits on this device are preserved."
+            : accountError(err)),
       );
     }
   }
 
-  async function refresh(clearError = true): Promise<boolean> {
+  async function refresh(
+    clearError = true,
+  ): Promise<"ok" | "auth_failed" | "failed" | "stale"> {
     const ticket = sessionList.beginRefresh();
     setActiveKeyCount(undefined);
     void request<ApiKeySummary[]>("/api-keys", me.accountId)
@@ -121,15 +133,16 @@ export function AccountModal({
 
     try {
       const loaded = await request<SessionSummary[]>("/sessions", me.accountId);
-      if (!ticket.succeed(loaded)) return false;
+      if (!ticket.succeed(loaded)) return "stale";
       setSessionLost(false);
+      setAccountChanged(false);
       if (clearError) setError("");
-      return true;
+      return "ok";
     } catch (err) {
-      if (!ticket.isCurrent()) return false;
+      if (!ticket.isCurrent()) return "stale";
       if (isSessionAuthFailure(err)) {
         handleAccountAuthFailure(err, clearError);
-        return false;
+        return "auth_failed";
       }
       ticket.fail();
       if (clearError) {
@@ -137,7 +150,7 @@ export function AccountModal({
           "Couldn’t load active sessions. Check your connection and try again.",
         );
       }
-      return false;
+      return "failed";
     }
   }
 
@@ -165,8 +178,8 @@ export function AccountModal({
       e.code === "unavailable"
     ) {
       setError(accountError(e));
-      const refreshed = await refresh(false);
-      if (!refreshed) {
+      const outcome = await refresh(false);
+      if (outcome !== "ok" && outcome !== "auth_failed") {
         sessionList.markUnverified();
         setActiveKeyCount(undefined);
       }
@@ -175,10 +188,9 @@ export function AccountModal({
 
     if (isDefinitePreCommitReject(e)) {
       if (isSessionAuthFailure(e)) {
-        sessionList.markUnverified();
-        setActiveKeyCount(undefined);
-        setSessionLost(e.status === 401);
-        setError(
+        handleAccountAuthFailure(
+          e,
+          true,
           e.status === 401
             ? "Your session expired. Sign in again to manage your account—any unsaved local edits on this device are preserved."
             : accountError(e),
@@ -186,13 +198,18 @@ export function AccountModal({
         return;
       }
       setError(accountError(e));
-      await sessionList.recoverAfterDefiniteReject(e, () => refresh(false));
+      await sessionList.recoverAfterDefiniteReject(
+        e,
+        async () => (await refresh(false)) === "ok",
+      );
       return;
     }
 
     try {
       await request<Identity>("/me", me.accountId);
-      const refreshed = await refresh(false);
+      const outcome = await refresh(false);
+      if (outcome === "auth_failed") return;
+      const refreshed = outcome === "ok";
       if (!refreshed) {
         sessionList.markUnverified();
       }
@@ -208,27 +225,25 @@ export function AccountModal({
         );
       }
     } catch (probeErr) {
+      if (isSessionAuthFailure(probeErr)) {
+        handleAccountAuthFailure(
+          probeErr,
+          true,
+          probeErr.status === 401
+            ? kind === "password"
+              ? "The password-change response was interrupted after your previous session ended. Your new password is likely already active—sign in with your new password first (if that fails, try your previous password). Any unsaved local edits on this device are preserved."
+              : "The session-revocation response was interrupted after this browser’s previous session ended. Sign in again to continue—any unsaved local edits on this device are preserved."
+            : accountError(probeErr),
+        );
+        return;
+      }
       sessionList.markUnverified();
       setActiveKeyCount(undefined);
-      if (probeErr instanceof HttpError && probeErr.status === 401) {
-        setSessionLost(true);
-        setError(
-          kind === "password"
-            ? "The password-change response was interrupted after your previous session ended. Your new password is likely already active—sign in with your new password first (if that fails, try your previous password). Any unsaved local edits on this device are preserved."
-            : "The session-revocation response was interrupted after this browser’s previous session ended. Sign in again to continue—any unsaved local edits on this device are preserved.",
-        );
-      } else if (
-        probeErr instanceof HttpError &&
-        probeErr.code === "wrong_account"
-      ) {
-        setError(accountError(probeErr));
-      } else {
-        setError(
-          kind === "password"
-            ? "The password-change response was interrupted and session status couldn’t be verified. Your new password may already be active—once your connection returns, click Reload sessions or sign in with your new password first (unsaved local edits stay on this device)."
-            : "The session-revocation response was interrupted and active sessions couldn’t be reloaded. Once your connection returns, click Reload sessions to verify.",
-        );
-      }
+      setError(
+        kind === "password"
+          ? "The password-change response was interrupted and session status couldn’t be verified. Your new password may already be active—once your connection returns, click Reload sessions or sign in with your new password first (unsaved local edits stay on this device)."
+          : "The session-revocation response was interrupted and active sessions couldn’t be reloaded. Once your connection returns, click Reload sessions to verify.",
+      );
     }
   }
 
@@ -284,8 +299,12 @@ export function AccountModal({
         );
       }
       setStatus(parts.join(" "));
-      const refreshed = await refresh(false);
-      if (!refreshed) {
+      const refreshOutcome = await refresh(false);
+      if (refreshOutcome === "auth_failed") {
+        setError(
+          "Password updated, but your session ended or this tab’s account changed before active sessions could be reloaded.",
+        );
+      } else if (refreshOutcome === "failed") {
         sessionList.markUnverified();
         setError(
           "Couldn’t reload active sessions—click Reload sessions to verify the updated list.",
@@ -314,8 +333,12 @@ export function AccountModal({
         "DELETE",
       );
       setStatus("Signed out that browser session.");
-      const refreshed = await refresh(false);
-      if (!refreshed) {
+      const refreshOutcome = await refresh(false);
+      if (refreshOutcome === "auth_failed") {
+        setError(
+          "Signed out that browser session, but your session ended or this tab’s account changed before active sessions could be reloaded.",
+        );
+      } else if (refreshOutcome === "failed") {
         sessionList.markUnverified();
         setError(
           "Couldn’t reload active sessions—click Reload sessions to verify the updated list.",
@@ -352,8 +375,12 @@ export function AccountModal({
           ? `Signed out ${result.revokedCount} other browser session${result.revokedCount === 1 ? "" : "s"}.`
           : "No other active browser sessions were found.",
       );
-      const refreshed = await refresh(false);
-      if (!refreshed) {
+      const refreshOutcome = await refresh(false);
+      if (refreshOutcome === "auth_failed") {
+        setError(
+          "Signed out other browser sessions, but your session ended or this tab’s account changed before active sessions could be reloaded.",
+        );
+      } else if (refreshOutcome === "failed") {
         sessionList.markUnverified();
         setError(
           "Couldn’t reload active sessions—click Reload sessions to verify the updated list.",
@@ -375,11 +402,23 @@ export function AccountModal({
 
   return (
     <Modal name="Account & security" close={requestClose} busy={busy}>
-      <p>
-        Signed in as <strong>{me.username ?? me.accountId}</strong>. Manage your
-        password and active browser sessions (sessions expire after 14 days of
-        inactivity, up to 30 days after sign-in).
-      </p>
+      {accountChanged ? (
+        <p>
+          This tab’s signed-in account changed. Reload the page to manage the
+          current account.
+        </p>
+      ) : sessionLost ? (
+        <p>
+          Session ended for <strong>{me.username ?? me.accountId}</strong>. Sign
+          in again to manage your account and active browser sessions.
+        </p>
+      ) : (
+        <p>
+          Signed in as <strong>{me.username ?? me.accountId}</strong>. Manage
+          your password and active browser sessions (sessions expire after 14
+          days of inactivity, up to 30 days after sign-in).
+        </p>
+      )}
 
       {status && (
         <p className="notice" role="status">
@@ -401,69 +440,82 @@ export function AccountModal({
           </button>
         </div>
       )}
-
-      <form
-        className="transfer-block"
-        onSubmit={(e) => void submitPasswordChange(e)}
-      >
-        <h2>Change password</h2>
-        <label>
-          Current password
-          <input
-            name="currentPassword"
-            type="password"
-            autoComplete="current-password"
-            maxLength={1024}
-            required
-            value={currentPassword}
-            onChange={(e) => setCurrentPassword(e.target.value)}
-          />
-        </label>
-        <label>
-          New password
-          <input
-            name="newPassword"
-            type="password"
-            autoComplete="new-password"
-            minLength={8}
-            maxLength={1024}
-            required
-            value={newPassword}
-            onChange={(e) => setNewPassword(e.target.value)}
-          />
-        </label>
-        <small className="field-hint">
-          Minimum 8 characters, any type of characters. Changing your password
-          signs out other browsers automatically.
-        </small>
-        <label>
-          Confirm new password
-          <input
-            name="confirmPassword"
-            type="password"
-            autoComplete="new-password"
-            minLength={8}
-            maxLength={1024}
-            required
-            value={confirmPassword}
-            onChange={(e) => setConfirmPassword(e.target.value)}
-          />
-        </label>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={revokeApiKeys}
-            onChange={(e) => setRevokeApiKeys(e.target.checked)}
-          />
-          Also revoke all active API keys
-          {activeKeyCount !== undefined ? ` (${activeKeyCount} active)` : ""}
-        </label>
+      {accountChanged && (
         <div className="actions">
-          <button className="primary" disabled={busy}>
-            Update password
+          <button
+            type="button"
+            className="primary"
+            onClick={() => location.reload()}
+          >
+            Reload page
           </button>
         </div>
-      </form>
+      )}
+
+      {!authLost && (
+        <form
+          className="transfer-block"
+          onSubmit={(e) => void submitPasswordChange(e)}
+        >
+          <h2>Change password</h2>
+          <label>
+            Current password
+            <input
+              name="currentPassword"
+              type="password"
+              autoComplete="current-password"
+              maxLength={1024}
+              required
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+            />
+          </label>
+          <label>
+            New password
+            <input
+              name="newPassword"
+              type="password"
+              autoComplete="new-password"
+              minLength={8}
+              maxLength={1024}
+              required
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+            />
+          </label>
+          <small className="field-hint">
+            Minimum 8 characters, any type of characters. Changing your password
+            signs out other browsers automatically.
+          </small>
+          <label>
+            Confirm new password
+            <input
+              name="confirmPassword"
+              type="password"
+              autoComplete="new-password"
+              minLength={8}
+              maxLength={1024}
+              required
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+            />
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={revokeApiKeys}
+              onChange={(e) => setRevokeApiKeys(e.target.checked)}
+            />
+            Also revoke all active API keys
+            {activeKeyCount !== undefined ? ` (${activeKeyCount} active)` : ""}
+          </label>
+          <div className="actions">
+            <button className="primary" disabled={busy}>
+              Update password
+            </button>
+          </div>
+        </form>
+      )}
 
       <div className="line">
         <h2>
@@ -471,14 +523,16 @@ export function AccountModal({
             ? `Last known sessions (${sessions.length})`
             : `Active sessions${sessions ? ` (${sessions.length})` : ""}`}
         </h2>
-        <button
-          type="button"
-          disabled={busy || reloading}
-          onClick={() => void reloadSessions()}
-        >
-          Reload sessions
-        </button>
-        {otherSessions.length > 0 && (
+        {!authLost && (
+          <button
+            type="button"
+            disabled={busy || reloading}
+            onClick={() => void reloadSessions()}
+          >
+            Reload sessions
+          </button>
+        )}
+        {!authLost && otherSessions.length > 0 && (
           <button
             type="button"
             disabled={busy}
@@ -500,6 +554,11 @@ export function AccountModal({
         sessionsState === "error" ? (
           sessionLost ? (
             <p>Active sessions aren’t available until you sign in again.</p>
+          ) : accountChanged ? (
+            <p>
+              Active sessions aren’t available because this tab’s account
+              changed. Reload the page to continue.
+            </p>
           ) : (
             <p>
               Active sessions couldn’t be loaded. Use Reload sessions to try

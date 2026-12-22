@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import type { Role, Space } from "./model.ts";
 pg.types.setTypeParser(1082, (s) => s);
+pg.types.setTypeParser(1114, (s) => new Date(s.replace(" ", "T") + "Z"));
 pg.types.setTypeParser(1184, (s) => new Date(s).toISOString());
 export type DB = pg.PoolClient;
 export class SchemaError extends Error {

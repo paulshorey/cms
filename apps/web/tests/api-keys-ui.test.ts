@@ -3239,3 +3239,342 @@ test("subtree snapshot 401 and wrong_account clear active tokens, inventory, and
     .getByRole("button", { name: "Reload page", exact: true })
     .waitFor();
 });
+
+test("pre-commit interrupted same-key rotation restores the uncopied plaintext banner once active status is re-verified, and Account modal locks down completely on wrong_account across all loads, mutations, and delayed responses", async (t) => {
+  const { origin, client, password } = await fixture(t);
+  await client("paul");
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  // --- 1. Pre-commit interrupted same-key rotation preserves/restores still-active uncopied token ---
+  await click(p, "API keys");
+  const keyDialog = p.getByRole("dialog", { name: "API keys" });
+  await keyDialog.getByText("No active API keys.").waitFor();
+
+  await keyDialog.getByLabel("Key name").fill("Recoverable Uncopied Key");
+  await keyDialog.getByLabel("Current password").fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  const tokenInput = keyDialog.getByLabel(
+    "API key for Recoverable Uncopied Key",
+  );
+  await tokenInput.waitFor();
+  const originalToken = await tokenInput.inputValue();
+
+  // 1a. Pre-commit network drop on POST /rotate followed by successful GET /api-keys -> restores originalToken!
+  let abortRotatePreCommit1 = true;
+  await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    if (abortRotatePreCommit1) {
+      abortRotatePreCommit1 = false;
+      await route.abort("connectionreset");
+      return;
+    }
+    await route.continue();
+  });
+
+  await keyDialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await keyDialog
+    .getByLabel("Confirm password to rotate Recoverable Uncopied Key")
+    .fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await keyDialog
+    .getByText(
+      /The rotation response was interrupted, so Active keys were reloaded/i,
+    )
+    .waitFor();
+  assert.equal(
+    await tokenInput.inputValue(),
+    originalToken,
+    "pre-commit rotation drop + successful inventory reload must keep the still-active uncopied token available",
+  );
+
+  // 1b. Pre-commit network drop on POST /rotate + failed follow-up GET /api-keys ->
+  // hides unverified token banner temporarily, then manual Reload keys restores originalToken!
+  let abortRotatePreCommit2 = true;
+  let failRefreshPreCommit2 = true;
+  await p.unroute("**/api/v1/api-keys/*/rotate");
+  await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    if (abortRotatePreCommit2) {
+      abortRotatePreCommit2 = false;
+      await route.abort("connectionreset");
+      return;
+    }
+    await route.continue();
+  });
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (failRefreshPreCommit2 && route.request().method() === "GET") {
+      failRefreshPreCommit2 = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await keyDialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await keyDialog
+    .getByLabel("Confirm password to rotate Recoverable Uncopied Key")
+    .fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await keyDialog
+    .getByText(
+      /The rotation response was interrupted and active keys couldn’t be reloaded/i,
+    )
+    .waitFor();
+  assert.equal(
+    await keyDialog.getByText(/Copy this API key now/).count(),
+    0,
+    "token banner must stay hidden while key status is unverified",
+  );
+
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await keyDialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await tokenInput.waitFor();
+  assert.equal(
+    await tokenInput.inputValue(),
+    originalToken,
+    "manual Reload keys confirming original key is still active must restore its uncopied plaintext banner",
+  );
+
+  // 1c. Committed rotation replaces originalToken permanently; subsequent 401 clears all plaintext!
+  await keyDialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await keyDialog
+    .getByLabel("Confirm password to rotate Recoverable Uncopied Key")
+    .fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await keyDialog.getByText("Revoked or expired keys (1)").waitFor();
+  const replacementToken = await tokenInput.inputValue();
+  assert.notEqual(replacementToken, originalToken);
+
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await keyDialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await keyDialog
+    .getByText("Your session expired. Sign in again to manage API keys.")
+    .waitFor();
+  assert.equal(await keyDialog.getByText(/Copy this API key now/).count(), 0);
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await keyDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await keyDialog.waitFor({ state: "hidden" });
+
+  // --- 2. AccountModal wrong_account across initial load, supplementary key load + delayed 200 /sessions, mutation, and post-mutation refresh ---
+  const accDialog = p.getByRole("dialog", { name: "Account & security" });
+
+  // 2a. Initial GET /sessions returns 403 wrong_account -> hides Change password form & stale "Signed in as paul", shows Reload page!
+  await p.route("**/api/v1/sessions", async (route) => {
+    await route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "wrong_account" }),
+    });
+  });
+  await click(p, "Account");
+  await accDialog
+    .getByText("This tab’s account changed. Reload and try again.")
+    .waitFor();
+  assert.equal(await accDialog.getByText(/Signed in as/).count(), 0);
+  assert.equal(
+    await accDialog.getByRole("heading", { name: "Change password" }).count(),
+    0,
+  );
+  assert.equal(
+    await accDialog
+      .getByRole("button", { name: "Reload sessions", exact: true })
+      .count(),
+    0,
+  );
+  await accDialog
+    .getByRole("button", { name: "Reload page", exact: true })
+    .waitFor();
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  // 2b. Supplementary GET /api-keys returns 403 wrong_account while initial GET /sessions is delayed ->
+  // clears password inputs, hides controls, and delayed 200 GET /sessions arriving afterward cannot restore stale controls!
+  let releaseDelayedAccSessions!: () => void;
+  let markDelayedAccSessionsFetched!: () => void;
+  const delayedAccSessionsFetched = new Promise<void>((r) => {
+    markDelayedAccSessionsFetched = r;
+  });
+  const delayedAccSessionsGate = new Promise<void>((r) => {
+    releaseDelayedAccSessions = r;
+  });
+  let delayAccSessionsOnce = true;
+  await p.route("**/api/v1/sessions", async (route) => {
+    if (delayAccSessionsOnce && route.request().method() === "GET") {
+      delayAccSessionsOnce = false;
+      const live = await route.fetch();
+      const body = await live.text();
+      markDelayedAccSessionsFetched();
+      await delayedAccSessionsGate;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body,
+      });
+      return;
+    }
+    await route.continue();
+  });
+  let holdSuppKeysGate!: () => void;
+  let markSuppKeysStarted!: () => void;
+  const suppKeysStarted = new Promise<void>((r) => {
+    markSuppKeysStarted = r;
+  });
+  const suppKeysGate = new Promise<void>((r) => {
+    holdSuppKeysGate = r;
+  });
+  await p.route("**/api/v1/api-keys", async (route) => {
+    markSuppKeysStarted();
+    await suppKeysGate;
+    await route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "wrong_account" }),
+    });
+  });
+
+  await click(p, "Account");
+  await Promise.all([delayedAccSessionsFetched, suppKeysStarted]);
+  await accDialog
+    .getByLabel("Current password")
+    .fill("typed-secret-before-mismatch");
+  holdSuppKeysGate();
+
+  await accDialog
+    .getByText("This tab’s account changed. Reload and try again.")
+    .waitFor();
+  assert.equal(
+    await accDialog.getByRole("heading", { name: "Change password" }).count(),
+    0,
+  );
+  // Release delayed 200 GET /sessions AFTER wrong_account -> must NOT restore sessions or Change password form!
+  releaseDelayedAccSessions();
+  await p.evaluate(() => new Promise((r) => setTimeout(r, 60)));
+  assert.equal(
+    await accDialog.getByRole("heading", { name: "Change password" }).count(),
+    0,
+  );
+  assert.equal(await accDialog.getByText("This browser").count(), 0);
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  // 2c. Password mutation returning 403 wrong_account clears form, hides actions, and shows Reload page!
+  await click(p, "Account");
+  await accDialog.getByText(/Active sessions/).waitFor();
+  await p.route("**/api/v1/account/password", async (route) => {
+    await route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "wrong_account" }),
+    });
+  });
+  await accDialog.getByLabel("Current password").fill(password);
+  await accDialog
+    .getByLabel("New password", { exact: true })
+    .fill("valid-new-pass-2027!");
+  await accDialog
+    .getByLabel("Confirm new password")
+    .fill("valid-new-pass-2027!");
+  await accDialog
+    .getByRole("button", { name: "Update password", exact: true })
+    .click();
+  await accDialog
+    .getByText("This tab’s account changed. Reload and try again.")
+    .waitFor();
+  assert.equal(await accDialog.getByText(/Signed in as/).count(), 0);
+  assert.equal(
+    await accDialog.getByRole("heading", { name: "Change password" }).count(),
+    0,
+  );
+  await accDialog
+    .getByRole("button", { name: "Reload page", exact: true })
+    .waitFor();
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  // 2d. Successful session mutation (Sign out other sessions) followed by 403 wrong_account on post-mutation GET /sessions refresh!
+  const ctxOther = await browser.newContext();
+  const pOther = await ctxOther.newPage();
+  t.after(() => ctxOther.close());
+  await pOther.goto(origin + "/login");
+  await pOther.getByLabel("Username").fill("paul");
+  await pOther.getByLabel("Password").fill(password);
+  await click(pOther, "Sign in");
+  await load(pOther);
+
+  await click(p, "Account");
+  await accDialog.getByText("Active sessions (3)").waitFor();
+  let failPostRevokeWrongAcct = true;
+  await p.route("**/api/v1/sessions", async (route) => {
+    if (failPostRevokeWrongAcct && route.request().method() === "GET") {
+      failPostRevokeWrongAcct = false;
+      await route.fulfill({
+        status: 403,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "wrong_account" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  p.once("dialog", (d) => void d.accept());
+  await accDialog
+    .getByRole("button", { name: "Sign out other sessions", exact: true })
+    .click();
+  await accDialog
+    .getByText(
+      /Signed out other browser sessions, but your session ended or this tab’s account changed/i,
+    )
+    .waitFor();
+  assert.doesNotMatch(
+    await accDialog.locator('[role="alert"]').innerText(),
+    /click Reload sessions/i,
+  );
+  assert.equal(
+    await accDialog.getByRole("heading", { name: "Change password" }).count(),
+    0,
+  );
+  await accDialog
+    .getByRole("button", { name: "Reload page", exact: true })
+    .waitFor();
+});

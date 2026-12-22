@@ -173,6 +173,7 @@ export function ApiKeysModal({
   const [created, setCreated] = useState<CreatedKey>();
   const createdRef = useRef<CreatedKey>(undefined);
   createdRef.current = created;
+  const [createdPendingVerify, setCreatedPendingVerify] = useState(false);
   const [copiedKeyId, setCopiedKeyId] = useState<string>();
   const [copyError, setCopyError] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -187,6 +188,7 @@ export function ApiKeysModal({
   function clearCreatedBanner() {
     createdRef.current = undefined;
     setCreated(undefined);
+    setCreatedPendingVerify(false);
     setCopiedKeyId(undefined);
     setCopyError(false);
   }
@@ -264,11 +266,14 @@ export function ApiKeysModal({
     const loaded = res.items;
     setSessionLost(false);
     setAccountChanged(false);
-    setCreated((prev) =>
-      prev && loaded.some((k) => k.id === prev.key.id && isKeyActive(k))
-        ? prev
-        : undefined,
-    );
+    const retained =
+      createdRef.current &&
+      loaded.some((k) => k.id === createdRef.current!.key.id && isKeyActive(k))
+        ? createdRef.current
+        : undefined;
+    createdRef.current = retained;
+    setCreated(retained);
+    setCreatedPendingVerify(false);
     setRotatingId((prev) =>
       prev && loaded.some((k) => k.id === prev && !k.revokedAt)
         ? prev
@@ -434,6 +439,7 @@ export function ApiKeysModal({
       });
       createdRef.current = result;
       setCreated(result);
+      setCreatedPendingVerify(false);
       setCopiedKeyId(undefined);
       setCopyError(false);
       setName("");
@@ -509,6 +515,7 @@ export function ApiKeysModal({
       const nextCreated = { key: result.key, token: result.token };
       createdRef.current = nextCreated;
       setCreated(nextCreated);
+      setCreatedPendingVerify(false);
       setCopiedKeyId(undefined);
       setCopyError(false);
       setRotatingId(undefined);
@@ -543,8 +550,10 @@ export function ApiKeysModal({
         e,
         "key_already_revoked",
       );
-      if (!definitePreCommitReject && created?.key.id === key.id) {
+      if (confirmedKeyRevoked && created?.key.id === key.id) {
         clearCreatedBanner();
+      } else if (!definitePreCommitReject && created?.key.id === key.id) {
+        setCreatedPendingVerify(true);
       }
       if (definitePreCommitReject) {
         if (scopeOrTargetUnavailable) {
@@ -642,8 +651,10 @@ export function ApiKeysModal({
         e,
         "unavailable",
       );
-      if (!definitePreCommitReject && created?.key.id === key.id) {
+      if (confirmedGone && created?.key.id === key.id) {
         clearCreatedBanner();
+      } else if (!definitePreCommitReject && created?.key.id === key.id) {
+        setCreatedPendingVerify(true);
       }
       if (definitePreCommitReject) {
         await handleDefiniteKeyReject(e);
@@ -708,7 +719,7 @@ export function ApiKeysModal({
       if (isDefinitePreCommitReject(e)) {
         await handleDefiniteKeyReject(e);
       } else {
-        clearCreatedBanner();
+        if (created) setCreatedPendingVerify(true);
         const refreshOutcome = await refresh(false);
         if (refreshOutcome === "auth_failed") {
           setError(
@@ -815,7 +826,7 @@ export function ApiKeysModal({
         keys.
       </p>
 
-      {created && (
+      {created && !createdPendingVerify && (
         <section className="transfer-block" aria-label="New API key">
           <p className="note" role="status">
             Copy this API key now. You won’t be able to see it again.

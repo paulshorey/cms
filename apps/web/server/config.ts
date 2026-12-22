@@ -60,6 +60,7 @@ export function poolFor(
     connectionString: url,
     connectionTimeoutMillis: 5000,
     max: 12,
+    options: "-c timezone=UTC",
   });
   pool.on("error", () => console.error("database connection lost"));
   return pool;

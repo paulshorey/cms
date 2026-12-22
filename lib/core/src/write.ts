@@ -750,19 +750,25 @@ export async function mutateBatch(
             options.credentialGuard,
             false,
           );
-          const d = await detail(db, w, failure.itemId, {
+          if (!failure.includeArchived) {
+            try {
+              return await detail(db, w, failure.itemId, {
+                rootItemId: options.rootItemId,
+              });
+            } catch (activeErr) {
+              if (!(
+                activeErr instanceof Fault &&
+                activeErr.status === 404 &&
+                activeErr.code === "unavailable"
+              )) {
+                throw activeErr;
+              }
+            }
+          }
+          return detail(db, w, failure.itemId, {
             rootItemId: options.rootItemId,
             includeArchived: true,
           });
-          if (!failure.includeArchived && !d.archived && !d.hiddenByAncestor) {
-            const {
-              canUnarchive: _canUnarchive,
-              hiddenByAncestor: _hiddenByAncestor,
-              ...activeDetail
-            } = d;
-            return activeDetail;
-          }
-          return d;
         },
         true,
       ).catch((readErr) => {

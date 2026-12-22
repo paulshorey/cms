@@ -2879,6 +2879,68 @@ test("30-day absolute session lifetime caps metadata refreshes, rejects expired 
   ).rows[0];
   assert.equal(typeof upgradedRow.sess.createdAt, "string");
   assert.equal(typeof upgradedRow.sess.lastSeenAt, "string");
+
+  // 4. Non-UTC host/database timezone difference: 1-hour session lifetime stays consistent across
+  // connect-pg-simple writes, OID 1114 Date parsing, GET /sessions, and transactional SET LOCAL TIME ZONE 'UTC'.
+  const oneHourMs = 60 * 60_000;
+  const tzFx = await fixture(t, {
+    sessionIdleTimeoutMs: oneHourMs,
+    sessionMaxAgeMs: oneHourMs,
+  });
+  const dbName = (
+    await tzFx.db.query<{ name: string }>("SELECT current_database() AS name")
+  ).rows[0].name;
+  await tzFx.db.query(
+    `ALTER DATABASE ${dbName} SET timezone = 'Pacific/Auckland'`,
+  );
+  assert.equal(
+    (
+      await tzFx.db.query<{ tz: string }>(
+        "SELECT current_setting('TIMEZONE') AS tz",
+      )
+    ).rows[0].tz,
+    "UTC",
+  );
+  const prevTz = process.env.TZ;
+  process.env.TZ = "America/Halifax";
+  try {
+    const beforeLoginMs = Date.now();
+    const tzClient = await tzFx.client("paul");
+    const tzSessions = (await tzClient.call("/sessions")) as {
+      current: boolean;
+      expiresAt: string;
+    }[];
+    const currentTzSession = tzSessions.find((s) => s.current)!;
+    assert.ok(
+      Math.abs(
+        Date.parse(currentTzSession.expiresAt) - (beforeLoginMs + oneHourMs),
+      ) < 10_000,
+      `expected ~1h session expiresAt under mismatched TZ, got ${currentTzSession.expiresAt}`,
+    );
+    const rawExpireMs = (
+      await tzFx.db.query<{ expire: Date }>(
+        "SELECT expire FROM session ORDER BY expire DESC LIMIT 1",
+      )
+    ).rows[0].expire.getTime();
+    assert.ok(
+      Math.abs(rawExpireMs - (beforeLoginMs + oneHourMs)) < 10_000,
+      "OID 1114 session.expire parser must interpret UTC timestamp independent of process.env.TZ",
+    );
+    const tzWrite = await tzClient.call(`${tzClient.path}/commands`, {
+      op: "create",
+      mutationId: randomUUID(),
+      itemId: randomUUID(),
+      baseVersion: "0",
+      data: {
+        parentId: null,
+        body: "Write succeeds across database/process timezone mismatch",
+      },
+    });
+    assert.equal(tzWrite.version, "1");
+  } finally {
+    if (prevTz === undefined) delete process.env.TZ;
+    else process.env.TZ = prevTz;
+  }
 });
 
 test("scoped snapshot exposes inherited boundary rootSort from hidden ancestor overrides so sortedTree and automatic-sort moves match", async (t) => {
@@ -4794,7 +4856,11 @@ test("verified SMS password reset retires account-specific login throttles acros
     const r = await postLogin("paul", "wrong-pass-" + i, ownerIp);
     assert.equal(r.status, 401);
   }
-  assert.equal((await postLogin("paul", password, ownerIp)).status, 429);
+  // Repeated throttled retries from ownerIp (exceeding 20 total unsuccessful /login requests on this instance)
+  // must remain governed by the PostgreSQL account throttle rather than locking out post-recovery sign-in.
+  for (let extra = 0; extra < 16; extra++) {
+    assert.equal((await postLogin("paul", password, ownerIp)).status, 429);
+  }
 
   const reset1 = await requestResetCode("paul");
 
@@ -4884,24 +4950,16 @@ test("verified SMS password reset retires account-specific login throttles acros
     "UPDATE password_resets SET requested_at = now() - interval '10 minutes'",
   );
 
-  // First let sprayIp accumulate 25 failures over the 15-minute PostgreSQL window while staying below
-  // /login's 20/min process-local burst limiter (17 earlier failures 5 min ago, including 4 against acct:paul,
-  // plus 8 live HTTP failures = 25, leaving ample headroom under 20/min for the post-reset checks),
-  // so ONLY PostgreSQL's LOGIN_IP_GLOBAL_LIMIT (25) blocks sprayIp!
+  // Exercise all 25 failed attempts over HTTP from sprayIp (4 against paul + 21 against other accounts)
+  // so PostgreSQL's LOGIN_IP_GLOBAL_LIMIT (25) is proven directly end-to-end without DB seeding workarounds.
   const sprayIp = "203.0.113.250";
   for (let i = 0; i < 4; i++) {
-    await db.query(
-      "INSERT INTO login_attempts(subject_lower, ip, attempted_at) VALUES('acct:paul', $1, now() - interval '5 minutes')",
-      [sprayIp],
+    assert.equal(
+      (await postLogin("paul", "spray-paul-" + i, sprayIp)).status,
+      401,
     );
   }
-  for (let i = 0; i < 13; i++) {
-    await db.query(
-      "INSERT INTO login_attempts(subject_lower, ip, attempted_at) VALUES($1, $2, now() - interval '5 minutes')",
-      [`acct:earlier_spray_${i}`, sprayIp],
-    );
-  }
-  for (let i = 0; i < LOGIN_IP_GLOBAL_LIMIT - 17; i++) {
+  for (let i = 0; i < LOGIN_IP_GLOBAL_LIMIT - 4; i++) {
     assert.equal(
       (await postLogin(`nonexistent_${i}`, "spray-other-" + i, sprayIp)).status,
       401,
@@ -5270,4 +5328,245 @@ test("batch stale_version conflict recovery returns committed archived or ancest
     (await paul.call(`${paul.path}/items/${hiddenChild}`)).body,
     "Child restored and edited atomically",
   );
+});
+
+test("batch stale_version conflict recovery on an active item omits archived and ancestor-hidden outgoing/backlink relationships identically to single-command conflicts across sessions and subtree write keys", async (t) => {
+  const { origin, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const w = paul.w;
+
+  const subRoot = randomUUID(),
+    activeHub = randomUUID(),
+    activePeer = randomUUID(),
+    directArchived = randomUUID(),
+    archivedAncestor = randomUUID(),
+    hiddenDescendant = randomUUID();
+
+  await paul.call(`${paul.path}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: subRoot,
+        baseVersion: "0",
+        data: { parentId: null, body: "Subtree Boundary" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: activeHub,
+        baseVersion: "0",
+        data: { parentId: subRoot, body: "Active Hub v1" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: activePeer,
+        baseVersion: "0",
+        data: {
+          parentId: subRoot,
+          body: "Active Peer",
+          targetId: activeHub,
+        },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: directArchived,
+        baseVersion: "0",
+        data: {
+          parentId: subRoot,
+          body: "Direct Archived Endpoint",
+          targetId: activeHub,
+        },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: archivedAncestor,
+        baseVersion: "0",
+        data: { parentId: subRoot, body: "Archived Ancestor" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: hiddenDescendant,
+        baseVersion: "0",
+        data: {
+          parentId: archivedAncestor,
+          body: "Ancestor-Hidden Endpoint",
+          targetId: activeHub,
+        },
+      },
+      {
+        op: "setLink",
+        mutationId: randomUUID(),
+        itemId: activeHub,
+        baseVersion: "1",
+        data: { targetId: activePeer, present: true },
+      },
+      {
+        op: "setLink",
+        mutationId: randomUUID(),
+        itemId: activeHub,
+        baseVersion: "2",
+        data: { targetId: directArchived, present: true },
+      },
+      {
+        op: "setLink",
+        mutationId: randomUUID(),
+        itemId: activeHub,
+        baseVersion: "3",
+        data: { targetId: hiddenDescendant, present: true },
+      },
+      // Archive directArchived and archivedAncestor, and advance activeHub to v5!
+      {
+        op: "setArchived",
+        mutationId: randomUUID(),
+        itemId: directArchived,
+        baseVersion: "1",
+        data: { archived: true },
+      },
+      {
+        op: "setArchived",
+        mutationId: randomUUID(),
+        itemId: archivedAncestor,
+        baseVersion: "1",
+        data: { archived: true },
+      },
+      {
+        op: "setText",
+        mutationId: randomUUID(),
+        itemId: activeHub,
+        baseVersion: "4",
+        data: { body: "Active Hub v5" },
+      },
+    ],
+  });
+
+  const subKey = await paul.call(
+    "/api-keys",
+    {
+      name: "Active Conflict Relations Key",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [w],
+      rootItemId: subRoot,
+      currentPassword: password,
+    },
+    201,
+  );
+
+  // Ordinary active detail only exposes activePeer in outgoing and backlinks!
+  const activeItemDetail = await paul.call(`${paul.path}/items/${activeHub}`);
+  assert.deepEqual(activeItemDetail.outgoing, [activePeer]);
+  assert.deepEqual(activeItemDetail.backlinks, [activePeer]);
+
+  // 1. Browser session: compare single-command stale_version vs. batch stale_version on activeHub
+  const singleSessionConflict = await paul.call(
+    `${paul.path}/commands`,
+    {
+      op: "setText",
+      mutationId: randomUUID(),
+      itemId: activeHub,
+      baseVersion: "1",
+      data: { body: "Stale single edit" },
+    },
+    409,
+  );
+  const batchSessionConflict = await paul.call(
+    `${paul.path}/commands/batch`,
+    {
+      batchId: randomUUID(),
+      commands: [
+        {
+          op: "setText",
+          mutationId: randomUUID(),
+          itemId: activeHub,
+          baseVersion: "1",
+          data: { body: "Stale batch edit" },
+        },
+      ],
+    },
+    409,
+  );
+  assert.deepEqual(batchSessionConflict.current.outgoing, [activePeer]);
+  assert.deepEqual(batchSessionConflict.current.backlinks, [activePeer]);
+  assert.deepEqual(batchSessionConflict.current, singleSessionConflict.current);
+  assert.deepEqual(batchSessionConflict.current, activeItemDetail);
+
+  // 2. Subtree write API key: compare single-command stale_version vs. batch stale_version on activeHub
+  const singleKeyRes = await fetch(
+    `${origin}/api/v1/workspaces/${w}/commands`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${subKey.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        op: "setText",
+        mutationId: randomUUID(),
+        itemId: activeHub,
+        baseVersion: "1",
+        data: { body: "Stale key single edit" },
+      }),
+    },
+  );
+  assert.equal(singleKeyRes.status, 409);
+  const singleKeyConflict = (await singleKeyRes.json()) as {
+    current: Record<string, unknown>;
+  };
+
+  const batchKeyRes = await fetch(
+    `${origin}/api/v1/workspaces/${w}/commands/batch`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${subKey.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        batchId: randomUUID(),
+        commands: [
+          {
+            op: "setText",
+            mutationId: randomUUID(),
+            itemId: activeHub,
+            baseVersion: "1",
+            data: { body: "Stale key batch edit" },
+          },
+        ],
+      }),
+    },
+  );
+  assert.equal(batchKeyRes.status, 409);
+  const batchKeyConflict = (await batchKeyRes.json()) as {
+    current: { outgoing: string[]; backlinks: string[] };
+  };
+  assert.deepEqual(batchKeyConflict.current.outgoing, [activePeer]);
+  assert.deepEqual(batchKeyConflict.current.backlinks, [activePeer]);
+  assert.deepEqual(batchKeyConflict.current, singleKeyConflict.current);
+
+  // 3. Archived recovery conflict on directArchived STILL includes archived-inclusive relationships (`activeHub`)!
+  const archivedBatchConflict = await paul.call(
+    `${paul.path}/commands/batch`,
+    {
+      batchId: randomUUID(),
+      commands: [
+        {
+          op: "setArchived",
+          mutationId: randomUUID(),
+          itemId: directArchived,
+          baseVersion: "1",
+          data: { archived: false },
+        },
+      ],
+    },
+    409,
+  );
+  assert.equal(archivedBatchConflict.current.archived, true);
+  assert.deepEqual(archivedBatchConflict.current.outgoing, [activeHub]);
+  assert.deepEqual(archivedBatchConflict.current.backlinks, [activeHub]);
 });
