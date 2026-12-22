@@ -25,7 +25,7 @@ Operator-verified password recovery (**Forgot password?**) sends a one-time 32-h
 
 ## Devices and recovery
 
-The service worker stores the versioned app shell only. Local edits and snapshots live in IndexedDB. Use one writer tab per account and workspace. Focus a second tab to read the latest saved data. Closing the writer releases its lock. Device storage may be evicted even when persistence has been requested. File bytes and old history require the server. After updating, close all tabs and reopen to activate a waiting shell.
+The service worker stores the versioned app shell only. Local edits and snapshots live in IndexedDB. Use one writer tab per account and workspace. Focus a second tab to read the latest saved data. Closing the writer releases its lock. Device storage may be evicted even when persistence has been requested. File bytes and old history require the server. After updating, choose **Update now** in the top banner to activate the waiting shell and reload open tabs (or close all tabs and reopen).
 
 Foreground retries reuse frozen request IDs. Sync runs on open, focus, reconnect and manual refresh. If an upload was interrupted, the browser checks the receipt, then asks for the original file when needed. During a conflict compare Mine with Current, adopt the current value, keep your edit or edit a combined copy. Rejected operations stay pending until cancelled or resolved. Copy useful text first. A quota error leaves the draft in memory for copying. Do not clear site data to troubleshoot unsynced work.
 

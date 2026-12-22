@@ -329,11 +329,30 @@ button.quiet:hover:not(:disabled) {
   background: none;
   border: 0;
 }
-.view-switch button[aria-pressed="true"] {
+.view-switch button[aria-pressed="true"],
+.view-switch button[aria-selected="true"] {
   background: #fff;
   color: var(--green);
   box-shadow: 0 1px 4px #253f2a21;
   font-weight: 600;
+}
+.auth-switch {
+  margin: 1rem 0 1.2rem;
+  width: 100%;
+}
+.guest-login .auth-switch {
+  margin-top: 0;
+}
+.auth-switch button {
+  flex: 1;
+}
+.update-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+  padding: 0.65rem 2vw;
 }
 aside {
   min-width: 0;
@@ -699,6 +718,9 @@ nav {
   }
   .transfer .view-switch {
     width: auto;
+  }
+  .transfer .auth-switch {
+    width: 100%;
   }
   .transfer h1 {
     font-size: 1.45rem;
