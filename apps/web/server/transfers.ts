@@ -35,7 +35,7 @@ import {
   planTransfer,
   commitBatch,
   archiveCopy,
-  assertLiveWriteCredential,
+  finalizeLiveWriteCredential,
   withLiveWriteCredential,
   type Job,
   type SourceDocument,
@@ -218,13 +218,7 @@ export function routes(
     const credGuard = guardFor?.(req, res);
     await transaction(pool, async (db) => {
       await register(db, job, { kind: "export", scope, digest }, credGuard);
-      await assertLiveWriteCredential(
-        db,
-        job.actor,
-        undefined,
-        credGuard,
-        false,
-      );
+      await finalizeLiveWriteCredential(db, job.actor, undefined, credGuard);
     });
     wake();
     res.json({ id: job.id });
@@ -269,13 +263,7 @@ export function routes(
           },
           credGuard,
         );
-        await assertLiveWriteCredential(
-          db,
-          job.actor,
-          undefined,
-          credGuard,
-          false,
-        );
+        await finalizeLiveWriteCredential(db, job.actor, undefined, credGuard);
         return ok;
       }).catch(async (error) => {
         // A domain error means rollback is certain. A connection loss during COMMIT does not.

@@ -2007,3 +2007,316 @@ test("administrative writes (key rotation, key creation, membership change, and 
   })) as { id: string; name: string };
   assert.equal(createdSpace.id, newSpaceId);
 });
+
+test("deferred constraint execution flushes before the final clock_timestamp() credential check so session expiry during deferred triggers rolls back guest merges and single commands cleanly", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const editor = await client("editor");
+  const ew = editor.w;
+
+  // Install a DEFERRABLE INITIALLY DEFERRED constraint trigger in this disposable test DB
+  // that fires ONLY during `SET CONSTRAINTS ALL IMMEDIATE` (or `COMMIT`), after normal write
+  // statements (`copyForest`, `guest_claims`, `transfer_jobs`) have already completed!
+  await db.query(`
+    CREATE FUNCTION test_deferred_lock_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      PERFORM pg_advisory_xact_lock(99887766);
+      RETURN NULL;
+    END $$;
+    CREATE CONSTRAINT TRIGGER test_deferred_lock_trg
+      AFTER INSERT OR UPDATE ON items
+      DEFERRABLE INITIALLY DEFERRED
+      FOR EACH ROW EXECUTE FUNCTION test_deferred_lock_fn();
+  `);
+
+  const holdDeferredLock = async () => {
+    const locker = await db.connect();
+    await locker.query("BEGIN");
+    await locker.query("SELECT pg_advisory_xact_lock(99887766)");
+    const holderPid = (
+      await locker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+    ).rows[0].pid;
+    return {
+      waitForDeferredTrigger: async () => {
+        for (let i = 0; i < 150; i++) {
+          const waiting = await db.query(
+            "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            [holderPid],
+          );
+          if (waiting.rowCount && waiting.rowCount > 0) return;
+          await wait(15);
+        }
+        throw new Error(
+          "Timed out waiting for writer to enter deferred constraint trigger",
+        );
+      },
+      release: async () => {
+        await locker.query("COMMIT").catch(() => {});
+        locker.release();
+      },
+    };
+  };
+
+  const loginExpiringEditorSession = async () => {
+    const loginRes = await fetch(`${origin}/api/v1/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({ username: "editor", password }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0];
+    const sid = (
+      await db.query<{ sid: string }>(
+        "SELECT sid FROM session WHERE sess->>'accountId' = $1 ORDER BY (sess->>'createdAt') DESC LIMIT 1",
+        [editor.actor],
+      )
+    ).rows[0].sid;
+    return {
+      cookie,
+      armDeadlineMs: async (ms: number) => {
+        const nearCreatedAt = new Date(
+          Date.now() - 30 * 86_400_000 + ms,
+        ).toISOString();
+        await db.query(
+          `UPDATE session
+           SET sess = jsonb_set(sess::jsonb, '{createdAt}', to_jsonb($2::text))::json
+           WHERE sid = $1`,
+          [sid, nearCreatedAt],
+        );
+      },
+    };
+  };
+
+  const snapBefore = (await editor.call(`${editor.path}/snapshot`)) as {
+    revision: string;
+    items: { id: string }[];
+  };
+  const revisionsBefore = (
+    await db.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM item_revisions WHERE workspace_id = $1",
+      [ew],
+    )
+  ).rows[0].n;
+
+  // --- 1. Single-command write expiring specifically during deferred constraint execution ---
+  const singleSess = await loginExpiringEditorSession();
+  const deferredGate1 = await holdDeferredLock();
+  await singleSess.armDeadlineMs(650);
+
+  const singleItemId = randomUUID();
+  const singleMutId = randomUUID();
+  let pendingSingle!: Promise<Response>;
+  try {
+    pendingSingle = fetch(`${origin}/api/v1/workspaces/${ew}/commands`, {
+      method: "POST",
+      headers: {
+        cookie: singleSess.cookie,
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": editor.actor,
+      },
+      body: JSON.stringify({
+        op: "create",
+        mutationId: singleMutId,
+        itemId: singleItemId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Deferred single write" },
+      }),
+    });
+    await deferredGate1.waitForDeferredTrigger();
+    await wait(750);
+  } finally {
+    await deferredGate1.release();
+  }
+
+  const singleRes = await pendingSingle;
+  assert.equal(singleRes.status, 401);
+  assert.deepEqual(await editor.call(`${editor.path}/snapshot`), snapBefore);
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM mutation_receipts WHERE workspace_id = $1",
+        [ew],
+      )
+    ).rows[0].n,
+    0,
+  );
+
+  // --- 2. Guest merge commit expiring specifically during deferred constraint execution (after copyForest & guest_claims INSERT ran) ---
+  const guestSess = await loginExpiringEditorSession();
+  const guestSecret = randomBytes(32).toString("hex");
+  const guestSecretHash = createHash("sha256")
+    .update(guestSecret)
+    .digest("hex");
+  const guestJobId = randomUUID();
+  const guestNow = "2027-01-01T00:00:00.000Z";
+  const guestWire = new Blob(
+    [
+      JSON.stringify({
+        secret: guestSecret,
+        target: {
+          workspace: ew,
+          revision: snapBefore.revision,
+          parent: null,
+          shared: false,
+        },
+        hashes: {},
+        forest: [
+          {
+            ref: "w01",
+            name: "Temporary",
+            revision: "1",
+            roots: [{ ref: "n01", hiddenByAncestor: false }],
+            nodes: [
+              {
+                ref: "n01",
+                body: "Deferred constraint guest note",
+                parent: null,
+                order: "1",
+                archived: false,
+                numberValue: null,
+                dateValue: null,
+                taskStatus: null,
+                dueOn: null,
+                completedAt: null,
+                createdAt: guestNow,
+                updatedAt: guestNow,
+                outgoing: [],
+                unresolved: [],
+                extensions: {},
+                attachments: [],
+              },
+            ],
+          },
+        ],
+      }),
+    ],
+    { type: "application/octet-stream" },
+  );
+  const regRes = await fetch(`${origin}/api/v1/guest/${guestJobId}`, {
+    method: "POST",
+    headers: {
+      cookie: guestSess.cookie,
+      "X-CMS": "1",
+      "X-Expected-Account-Id": editor.actor,
+    },
+    body: guestWire,
+  });
+  assert.equal(regRes.status, 200);
+  const guestPlan = (await regRes.json()) as {
+    planId: string;
+    operation: string;
+  };
+
+  const deferredGate2 = await holdDeferredLock();
+  await guestSess.armDeadlineMs(650);
+
+  let pendingGuest!: Promise<Response>;
+  try {
+    pendingGuest = fetch(`${origin}/api/v1/transfers/${guestJobId}/commit`, {
+      method: "POST",
+      headers: {
+        cookie: guestSess.cookie,
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": editor.actor,
+      },
+      body: JSON.stringify({
+        planId: guestPlan.planId,
+        operation: guestPlan.operation,
+        acceptShared: false,
+        anotherCopy: false,
+      }),
+    });
+    // Blocking here proves copyForest, transfer_receipts, guest_claims, and transfer_jobs UPDATE already ran!
+    await deferredGate2.waitForDeferredTrigger();
+    await wait(750);
+  } finally {
+    await deferredGate2.release();
+  }
+
+  const expiredGuestRes = await pendingGuest;
+  assert.equal(expiredGuestRes.status, 401);
+  assert.equal(
+    ((await expiredGuestRes.json()) as { code: string }).code,
+    "unauthenticated",
+  );
+  // Complete rollback: no item, revision, history, receipt, or guest_claims row survived!
+  assert.deepEqual(await editor.call(`${editor.path}/snapshot`), snapBefore);
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM item_revisions WHERE workspace_id = $1",
+        [ew],
+      )
+    ).rows[0].n,
+    revisionsBefore,
+  );
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM transfer_receipts WHERE actor = $1 AND job = $2",
+        [editor.actor, guestJobId],
+      )
+    ).rows[0].n,
+    0,
+  );
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM guest_claims WHERE secret_digest = $1",
+        [guestSecretHash],
+      )
+    ).rows[0].n,
+    0,
+  );
+  assert.equal(
+    (
+      await db.query<{ status: string }>(
+        "SELECT status FROM transfer_jobs WHERE actor = $1 AND id = $2",
+        [editor.actor, guestJobId],
+      )
+    ).rows[0].status,
+    "ready",
+  );
+
+  // Replacement live session retries successfully once, and retrying the committed operation returns the existing receipt!
+  const committedReceipt = (await editor.call(
+    `/transfers/${guestJobId}/commit`,
+    {
+      planId: guestPlan.planId,
+      operation: guestPlan.operation,
+      acceptShared: false,
+      anotherCopy: false,
+    },
+  )) as {
+    workspace: string;
+    operation: string;
+    roots: string[];
+    revision: string;
+  };
+  assert.equal(committedReceipt.roots.length, 1);
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM guest_claims WHERE secret_digest = $1",
+        [guestSecretHash],
+      )
+    ).rows[0].n,
+    1,
+  );
+  const replayedReceipt = await editor.call(`/transfers/${guestJobId}/commit`, {
+    planId: guestPlan.planId,
+    operation: guestPlan.operation,
+    acceptShared: false,
+    anotherCopy: false,
+  });
+  assert.deepEqual(replayedReceipt, { ...committedReceipt, undone: false });
+  assert.equal(
+    (
+      (await editor.call(`${editor.path}/snapshot`)) as {
+        items: { id: string }[];
+      }
+    ).items.length,
+    snapBefore.items.length + 1,
+  );
+});

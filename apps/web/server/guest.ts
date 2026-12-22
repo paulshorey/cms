@@ -5,7 +5,7 @@ import multer from "multer";
 import { rateLimit } from "express-rate-limit";
 import type pg from "pg";
 import {
-  assertLiveWriteCredential,
+  finalizeLiveWriteCredential,
   withLiveWriteCredential,
   beginGuest,
   cancelGuest,
@@ -68,13 +68,7 @@ export function guestRoutes(
       const credGuard = guardFor?.(req, res);
       await transaction(pool, async (db) => {
         await beginGuest(db, job, req.body, fileLimit, credGuard);
-        await assertLiveWriteCredential(
-          db,
-          job.actor,
-          undefined,
-          credGuard,
-          false,
-        );
+        await finalizeLiveWriteCredential(db, job.actor, undefined, credGuard);
       });
       res.json(await transaction(pool, (db) => guestProgress(db, job)));
     },
@@ -91,13 +85,7 @@ export function guestRoutes(
     res.json(
       await transaction(pool, async (db) => {
         const out = await cancelGuest(db, job, digest, credGuard);
-        await assertLiveWriteCredential(
-          db,
-          job.actor,
-          undefined,
-          credGuard,
-          false,
-        );
+        await finalizeLiveWriteCredential(db, job.actor, undefined, credGuard);
         return out;
       }),
     );

@@ -84,6 +84,23 @@ export function AccountModal({
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
 
+  function handleAccountAuthFailure(err: HttpError, updateError = true) {
+    sessionList.invalidateRefreshes();
+    sessionList.markUnverified();
+    setActiveKeyCount(undefined);
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmPassword("");
+    setSessionLost(err.status === 401);
+    if (updateError) {
+      setError(
+        err.status === 401
+          ? "This browser session has ended. Sign in again to continue—any unsaved local edits on this device are preserved."
+          : accountError(err),
+      );
+    }
+  }
+
   async function refresh(clearError = true): Promise<boolean> {
     const ticket = sessionList.beginRefresh();
     setActiveKeyCount(undefined);
@@ -93,10 +110,13 @@ export function AccountModal({
           setActiveKeyCount(keys.filter(isKeyActive).length);
         }
       })
-      .catch(() => {
-        if (ticket.isCurrent()) {
-          setActiveKeyCount(undefined);
+      .catch((err) => {
+        if (!ticket.isCurrent()) return;
+        if (isSessionAuthFailure(err)) {
+          handleAccountAuthFailure(err, clearError);
+          return;
         }
+        setActiveKeyCount(undefined);
       });
 
     try {
@@ -108,16 +128,7 @@ export function AccountModal({
     } catch (err) {
       if (!ticket.isCurrent()) return false;
       if (isSessionAuthFailure(err)) {
-        sessionList.markUnverified();
-        setActiveKeyCount(undefined);
-        setSessionLost(err.status === 401);
-        if (clearError) {
-          setError(
-            err.status === 401
-              ? "This browser session has ended. Sign in again to continue—any unsaved local edits on this device are preserved."
-              : accountError(err),
-          );
-        }
+        handleAccountAuthFailure(err, clearError);
         return false;
       }
       ticket.fail();

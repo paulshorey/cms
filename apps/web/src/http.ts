@@ -16,6 +16,7 @@ export function isDefinitePreCommitReject(
   return (
     error instanceof HttpError &&
     error.status < 500 &&
+    error.code !== "request_error" &&
     !excludedCodes.includes(error.code)
   );
 }

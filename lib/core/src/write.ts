@@ -5,6 +5,7 @@ import type pg from "pg";
 import { access, Fault, requireThat, transaction, type DB } from "./db.ts";
 import {
   assertLiveWriteCredential,
+  finalizeLiveWriteCredential,
   type WriteCredentialGuard,
 } from "./api-keys.ts";
 import {
@@ -532,7 +533,7 @@ export function mutate(
       "INSERT INTO mutation_receipts(workspace_id,actor_id,mutation_id,request_hash,result) VALUES($1,$2,$3,$4,$5)",
       [w, actor, mutationId, hash, result],
     );
-    await assertLiveWriteCredential(db, actor, w, credentialGuard, false);
+    await finalizeLiveWriteCredential(db, actor, w, credentialGuard);
     return result;
   });
 }
@@ -732,13 +733,7 @@ export async function mutateBatch(
          FROM unnest($3::uuid[], $4::text[], $5::jsonb[]) AS u(mutation_id, request_hash, result)`,
         [w, actor, receiptIds, receiptHashes, receiptPayloads],
       );
-      await assertLiveWriteCredential(
-        db,
-        actor,
-        w,
-        options.credentialGuard,
-        false,
-      );
+      await finalizeLiveWriteCredential(db, actor, w, options.credentialGuard);
       return batchAck;
     });
   } catch (err) {

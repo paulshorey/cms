@@ -1,6 +1,8 @@
 ALTER TABLE accounts
  ADD COLUMN session_version integer NOT NULL DEFAULT 0 CHECK (session_version >= 0);
 
+CREATE INDEX ON session ((sess->>'accountId'));
+
 CREATE TABLE login_attempts (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  subject_lower text NOT NULL CHECK (length(subject_lower) <= 128),

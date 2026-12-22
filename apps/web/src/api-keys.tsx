@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   label,
   type ApiKeyScope,
@@ -171,18 +171,38 @@ export function ApiKeysModal({
   const [rotatingId, setRotatingId] = useState<string>();
   const [rotatePassword, setRotatePassword] = useState("");
   const [created, setCreated] = useState<CreatedKey>();
-  const [copied, setCopied] = useState(false);
+  const createdRef = useRef<CreatedKey>(undefined);
+  createdRef.current = created;
+  const [copiedKeyId, setCopiedKeyId] = useState<string>();
   const [copyError, setCopyError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [sessionLost, setSessionLost] = useState(false);
   const [accountChanged, setAccountChanged] = useState(false);
   const [error, setError] = useState("");
+  const subtreeGenRef = useRef(0);
+  const copied = Boolean(created && copiedKeyId === created.key.id);
+  const authLost = sessionLost || accountChanged;
 
   function clearCreatedBanner() {
+    createdRef.current = undefined;
     setCreated(undefined);
-    setCopied(false);
+    setCopiedKeyId(undefined);
     setCopyError(false);
+  }
+
+  function handleSessionAuthFailure(err: HttpError, updateError = true) {
+    keyList.invalidateRefreshes();
+    subtreeGenRef.current += 1;
+    markKeysUnverified();
+    clearCreatedBanner();
+    setCurrentPassword("");
+    setSubtreeOptions([]);
+    setSubtreeState("idle");
+    setConfirmFullOnSubtreeError(false);
+    setSessionLost(err.status === 401);
+    setAccountChanged(err.code === "wrong_account");
+    if (updateError) setError(keyError(err));
   }
 
   function confirmDiscardUncopiedToken(
@@ -217,11 +237,7 @@ export function ApiKeysModal({
       async () => (await refresh(false)) === "ok",
     );
     if (outcome === "session_invalid") {
-      clearCreatedBanner();
-      setRotatingId(undefined);
-      setRotatePassword("");
-      setSessionLost(e.status === 401);
-      setAccountChanged(e.code === "wrong_account");
+      handleSessionAuthFailure(e, false);
     }
   }
 
@@ -234,11 +250,7 @@ export function ApiKeysModal({
     if (!res.ok) {
       if (!res.stale) {
         if (isSessionAuthFailure(res.error)) {
-          markKeysUnverified();
-          clearCreatedBanner();
-          setSessionLost(res.error.status === 401);
-          setAccountChanged(res.error.code === "wrong_account");
-          if (clearError) setError(keyError(res.error));
+          handleSessionAuthFailure(res.error, clearError);
           return "auth_failed";
         }
         if (clearError) {
@@ -318,33 +330,37 @@ export function ApiKeysModal({
 
   useEffect(() => {
     setConfirmFullOnSubtreeError(false);
-    if (!singleWorkspaceId) {
+    if (!singleWorkspaceId || authLost) {
       setSubtreeOptions([]);
       setSubtreeState("idle");
       return;
     }
     let active = true;
+    const gen = ++subtreeGenRef.current;
     setSubtreeState("loading");
     void request<Snapshot>(
       `/workspaces/${singleWorkspaceId}/snapshot`,
       me.accountId,
     )
       .then((snap) => {
-        if (!active) return;
+        if (!active || subtreeGenRef.current !== gen) return;
         const opts = buildSubtreeOptions(snap);
         setSubtreeOptions(opts);
         setSubtreeState("ready");
       })
-      .catch(() => {
-        if (active) {
-          setSubtreeOptions([]);
-          setSubtreeState("error");
+      .catch((err) => {
+        if (!active || subtreeGenRef.current !== gen) return;
+        if (isSessionAuthFailure(err)) {
+          handleSessionAuthFailure(err, true);
+          return;
         }
+        setSubtreeOptions([]);
+        setSubtreeState("error");
       });
     return () => {
       active = false;
     };
-  }, [singleWorkspaceId, me.accountId, subtreeNonce]);
+  }, [singleWorkspaceId, me.accountId, subtreeNonce, authLost]);
 
   function toggleWorkspace(id: string) {
     setCurrentPassword("");
@@ -416,8 +432,9 @@ export function ApiKeysModal({
         expiresInDays: expiresInDays ? Number(expiresInDays) : null,
         currentPassword: submittedPassword,
       });
+      createdRef.current = result;
       setCreated(result);
-      setCopied(false);
+      setCopiedKeyId(undefined);
       setCopyError(false);
       setName("");
       if (singleWorkspaceId) {
@@ -489,8 +506,10 @@ export function ApiKeysModal({
         me.accountId,
         { currentPassword: submittedPassword },
       );
-      setCreated({ key: result.key, token: result.token });
-      setCopied(false);
+      const nextCreated = { key: result.key, token: result.token };
+      createdRef.current = nextCreated;
+      setCreated(nextCreated);
+      setCopiedKeyId(undefined);
       setCopyError(false);
       setRotatingId(undefined);
       const nowIso = new Date().toISOString();
@@ -808,7 +827,15 @@ export function ApiKeysModal({
               value={created.token}
               readOnly
               onFocus={(e) => e.currentTarget.select()}
-              onCopy={() => setCopied(true)}
+              onCopy={(e) => {
+                const el = e.currentTarget;
+                const start = el.selectionStart ?? 0;
+                const end = el.selectionEnd ?? 0;
+                if (start === 0 && end === created.token.length) {
+                  setCopiedKeyId(created.key.id);
+                  setCopyError(false);
+                }
+              }}
             />
           </label>
           <div className="actions">
@@ -816,13 +843,21 @@ export function ApiKeysModal({
               type="button"
               className="primary"
               onClick={async () => {
+                const targetKeyId = created.key.id;
+                const targetToken = created.token;
                 try {
-                  await navigator.clipboard.writeText(created.token);
-                  setCopied(true);
-                  setCopyError(false);
+                  await navigator.clipboard.writeText(targetToken);
+                  if (createdRef.current?.key.id === targetKeyId) {
+                    setCopiedKeyId(targetKeyId);
+                    setCopyError(false);
+                  }
                 } catch {
-                  setCopied(false);
-                  setCopyError(true);
+                  if (createdRef.current?.key.id === targetKeyId) {
+                    setCopiedKeyId((prev) =>
+                      prev === targetKeyId ? undefined : prev,
+                    );
+                    setCopyError(true);
+                  }
                 }
               }}
             >
@@ -847,184 +882,190 @@ export function ApiKeysModal({
         </section>
       )}
 
-      <form className="transfer-block" onSubmit={(e) => void create(e)}>
-        <h2>Create API key</h2>
-        <label>
-          Key name
-          <input
-            name="name"
-            placeholder="e.g. Website backend or AI agent"
-            maxLength={100}
-            required
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-          />
-        </label>
-        <label>
-          Permission
-          <select
-            value={scope}
-            onChange={(e) => {
-              setCurrentPassword("");
-              setScope(e.target.value as ApiKeyScope);
-            }}
-          >
-            <option value="read">Read only (active items &amp; files)</option>
-            <option value="write">
-              Read &amp; write (items, batch edits, files, archived &amp;
-              history)
-            </option>
-          </select>
-        </label>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={allWorkspaces}
-            onChange={(e) => {
-              setCurrentPassword("");
-              setAllWorkspaces(e.target.checked);
-            }}
-          />
-          All workspaces in this account
-        </label>
-        {!allWorkspaces && (
-          <div className="key-workspaces" role="group" aria-label="Workspaces">
-            {eligibleWorkspaces.length ? (
-              eligibleWorkspaces.map((w) => (
-                <label key={w.id} className="check">
-                  <input
-                    type="checkbox"
-                    checked={effectiveSelected.includes(w.id)}
-                    onChange={() => toggleWorkspace(w.id)}
-                  />
-                  {w.name} ({w.role})
-                </label>
-              ))
-            ) : (
-              <small>
-                No writable workspaces available. Switch permission to Read
-                only.
-              </small>
-            )}
-          </div>
-        )}
-        {singleWorkspaceId && (
-          <>
-            <label>
-              Subtree scope
-              <select
-                value={displayRootValue}
-                disabled={
-                  subtreeState !== "ready" ||
-                  (subtreeOptions.length === 0 && !missingSelectedSubtree)
-                }
-                onChange={(e) =>
-                  setWorkspaceRoot(singleWorkspaceId, e.target.value)
-                }
-              >
-                <option value="">
-                  {subtreeState === "idle" || subtreeState === "loading"
-                    ? "Entire workspace (loading items…)"
-                    : subtreeState === "ready" && subtreeOptions.length === 0
-                      ? "Entire workspace (no items yet)"
-                      : "Entire workspace"}
-                </option>
-                {displayRootValue && !selectedSubtreeOption && (
-                  <option value={displayRootValue}>
-                    {subtreeState === "ready"
-                      ? "Previously selected subtree (unavailable — choose a new scope)"
-                      : subtreeState === "error"
-                        ? "Previously selected subtree (couldn’t verify)"
-                        : "Previously selected subtree (loading items…)"}
-                  </option>
-                )}
-                {subtreeOptions.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.text}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {missingSelectedSubtree && (
-              <small role="alert">
-                The previously selected subtree is no longer available in this
-                workspace. Choose another subtree or select Entire workspace.
-              </small>
-            )}
-            {subtreeState === "error" && (
-              <div className="subtree-error" role="alert">
+      {!authLost && (
+        <form className="transfer-block" onSubmit={(e) => void create(e)}>
+          <h2>Create API key</h2>
+          <label>
+            Key name
+            <input
+              name="name"
+              placeholder="e.g. Website backend or AI agent"
+              maxLength={100}
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </label>
+          <label>
+            Permission
+            <select
+              value={scope}
+              onChange={(e) => {
+                setCurrentPassword("");
+                setScope(e.target.value as ApiKeyScope);
+              }}
+            >
+              <option value="read">Read only (active items &amp; files)</option>
+              <option value="write">
+                Read &amp; write (items, batch edits, files, archived &amp;
+                history)
+              </option>
+            </select>
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={allWorkspaces}
+              onChange={(e) => {
+                setCurrentPassword("");
+                setAllWorkspaces(e.target.checked);
+              }}
+            />
+            All workspaces in this account
+          </label>
+          {!allWorkspaces && (
+            <div
+              className="key-workspaces"
+              role="group"
+              aria-label="Workspaces"
+            >
+              {eligibleWorkspaces.length ? (
+                eligibleWorkspaces.map((w) => (
+                  <label key={w.id} className="check">
+                    <input
+                      type="checkbox"
+                      checked={effectiveSelected.includes(w.id)}
+                      onChange={() => toggleWorkspace(w.id)}
+                    />
+                    {w.name} ({w.role})
+                  </label>
+                ))
+              ) : (
                 <small>
-                  Couldn’t load workspace items for subtree scoping.{" "}
-                  <button
-                    type="button"
-                    className="quiet"
-                    onClick={() => setSubtreeNonce((n) => n + 1)}
-                  >
-                    Retry loading items
-                  </button>
+                  No writable workspaces available. Switch permission to Read
+                  only.
                 </small>
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={confirmFullOnSubtreeError}
-                    onChange={(e) => {
-                      setCurrentPassword("");
-                      setConfirmFullOnSubtreeError(e.target.checked);
-                    }}
-                  />
-                  Grant access to the entire workspace without subtree
-                  restriction
-                </label>
-              </div>
-            )}
-          </>
-        )}
-        <label>
-          Expiration
-          <select
-            value={expiresInDays}
-            onChange={(e) => {
-              setCurrentPassword("");
-              setExpiresInDays(e.target.value);
-            }}
-          >
-            <option value="30">30 days</option>
-            <option value="90">90 days</option>
-            <option value="365">1 year</option>
-            <option value="">No expiration</option>
-          </select>
-        </label>
-        <label>
-          Current password
-          <input
-            name="currentPassword"
-            type="password"
-            autoComplete="current-password"
-            maxLength={1024}
-            required
-            value={currentPassword}
-            onChange={(e) => setCurrentPassword(e.target.value)}
-          />
-        </label>
-        <small className="field-hint">
-          Confirm your account password to create an API key.
-        </small>
-        <p className="field-hint" data-testid="grant-summary">
-          Effective grant:{" "}
-          <strong>{scope === "write" ? "Read & write" : "Read-only"}</strong>{" "}
-          access to <strong>{grantTargetSummary}</strong>.
-        </p>
-        <div className="actions">
-          <button
-            className="primary"
-            disabled={
-              busy || (!allWorkspaces && eligibleWorkspaces.length === 0)
-            }
-          >
-            Create API key
-          </button>
-        </div>
-      </form>
+              )}
+            </div>
+          )}
+          {singleWorkspaceId && (
+            <>
+              <label>
+                Subtree scope
+                <select
+                  value={displayRootValue}
+                  disabled={
+                    subtreeState !== "ready" ||
+                    (subtreeOptions.length === 0 && !missingSelectedSubtree)
+                  }
+                  onChange={(e) =>
+                    setWorkspaceRoot(singleWorkspaceId, e.target.value)
+                  }
+                >
+                  <option value="">
+                    {subtreeState === "idle" || subtreeState === "loading"
+                      ? "Entire workspace (loading items…)"
+                      : subtreeState === "ready" && subtreeOptions.length === 0
+                        ? "Entire workspace (no items yet)"
+                        : "Entire workspace"}
+                  </option>
+                  {displayRootValue && !selectedSubtreeOption && (
+                    <option value={displayRootValue}>
+                      {subtreeState === "ready"
+                        ? "Previously selected subtree (unavailable — choose a new scope)"
+                        : subtreeState === "error"
+                          ? "Previously selected subtree (couldn’t verify)"
+                          : "Previously selected subtree (loading items…)"}
+                    </option>
+                  )}
+                  {subtreeOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.text}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {missingSelectedSubtree && (
+                <small role="alert">
+                  The previously selected subtree is no longer available in this
+                  workspace. Choose another subtree or select Entire workspace.
+                </small>
+              )}
+              {subtreeState === "error" && (
+                <div className="subtree-error" role="alert">
+                  <small>
+                    Couldn’t load workspace items for subtree scoping.{" "}
+                    <button
+                      type="button"
+                      className="quiet"
+                      onClick={() => setSubtreeNonce((n) => n + 1)}
+                    >
+                      Retry loading items
+                    </button>
+                  </small>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={confirmFullOnSubtreeError}
+                      onChange={(e) => {
+                        setCurrentPassword("");
+                        setConfirmFullOnSubtreeError(e.target.checked);
+                      }}
+                    />
+                    Grant access to the entire workspace without subtree
+                    restriction
+                  </label>
+                </div>
+              )}
+            </>
+          )}
+          <label>
+            Expiration
+            <select
+              value={expiresInDays}
+              onChange={(e) => {
+                setCurrentPassword("");
+                setExpiresInDays(e.target.value);
+              }}
+            >
+              <option value="30">30 days</option>
+              <option value="90">90 days</option>
+              <option value="365">1 year</option>
+              <option value="">No expiration</option>
+            </select>
+          </label>
+          <label>
+            Current password
+            <input
+              name="currentPassword"
+              type="password"
+              autoComplete="current-password"
+              maxLength={1024}
+              required
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+            />
+          </label>
+          <small className="field-hint">
+            Confirm your account password to create an API key.
+          </small>
+          <p className="field-hint" data-testid="grant-summary">
+            Effective grant:{" "}
+            <strong>{scope === "write" ? "Read & write" : "Read-only"}</strong>{" "}
+            access to <strong>{grantTargetSummary}</strong>.
+          </p>
+          <div className="actions">
+            <button
+              className="primary"
+              disabled={
+                busy || (!allWorkspaces && eligibleWorkspaces.length === 0)
+              }
+            >
+              Create API key
+            </button>
+          </div>
+        </form>
+      )}
 
       {error && <p role="alert">{error}</p>}
       {sessionLost && onSessionExpired && (
@@ -1041,16 +1082,29 @@ export function ApiKeysModal({
           </button>
         </div>
       )}
+      {accountChanged && (
+        <div className="actions">
+          <button
+            type="button"
+            className="primary"
+            onClick={() => location.reload()}
+          >
+            Reload page
+          </button>
+        </div>
+      )}
 
       <div className="line">
         <h2>Active keys{keys ? ` (${activeKeys.length})` : ""}</h2>
-        <button
-          type="button"
-          disabled={busy || reloading}
-          onClick={() => void reloadKeys()}
-        >
-          Reload keys
-        </button>
+        {!authLost && (
+          <button
+            type="button"
+            disabled={busy || reloading}
+            onClick={() => void reloadKeys()}
+          >
+            Reload keys
+          </button>
+        )}
         {activeKeys.length > 0 && (
           <button
             type="button"

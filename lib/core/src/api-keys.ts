@@ -239,6 +239,16 @@ export async function assertLiveWriteCredential(
   }
 }
 
+export async function finalizeLiveWriteCredential(
+  db: DB,
+  actorId: string,
+  workspaceId: string | undefined,
+  guard: WriteCredentialGuard | undefined,
+) {
+  await db.query("SET CONSTRAINTS ALL IMMEDIATE");
+  await assertLiveWriteCredential(db, actorId, workspaceId, guard, false);
+}
+
 export async function withLiveWriteCredential<T>(
   db: DB,
   actorId: string,
@@ -248,7 +258,7 @@ export async function withLiveWriteCredential<T>(
 ): Promise<T> {
   await assertLiveWriteCredential(db, actorId, workspaceId, guard, true);
   const result = await run();
-  await assertLiveWriteCredential(db, actorId, workspaceId, guard, false);
+  await finalizeLiveWriteCredential(db, actorId, workspaceId, guard);
   return result;
 }
 
@@ -296,6 +306,7 @@ async function withVerifiedAccount<T>(
 ): Promise<T> {
   const account = await lockVerifiedAccount(db, accountId, sessionGuard);
   const result = await run();
+  await db.query("SET CONSTRAINTS ALL IMMEDIATE");
   if (sessionGuard?.currentSessionId) {
     await assertLiveAccountSession(
       db,

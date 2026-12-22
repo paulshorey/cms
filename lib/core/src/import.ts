@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { access, requireThat, transaction, type DB } from "./db.ts";
 import {
   assertLiveWriteCredential,
+  finalizeLiveWriteCredential,
   type WriteCredentialGuard,
 } from "./api-keys.ts";
 import { active, itemColumns } from "./read.ts";
@@ -465,13 +466,7 @@ export function commitBatch(
       "UPDATE transfer_jobs SET status='complete',document=NULL,plan=NULL,request='{}' WHERE actor=$1 AND id=$2",
       [actor, id],
     );
-    await assertLiveWriteCredential(
-      db,
-      actor,
-      undefined,
-      credentialGuard,
-      false,
-    );
+    await finalizeLiveWriteCredential(db, actor, undefined, credentialGuard);
     return result;
   });
 }
@@ -534,5 +529,5 @@ export async function archiveCopy(
     "UPDATE transfer_receipts SET undone_at=now() WHERE actor=$1 AND operation=$2",
     [actor, operation],
   );
-  await assertLiveWriteCredential(db, actor, w, credentialGuard, false);
+  await finalizeLiveWriteCredential(db, actor, w, credentialGuard);
 }

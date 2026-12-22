@@ -644,6 +644,7 @@ test("API keys & Account UI preserve freshly minted plaintext tokens against out
     "stale manual Reload keys response must not overwrite newer key list or plaintext token",
   );
   await dialog.getByText("Second OutOfOrder Key", { exact: true }).waitFor();
+  await dialog.getByLabel("API key for Second OutOfOrder Key").focus();
   await dialog
     .getByLabel("API key for Second OutOfOrder Key")
     .dispatchEvent("copy");
@@ -2775,7 +2776,8 @@ test("uncopied plaintext tokens require confirmation before replacement by unrel
     .getByRole("button", { name: "Create API key", exact: true })
     .click();
   await dialog.getByLabel("API key for Key Alpha").waitFor();
-  // Mark Key Alpha copied via onCopy so creating Key Beta does not need a discard prompt.
+  // Mark Key Alpha copied via full-selection onCopy so creating Key Beta does not need a discard prompt.
+  await dialog.getByLabel("API key for Key Alpha").focus();
   await dialog.getByLabel("API key for Key Alpha").dispatchEvent("copy");
 
   await dialog.getByLabel("Key name").fill("Key Beta");
@@ -2873,6 +2875,7 @@ test("uncopied plaintext tokens require confirmation before replacement by unrel
     .getByRole("button", { name: "Confirm rotate", exact: true })
     .click();
   await dialog.getByLabel("API key for Key Alpha").waitFor();
+  await dialog.getByLabel("API key for Key Alpha").focus();
   await dialog.getByLabel("API key for Key Alpha").dispatchEvent("copy");
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
 
@@ -2979,4 +2982,260 @@ test("uncopied plaintext tokens require confirmation before replacement by unrel
   await click(p, "API keys");
   await dialog.getByText("Active keys (3)").waitFor();
   await dialog.getByText("Revoked or expired keys (2)").waitFor();
+});
+
+test("subtree snapshot 401 and wrong_account clear active tokens, inventory, and scope controls even across delayed GET /api-keys responses, and partial or stale token copies keep discard confirmation armed", async (t) => {
+  const { origin, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const secondSpaceId = randomUUID();
+  await paul.call("/workspaces", { id: secondSpaceId, name: "Operations" });
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  await click(p, "API keys");
+  const dialog = p.getByRole("dialog", { name: "API keys" });
+  await dialog.getByText("No active API keys.").waitFor();
+
+  // --- 1. Partial manual copy, rejected Clipboard API write -> full manual copy, and delayed stale Clipboard API completion ---
+  await dialog.getByLabel("Key name").fill("Copy Guard Key 1");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  const key1Input = dialog.getByLabel("API key for Copy Guard Key 1");
+  await key1Input.waitFor();
+  const token1 = await key1Input.inputValue();
+
+  // Select only the 15-char prefix and dispatch `copy` -> must NOT disarm discard confirmation on Done, Close, or Escape!
+  await key1Input.evaluate((el: HTMLInputElement) => {
+    el.focus();
+    el.setSelectionRange(0, 15);
+    el.dispatchEvent(new Event("copy", { bubbles: true }));
+  });
+  let promptsFired = 0;
+  p.once("dialog", (d) => {
+    promptsFired += 1;
+    void d.dismiss();
+  });
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  assert.equal(promptsFired, 1, "substring copy must still prompt on Done");
+
+  p.once("dialog", (d) => {
+    promptsFired += 1;
+    void d.dismiss();
+  });
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  assert.equal(promptsFired, 2, "substring copy must still prompt on Close");
+
+  p.once("dialog", (d) => {
+    promptsFired += 1;
+    void d.dismiss();
+  });
+  await p.keyboard.press("Escape");
+  assert.equal(promptsFired, 3, "substring copy must still prompt on Escape");
+  assert.equal(await key1Input.inputValue(), token1);
+
+  // Simulate Clipboard API permission rejection, followed by complete manual selection + copy!
+  await p.evaluate(
+    `Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: () => Promise.reject(new Error("Clipboard blocked")) } })`,
+  );
+  await dialog.getByRole("button", { name: "Copy key", exact: true }).click();
+  await dialog.getByText("Select and copy the key manually.").waitFor();
+  await key1Input.evaluate((el: HTMLInputElement) => {
+    el.focus();
+    el.setSelectionRange(0, el.value.length);
+    el.dispatchEvent(new Event("copy", { bubbles: true }));
+  });
+  assert.equal(
+    await dialog.getByText("Select and copy the key manually.").count(),
+    0,
+  );
+  await dialog.getByRole("button", { name: "Copied", exact: true }).waitFor();
+
+  // Now arm a delayed Clipboard API promise on Key 2, replace Key 2 with Key 3 BEFORE Key 2's clipboard write resolves,
+  // and verify resolving Key 2's clipboard promise does NOT mark Key 3 as copied!
+  await p.evaluate(
+    `window.__resolveDelayedCopy = undefined; Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: () => new Promise((resolve) => { window.__resolveDelayedCopy = resolve; }) } })`,
+  );
+
+  await dialog.getByLabel("Key name").fill("Copy Guard Key 2");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByLabel("API key for Copy Guard Key 2").waitFor();
+  // Start async Copy key on Key 2 (remains pending until __resolveDelayedCopy is called).
+  await dialog.getByRole("button", { name: "Copy key", exact: true }).click();
+
+  await dialog.getByLabel("Key name").fill("Copy Guard Key 3");
+  await dialog.getByLabel("Current password").fill(password);
+  p.once("dialog", (d) => void d.accept());
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByLabel("API key for Copy Guard Key 3").waitFor();
+
+  // Now resolve Key 2's delayed clipboard write AFTER Key 3 is displayed!
+  await p.evaluate(
+    `window.__resolveDelayedCopy && window.__resolveDelayedCopy()`,
+  );
+  await p.evaluate(() => new Promise((r) => setTimeout(r, 40)));
+  // Key 3 must still show "Copy key" (NOT "Copied") and still prompt on Done!
+  await dialog.getByRole("button", { name: "Copy key", exact: true }).waitFor();
+  let key3DonePrompts = 0;
+  p.once("dialog", (d) => {
+    key3DonePrompts += 1;
+    void d.dismiss();
+  });
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  assert.equal(
+    key3DonePrompts,
+    1,
+    "delayed clipboard completion for Key 2 must not disarm discard confirmation on Key 3",
+  );
+
+  // --- 2. Subtree GET /workspaces/:w/snapshot returning 401 while Key 3's token is visible AND a delayed 200 GET /api-keys arrives afterward ---
+  let releaseDelayedInventory!: () => void;
+  let markDelayedInventoryFetched!: () => void;
+  const delayedInventoryFetched = new Promise<void>((r) => {
+    markDelayedInventoryFetched = r;
+  });
+  const delayedInventoryGate = new Promise<void>((r) => {
+    releaseDelayedInventory = r;
+  });
+  let holdNextInventoryGet = true;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (holdNextInventoryGet && route.request().method() === "GET") {
+      holdNextInventoryGet = false;
+      const liveRes = await route.fetch();
+      const liveBody = await liveRes.text();
+      markDelayedInventoryFetched();
+      await delayedInventoryGate;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: liveBody,
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await delayedInventoryFetched;
+
+  await p.route(
+    `**/api/v1/workspaces/${secondSpaceId}/snapshot`,
+    async (route) => {
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+    },
+  );
+
+  // Switch workspace selection from Personal to Operations to trigger subtree snapshot -> returns 401!
+  await dialog.getByLabel(/Personal/).uncheck();
+  await dialog.getByLabel(/Operations/).check();
+
+  await dialog
+    .getByText("Your session expired. Sign in again to manage API keys.")
+    .waitFor();
+  assert.equal(await dialog.getByText(/Copy this API key now/).count(), 0);
+  assert.equal(
+    await dialog
+      .getByText(/Grant access to the entire workspace without subtree/)
+      .count(),
+    0,
+    "401 on subtree discovery must never offer the entire-workspace fallback",
+  );
+  assert.equal(
+    await dialog.getByRole("heading", { name: "Create API key" }).count(),
+    0,
+    "401 must suppress key creation and scope controls",
+  );
+  assert.equal(await dialog.getByText("Active keys (3)").count(), 0);
+
+  // Release the delayed 200 GET /api-keys response AFTER 401 -> must NOT repopulate inventory or hide Sign in again!
+  releaseDelayedInventory();
+  await p.evaluate(() => new Promise((r) => setTimeout(r, 60)));
+  assert.equal(await dialog.getByText("Active keys (3)").count(), 0);
+  await dialog
+    .getByText("Active API keys aren’t available until you sign in again.")
+    .waitFor();
+
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await dialog
+    .getByRole("button", { name: "Sign in again", exact: true })
+    .click();
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  // --- 3. Subtree GET /workspaces/:w/snapshot returning 403 wrong_account while a created token is visible ---
+  await click(p, "API keys");
+  await dialog.getByText("Active keys (3)").waitFor();
+  await dialog.getByLabel("Key name").fill("Wrong Account Subtree Key");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByLabel("API key for Wrong Account Subtree Key").waitFor();
+
+  await p.route(
+    `**/api/v1/workspaces/${secondSpaceId}/snapshot`,
+    async (route) => {
+      await route.fulfill({
+        status: 403,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "wrong_account" }),
+      });
+    },
+  );
+  await dialog.getByLabel(/Personal/).uncheck();
+  await dialog.getByLabel(/Operations/).check();
+
+  await dialog
+    .getByText("This tab’s account changed. Reload and try again.")
+    .waitFor();
+  assert.equal(await dialog.getByText(/Copy this API key now/).count(), 0);
+  assert.equal(
+    await dialog
+      .getByText(/Grant access to the entire workspace without subtree/)
+      .count(),
+    0,
+  );
+  assert.equal(
+    await dialog.getByRole("heading", { name: "Create API key" }).count(),
+    0,
+  );
+  assert.equal(await dialog.getByText("Active keys (4)").count(), 0);
+  await dialog
+    .getByText(
+      "This tab’s account changed. Reload or sign back in to the issuing account to view API keys.",
+    )
+    .waitFor();
+  await dialog
+    .getByRole("button", { name: "Reload page", exact: true })
+    .waitFor();
 });
