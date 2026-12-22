@@ -43,8 +43,6 @@ function authError(
   mode: "signin" | "signup",
   accountCreated = false,
 ) {
-  if (error instanceof DOMException && error.name === "TimeoutError")
-    return "Finish saving temporary edits in the other tab, then try again.";
   if (accountCreated) {
     if (error instanceof HttpError) {
       if (error.status >= 500)
@@ -55,6 +53,8 @@ function authError(
     }
     return "Account created, but finishing sign-in was interrupted. Reload the page or try signing in.";
   }
+  if (error instanceof DOMException && error.name === "TimeoutError")
+    return "Finish saving temporary edits in the other tab, then try again.";
   if (error instanceof HttpError) {
     if (error.status === 429)
       return "Too many attempts. Wait a moment and try again.";

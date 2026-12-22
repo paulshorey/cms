@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixture } from "./fixture.ts";
@@ -545,7 +546,17 @@ test("verifySchema and server startup enforce required migrations, allow rollbac
   url.pathname = "/" + name;
   const db = poolFor(url.href);
   const dir = await mkdtemp(join(tmpdir(), "cms-schema-"));
+  const children = new Set<ChildProcess>();
+  const stopChild = async (child: ChildProcess) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise<void>((resolve) =>
+      child.once("exit", () => resolve()),
+    );
+    child.kill("SIGKILL");
+    await exited;
+  };
   t.after(async () => {
+    for (const child of children) await stopChild(child);
     await db.end();
     await admin.query("DROP DATABASE " + name);
     await admin.end();
@@ -562,20 +573,28 @@ test("verifySchema and server startup enforce required migrations, allow rollbac
   );
 
   const secret = "s".repeat(40);
-  const runServer = () =>
-    spawn(process.execPath, ["--import", "tsx", "server/main.ts"], {
-      cwd: new URL("..", import.meta.url),
-      env: {
-        ...process.env,
-        DATABASE_URL: url.href,
-        SESSION_SECRET: secret,
-        STORAGE_DIR: dir,
-        HOST: "127.0.0.1",
-        PORT: "0",
-        CMS_TRANSFERS: "off",
+  const runServer = (port = "0") => {
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", "server/main.ts"],
+      {
+        cwd: new URL("..", import.meta.url),
+        env: {
+          ...process.env,
+          DATABASE_URL: url.href,
+          SESSION_SECRET: secret,
+          STORAGE_DIR: dir,
+          HOST: "127.0.0.1",
+          PORT: port,
+          CMS_TRANSFERS: "off",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
       },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    );
+    children.add(child);
+    child.once("exit", () => children.delete(child));
+    return child;
+  };
 
   // Server refuses to start before migrations are applied and does not leak secrets.
   {
@@ -643,35 +662,122 @@ test("verifySchema and server startup enforce required migrations, allow rollbac
   );
   await verifySchema(db);
 
-  // Migrated server boots cleanly and ignores duplicate SIGTERM without calling pool.end() twice.
+  // Migrated server boots cleanly and ignores duplicate SIGTERM delivered while draining.
   {
-    const child = runServer();
-    let stdout = "";
-    let stderr = "";
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(
-        () => reject(new Error("Server did not print CMS ready: " + stderr)),
-        15000,
-      );
-      child.stdout.on("data", (chunk) => {
-        stdout += String(chunk);
-        if (stdout.includes("CMS ready")) {
-          clearTimeout(timeout);
-          resolve();
+    const port = await new Promise<number>((resolve, reject) => {
+      const probe = net.createServer();
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        const addr = probe.address();
+        if (!addr || typeof addr === "string") {
+          probe.close();
+          reject(new Error("Could not reserve ephemeral port"));
+          return;
         }
-      });
-      child.stderr.on("data", (chunk) => (stderr += String(chunk)));
-      child.once("exit", (code) => {
-        clearTimeout(timeout);
-        reject(new Error(`Server exited early (${code}): ${stderr}`));
+        probe.close((err) => (err ? reject(err) : resolve(addr.port)));
       });
     });
-    child.kill("SIGTERM");
-    child.kill("SIGTERM");
-    const [code] = await new Promise<[number | null, NodeJS.Signals | null]>(
-      (resolve) => child.once("exit", (c, s) => resolve([c, s])),
-    );
-    assert.equal(code, 0, stderr);
-    assert.equal(stderr.includes("Called end on pool more than once"), false);
+    const child = runServer(String(port));
+    let stdout = "";
+    let stderr = "";
+    let conn: net.Socket | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(
+          () => reject(new Error("Server did not print CMS ready: " + stderr)),
+          15000,
+        );
+        child.stdout.on("data", (chunk) => {
+          stdout += String(chunk);
+          if (stdout.includes("CMS ready")) {
+            clearTimeout(timeout);
+            resolve();
+          }
+        });
+        child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+        child.once("exit", (code) => {
+          clearTimeout(timeout);
+          reject(new Error(`Server exited early (${code}): ${stderr}`));
+        });
+      });
+
+      // Hold an active in-flight HTTP request (confirmed via 100 Continue) so server.close() stays pending across both signals.
+      conn = await new Promise<net.Socket>((resolve, reject) => {
+        const socket = net.createConnection({ host: "127.0.0.1", port }, () => {
+          socket.write(
+            "POST /api/v1/login HTTP/1.1\r\n" +
+              "Host: 127.0.0.1\r\n" +
+              "X-CMS: 1\r\n" +
+              "Content-Type: application/json\r\n" +
+              "Content-Length: 2\r\n" +
+              "Expect: 100-continue\r\n" +
+              "Connection: close\r\n\r\n",
+          );
+        });
+        let received = "";
+        const onData = (chunk: Buffer) => {
+          received += String(chunk);
+          if (received.includes("100 Continue")) {
+            socket.off("data", onData);
+            socket.off("close", onClose);
+            resolve(socket);
+          }
+        };
+        const onClose = () =>
+          reject(new Error("Socket closed before 100 Continue: " + received));
+        socket.on("data", onData);
+        socket.once("close", onClose);
+        socket.once("error", reject);
+      });
+      const exitPromise = new Promise<[number | null, NodeJS.Signals | null]>(
+        (resolve) => child.once("exit", (c, s) => resolve([c, s])),
+      );
+      child.kill("SIGTERM");
+
+      // Wait until the listening socket stops accepting new connections (proving the first SIGTERM ran).
+      const deadline = Date.now() + 5000;
+      let stoppedListening = false;
+      while (Date.now() < deadline) {
+        const refused = await new Promise<boolean>((resolve) => {
+          const probe = net.createConnection({ host: "127.0.0.1", port });
+          probe.once("connect", () => {
+            probe.destroy();
+            resolve(false);
+          });
+          probe.once("error", () => resolve(true));
+        });
+        if (refused) {
+          stoppedListening = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(stoppedListening, true, "server did not enter shutdown");
+      assert.equal(child.exitCode, null, "server exited before second SIGTERM");
+      assert.equal(
+        child.signalCode,
+        null,
+        "server terminated before second SIGTERM",
+      );
+
+      // Deliver a second SIGTERM while shutdown is in progress; the process must stay alive until drained.
+      child.kill("SIGTERM");
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(
+        child.signalCode,
+        null,
+        "second SIGTERM terminated server during graceful shutdown",
+      );
+
+      // Finish the in-flight request so server.close() completes cleanly.
+      conn.end("{}");
+      const [code, signal] = await exitPromise;
+      assert.equal(code, 0, stderr);
+      assert.equal(signal, null, stderr);
+      assert.equal(stderr.includes("Called end on pool more than once"), false);
+    } finally {
+      conn?.destroy();
+      await stopChild(child);
+    }
   }
 });

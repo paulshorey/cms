@@ -757,6 +757,25 @@ test("auth form distinguishes server errors and post-registration sign-in failur
     })
     .waitFor();
 
+  // Non-JSON 403 error from /register labels the error request_error instead of server_error.
+  await p.route(
+    "**/api/v1/register",
+    (route) =>
+      route.fulfill({
+        status: 403,
+        contentType: "text/html",
+        body: "<html><body>Forbidden</body></html>",
+      }),
+    { times: 1 },
+  );
+  await click(p, "Create account");
+  await p
+    .getByRole("alert")
+    .filter({
+      hasText: /Couldn’t create account \(HTTP 403, request_error\)/,
+    })
+    .waitFor();
+
   // If /register succeeds (201) and follow-up /me fails with 500, UI explains account was created
   // and reloading recovers the committed session and auto-merges temporary edits.
   await p.goto(origin);

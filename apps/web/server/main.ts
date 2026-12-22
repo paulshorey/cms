@@ -50,10 +50,13 @@ function shutdown() {
   clearInterval(timer);
   app.locals.transferWorker?.stop();
   server.close(async () => {
-    await app.locals.transferWorker?.idle();
-    await app.locals.drainPasswordResets?.();
-    await pool.end();
+    try {
+      await app.locals.transferWorker?.idle();
+      await app.locals.drainPasswordResets?.();
+    } finally {
+      await pool.end().catch(() => {});
+    }
   });
 }
-process.once("SIGTERM", shutdown);
-process.once("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);

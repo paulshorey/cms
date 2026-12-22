@@ -48,7 +48,11 @@ export async function request<T>(
         : {};
     throw new HttpError(
       response.status,
-      typeof data.code === "string" ? data.code : "server_error",
+      typeof data.code === "string"
+        ? data.code
+        : response.status >= 500
+          ? "server_error"
+          : "request_error",
       data.current as Detail | undefined,
       Number(response.headers.get("Retry-After")) * 1000,
     );
