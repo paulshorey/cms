@@ -6,7 +6,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import type { Identity } from "@cms/core/model";
+import type { Identity, RegistrationMode } from "@cms/core/model";
 import { request, HttpError } from "./http";
 import { remember, quarantine } from "./sync";
 import { signIn } from "./guest-sync";
@@ -56,9 +56,17 @@ function authError(
   if (error instanceof DOMException && error.name === "TimeoutError")
     return "Finish saving temporary edits in the other tab, then try again.";
   if (error instanceof HttpError) {
-    if (error.status === 429)
-      return "Too many attempts. Wait a moment and try again.";
+    if (error.status === 429) {
+      const secs = error.delay ? Math.max(1, Math.ceil(error.delay / 1000)) : 0;
+      return secs
+        ? `Too many attempts. Wait ${secs}s and try again.`
+        : "Too many attempts. Wait a moment and try again.";
+    }
     if (mode === "signup") {
+      if (error.code === "registration_closed")
+        return "New account registration is disabled on this server. Sign in with an existing account.";
+      if (error.code === "invalid_invite_code")
+        return "Enter a valid invite code to create an account.";
       if (error.code === "username_taken")
         return "That username is already taken. Try another or sign in.";
       if (error.code === "invalid_username")
@@ -114,12 +122,17 @@ export function Auth({
 }) {
   const [mode, setMode] = useState<AuthMode>(initialMode);
   const [username, setUsername] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
+  const [registrationMode, setRegistrationMode] =
+    useState<RegistrationMode>("open");
   const [waiting, wait] = useState(false);
   const [error, setError] = useState("");
   const [requestId, setRequestId] = useState(() => readSavedResetRequest());
   const [resetStep, setResetStep] = useState<"request" | "complete">(() =>
     readSavedResetRequest() ? "complete" : "request",
   );
+  const [revokeKeysOnReset, setRevokeKeysOnReset] = useState(false);
+  const [revokedKeysOnComplete, setRevokedKeysOnComplete] = useState(false);
   const [resetComplete, setResetComplete] = useState(false);
   const [localTemporary, setLocalTemporary] = useState<string>();
   const baseId = useId();
@@ -129,6 +142,18 @@ export function Auth({
   const signupPanelId = baseId + "-signup-panel";
   const signinTabRef = useRef<HTMLButtonElement>(null);
   const signupTabRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    void request<{ registration: RegistrationMode }>("/auth-config")
+      .then((cfg) => {
+        if (active && cfg?.registration) setRegistrationMode(cfg.registration);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (temporarySummary !== undefined) return;
@@ -189,6 +214,12 @@ export function Auth({
   ) {
     event.preventDefault();
     if (waiting) return;
+    if (kind === "signup" && registrationMode === "off") {
+      setError(
+        "New account registration is disabled on this server. Sign in with an existing account.",
+      );
+      return;
+    }
     const form = new FormData(event.currentTarget);
     const trimmed = username.trim();
     const password = String(form.get("password") ?? "");
@@ -203,16 +234,34 @@ export function Auth({
       setError("Enter a password between 8 and 1,024 characters.");
       return;
     }
+    if (
+      kind === "signup" &&
+      registrationMode === "invite" &&
+      !inviteCode.trim()
+    ) {
+      setError("Enter a valid invite code to create an account.");
+      return;
+    }
     setError("");
     wait(true);
     let accountCreated = false;
     try {
       const i = await signIn(
         async (captureAttempt) => {
+          const payload =
+            kind === "signup" &&
+            (registrationMode === "invite" || inviteCode.trim())
+              ? {
+                  username: trimmed,
+                  password,
+                  captureAttempt,
+                  inviteCode: inviteCode.trim(),
+                }
+              : { username: trimmed, password, captureAttempt };
           const result = await request<{ accountId: string }>(
             kind === "signup" ? "/register" : "/login",
             undefined,
-            { username: trimmed, password, captureAttempt },
+            payload,
           );
           if (kind === "signup") accountCreated = true;
           return request<Identity>("/me", result.accountId);
@@ -230,6 +279,10 @@ export function Auth({
         window.history.replaceState(null, "", "/");
       enter(i);
     } catch (e) {
+      if (e instanceof HttpError) {
+        if (e.code === "invalid_invite_code") setRegistrationMode("invite");
+        if (e.code === "registration_closed") setRegistrationMode("off");
+      }
       setError(authError(e, kind, accountCreated));
     } finally {
       wait(false);
@@ -291,9 +344,12 @@ export function Auth({
         requestId: trimmedRequestId,
         code,
         password,
+        revokeApiKeys: revokeKeysOnReset,
       });
       saveResetRequest("");
       setRequestId("");
+      setRevokedKeysOnComplete(revokeKeysOnReset);
+      setRevokeKeysOnReset(false);
       setResetStep("request");
       setResetComplete(true);
     } catch (e) {
@@ -395,6 +451,12 @@ export function Auth({
       {mode === "signup" && (
         <div id={signupPanelId} role="tabpanel" aria-labelledby={signupTabId}>
           {!dialog && <h1>Create your account</h1>}
+          {registrationMode === "off" && (
+            <p className="notice" role="status">
+              New account registration is disabled on this server. Sign in with
+              an existing account.
+            </p>
+          )}
           <form
             key="signup"
             onSubmit={(e) => void submitCredentials(e, "signup")}
@@ -406,6 +468,7 @@ export function Auth({
                 autoComplete="username"
                 maxLength={64}
                 required
+                disabled={registrationMode === "off"}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
               />
@@ -420,17 +483,35 @@ export function Auth({
                 minLength={8}
                 maxLength={1024}
                 required
+                disabled={registrationMode === "off"}
               />
             </label>
             <small id="signup-password-hint" className="field-hint">
               Minimum 8 characters, any type of characters.
             </small>
+            {registrationMode === "invite" && (
+              <label>
+                Invite code
+                <input
+                  name="inviteCode"
+                  type="password"
+                  autoComplete="off"
+                  maxLength={512}
+                  required
+                  value={inviteCode}
+                  onChange={(e) => setInviteCode(e.target.value)}
+                />
+              </label>
+            )}
             <p>
               {summary
                 ? `Your account starts with a Personal workspace. Your temporary edits (${summary}) will be moved into it automatically.`
                 : "Your account starts with a Personal workspace. Use a trusted browser—workspace content stays readable here offline."}
             </p>
-            <button disabled={waiting} className="primary">
+            <button
+              disabled={waiting || registrationMode === "off"}
+              className="primary"
+            >
               Create account
             </button>
             {!dialog && (
@@ -448,9 +529,9 @@ export function Auth({
           {resetComplete ? (
             <div>
               <p role="status">
-                Password updated. Active browser sessions have been signed
-                out—you can now sign in with your new password. Existing API
-                keys remain active; review or revoke them in API keys if needed.
+                {revokedKeysOnComplete
+                  ? "Password updated. Active browser sessions and all active API keys have been revoked—you can now sign in with your new password."
+                  : "Password updated. Active browser sessions have been signed out—you can now sign in with your new password. Existing API keys remain active; review or revoke them in API keys if needed."}
               </p>
               <div className="actions">
                 <button
@@ -538,6 +619,14 @@ export function Auth({
                       maxLength={1024}
                       required
                     />
+                  </label>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={revokeKeysOnReset}
+                      onChange={(e) => setRevokeKeysOnReset(e.target.checked)}
+                    />
+                    Also revoke all active API keys
                   </label>
                   <div className="actions">
                     <button disabled={waiting} className="primary">

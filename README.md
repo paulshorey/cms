@@ -51,9 +51,11 @@ Wait for **Available offline** on a trusted browser before disconnecting. Text, 
 
 Use **Backup & restore** in the header to select one workspace. Use **Backup** or **Restore** on an item for a branch backup or to add children there directly. Downloads include a readable offline index. Preview the incoming tree before adding independent copies. Check [content backups](docs/backups.md) for limits, archive handling and recovery.
 
-## API keys for agents and backend scripts
+## API keys and account security
 
-Use **API keys** in the workspace header to mint scoped Bearer tokens (`cms_k1_...`) with `read` or `write` permission, workspace allowlists, and optional expiration for AI agents and website backends. See [API](docs/api.md#api-keys-and-conditional-snapshots) for `Authorization: Bearer` usage, `ETag` / `304` caching, and `?root={itemId}` subtree snapshots.
+- Use **API keys** in the workspace header (with password confirmation) to mint or rotate scoped Bearer tokens (`cms_k1_...`) with `read` or `write` permission, workspace or single-branch subtree allowlists (`rootItemId`), client IP usage tracking, and optional expiration for AI agents and website backends.
+- Use **Account** in the workspace header to change your password (with an option to revoke active API keys) and view or sign out active browser sessions on other devices.
+- See [API](docs/api.md#api-keys-subtrees-batch-commands-and-archived-recovery) for `Authorization: Bearer` usage, `ETag` / `304` caching, `?root={itemId}` subtree snapshots, atomic multi-item writes (`POST W/commands/batch`), and archived-item discovery/recovery (`GET W/archived`).
 
 ## Design plans
 

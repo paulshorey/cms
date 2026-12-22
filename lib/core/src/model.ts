@@ -43,11 +43,24 @@ export type ApiKeySummary = {
   scope: ApiKeyScope;
   allWorkspaces: boolean;
   workspaces: { id: string; name: string }[];
+  rootItemId: string | null;
+  rootItemLabel: string | null;
   createdAt: string;
   expiresAt: string | null;
   lastUsedAt: string | null;
+  lastUsedIp: string | null;
   revokedAt: string | null;
 };
+export type SessionSummary = {
+  id: string;
+  current: boolean;
+  createdAt: string | null;
+  lastSeenAt: string | null;
+  expiresAt: string;
+  userAgent: string | null;
+  ip: string | null;
+};
+export type RegistrationMode = "open" | "invite" | "off";
 export const version = z
   .string()
   .regex(/^[1-9]\d{0,18}$/)
@@ -120,6 +133,26 @@ export const commandSchema = z.discriminatedUnion("op", [
   action("removeAttachment", z.strictObject({ attachmentId: uuid })),
 ]);
 export type Command = z.infer<typeof commandSchema>;
+export const MAX_BATCH_COMMANDS = 250;
+export const batchCommandSchema = z
+  .strictObject({
+    batchId: uuid,
+    commands: z.array(commandSchema).min(1).max(MAX_BATCH_COMMANDS),
+  })
+  .superRefine((val, ctx) => {
+    const seen = new Set<string>([val.batchId]);
+    for (const [idx, cmd] of val.commands.entries()) {
+      if (seen.has(cmd.mutationId)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["commands", idx, "mutationId"],
+          message: "duplicate_mutation",
+        });
+      }
+      seen.add(cmd.mutationId);
+    }
+  });
+export type BatchCommand = z.infer<typeof batchCommandSchema>;
 export type Upload = {
   op: "upload";
   itemId: string;
@@ -150,6 +183,7 @@ export type Identity = {
   captureAttempt?: string;
   authMode?: "session" | "api_key";
   scope?: ApiKeyScope;
+  rootItemId?: string | null;
   accountId: string;
   workspaces: Space[];
 };
@@ -189,6 +223,21 @@ export type Detail = Item & {
   backlinks: string[];
   attachments: FileInfo[];
 };
+export type ArchivedItem = Item & {
+  canUnarchive: boolean;
+  hiddenByAncestor: boolean;
+};
+export type ArchivedDetail = Detail & {
+  canUnarchive: boolean;
+  hiddenByAncestor: boolean;
+};
+export type ArchivedSnapshot = {
+  workspaceId: string;
+  revision: string;
+  items: ArchivedItem[];
+  links: Link[];
+  attachments: FileInfo[];
+};
 export type Ack = {
   mutationId: string;
   itemId: string;
@@ -204,6 +253,12 @@ export type Ack = {
   updatedAt?: string;
   completedAt: string | null;
   attachment?: FileInfo;
+};
+export type BatchAck = {
+  batchId: string;
+  workspaceRevision: string;
+  changed: boolean;
+  results: Ack[];
 };
 export type HistoryEntry = {
   version: string;

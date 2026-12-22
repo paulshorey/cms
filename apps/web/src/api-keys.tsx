@@ -1,9 +1,18 @@
 import { useEffect, useState, type FormEvent } from "react";
-import type { ApiKeyScope, ApiKeySummary, Identity } from "@cms/core/model";
+import {
+  label,
+  type ApiKeyScope,
+  type ApiKeySummary,
+  type FileInfo,
+  type Identity,
+  type Item,
+  type Snapshot,
+} from "@cms/core/model";
 import { Modal } from "./guest-panel";
 import { HttpError, request } from "./http";
 
 type CreatedKey = { key: ApiKeySummary; token: string };
+type SubtreeOption = { id: string; text: string };
 
 function isKeyActive(key: ApiKeySummary) {
   if (key.revokedAt) return false;
@@ -11,20 +20,62 @@ function isKeyActive(key: ApiKeySummary) {
   return true;
 }
 
+function buildSubtreeOptions(snapshot: Snapshot): SubtreeOption[] {
+  const filesByItem = new Map<string, FileInfo[]>();
+  for (const file of snapshot.attachments) {
+    const list = filesByItem.get(file.itemId) ?? [];
+    list.push(file);
+    filesByItem.set(file.itemId, list);
+  }
+  const byId = new Map<string, Item>(snapshot.items.map((i) => [i.id, i]));
+  const depthOf = (item: Item) => {
+    let depth = 0;
+    let cur = item.parentId;
+    const seen = new Set<string>([item.id]);
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const parent = byId.get(cur);
+      if (!parent) break;
+      depth++;
+      cur = parent.parentId;
+    }
+    return depth;
+  };
+  return snapshot.items.map((item) => {
+    const depth = Math.min(depthOf(item), 8);
+    const title = label(item, filesByItem.get(item.id));
+    const clipped = title.length > 52 ? title.slice(0, 52) + "…" : title;
+    return {
+      id: item.id,
+      text: (depth ? "— ".repeat(depth) : "") + clipped,
+    };
+  });
+}
+
 function keyError(error: unknown) {
   if (error instanceof HttpError) {
+    if (error.code === "invalid_current_password")
+      return "Enter your current password correctly.";
     if (error.status === 401)
       return "Your session expired. Sign in again to manage API keys.";
-    if (error.status === 429)
-      return "Too many requests. Wait a moment and try again.";
+    if (error.status === 429) {
+      const secs = error.delay ? Math.max(1, Math.ceil(error.delay / 1000)) : 0;
+      return secs
+        ? `Too many attempts. Wait ${secs}s and try again.`
+        : "Too many requests. Wait a moment and try again.";
+    }
     if (error.code === "wrong_account")
       return "This tab’s account changed. Reload and try again.";
     if (error.code === "unavailable")
-      return "That API key or workspace is no longer available.";
+      return "That API key, workspace, or subtree item is no longer available.";
     if (error.code === "api_key_limit")
       return "You can have at most 25 active API keys. Revoke an unused key first.";
     if (error.code === "workspaces_required")
       return "Choose at least one workspace or allow all workspaces.";
+    if (error.code === "invalid_root_scope")
+      return "Subtree scoping requires selecting exactly one workspace.";
+    if (error.code === "key_already_revoked")
+      return "That API key has already been revoked.";
     if (error.code === "invalid_name")
       return "Enter a key name up to 100 characters.";
     if (error.code === "forbidden")
@@ -47,7 +98,12 @@ export function ApiKeysModal({
   const [scope, setScope] = useState<ApiKeyScope>("read");
   const [allWorkspaces, setAllWorkspaces] = useState(false);
   const [selected, setSelected] = useState<string[]>([activeWorkspaceId]);
+  const [rootItemId, setRootItemId] = useState("");
+  const [subtreeOptions, setSubtreeOptions] = useState<SubtreeOption[]>([]);
   const [expiresInDays, setExpiresInDays] = useState("90");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [rotatingId, setRotatingId] = useState<string>();
+  const [rotatePassword, setRotatePassword] = useState("");
   const [created, setCreated] = useState<CreatedKey>();
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
@@ -73,6 +129,37 @@ export function ApiKeysModal({
   const effectiveSelected = selected.filter((id) =>
     eligibleWorkspaces.some((w) => w.id === id),
   );
+  const singleWorkspaceId =
+    !allWorkspaces && effectiveSelected.length === 1
+      ? effectiveSelected[0]
+      : undefined;
+
+  useEffect(() => {
+    if (!singleWorkspaceId) {
+      setSubtreeOptions([]);
+      setRootItemId("");
+      return;
+    }
+    let active = true;
+    void request<Snapshot>(
+      `/workspaces/${singleWorkspaceId}/snapshot`,
+      me.accountId,
+    )
+      .then((snap) => {
+        if (!active) return;
+        const opts = buildSubtreeOptions(snap);
+        setSubtreeOptions(opts);
+        setRootItemId((prev) =>
+          prev && opts.some((o) => o.id === prev) ? prev : "",
+        );
+      })
+      .catch(() => {
+        if (active) setSubtreeOptions([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [singleWorkspaceId, me.accountId]);
 
   function toggleWorkspace(id: string) {
     setSelected((prev) =>
@@ -92,6 +179,10 @@ export function ApiKeysModal({
       setError("Choose at least one workspace or allow all workspaces.");
       return;
     }
+    if (!currentPassword) {
+      setError("Confirm your current password to create an API key.");
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -100,12 +191,44 @@ export function ApiKeysModal({
         scope,
         allWorkspaces,
         workspaceIds: allWorkspaces ? [] : effectiveSelected,
+        rootItemId: singleWorkspaceId && rootItemId ? rootItemId : null,
         expiresInDays: expiresInDays ? Number(expiresInDays) : null,
+        currentPassword,
       });
       setCreated(result);
       setCopied(false);
       setCopyError(false);
       setName("");
+      setRootItemId("");
+      setCurrentPassword("");
+      await refresh();
+    } catch (e) {
+      setError(keyError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rotate(event: FormEvent<HTMLFormElement>, key: ApiKeySummary) {
+    event.preventDefault();
+    if (busy) return;
+    if (!rotatePassword) {
+      setError("Confirm your current password to rotate this API key.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const result = await request<CreatedKey & { revokedKeyId: string }>(
+        `/api-keys/${key.id}/rotate`,
+        me.accountId,
+        { currentPassword: rotatePassword },
+      );
+      setCreated({ key: result.key, token: result.token });
+      setCopied(false);
+      setCopyError(false);
+      setRotatingId(undefined);
+      setRotatePassword("");
       await refresh();
     } catch (e) {
       setError(keyError(e));
@@ -133,6 +256,10 @@ export function ApiKeysModal({
         "DELETE",
       );
       if (created?.key.id === key.id) setCreated(undefined);
+      if (rotatingId === key.id) {
+        setRotatingId(undefined);
+        setRotatePassword("");
+      }
       await refresh();
     } catch (e) {
       setError(keyError(e));
@@ -154,6 +281,8 @@ export function ApiKeysModal({
     try {
       await request("/api-keys/revoke-all", me.accountId, {});
       setCreated(undefined);
+      setRotatingId(undefined);
+      setRotatePassword("");
       await refresh();
     } catch (e) {
       setError(keyError(e));
@@ -173,7 +302,8 @@ export function ApiKeysModal({
     <Modal name="API keys" close={close}>
       <p>
         Create scoped API keys for AI agents and website backend scripts. API
-        keys cannot manage workspace members, backups, or other API keys.
+        keys cannot manage workspace members, backups, sessions, or other API
+        keys.
       </p>
 
       {created && (
@@ -241,7 +371,8 @@ export function ApiKeysModal({
           >
             <option value="read">Read only (active items &amp; files)</option>
             <option value="write">
-              Read &amp; write (items, links, files &amp; history)
+              Read &amp; write (items, batch edits, files, archived &amp;
+              history)
             </option>
           </select>
         </label>
@@ -274,6 +405,22 @@ export function ApiKeysModal({
             )}
           </div>
         )}
+        {singleWorkspaceId && subtreeOptions.length > 0 && (
+          <label>
+            Subtree scope
+            <select
+              value={rootItemId}
+              onChange={(e) => setRootItemId(e.target.value)}
+            >
+              <option value="">Entire workspace</option>
+              {subtreeOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.text}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label>
           Expiration
           <select
@@ -286,6 +433,21 @@ export function ApiKeysModal({
             <option value="">No expiration</option>
           </select>
         </label>
+        <label>
+          Current password
+          <input
+            name="currentPassword"
+            type="password"
+            autoComplete="current-password"
+            maxLength={1024}
+            required
+            value={currentPassword}
+            onChange={(e) => setCurrentPassword(e.target.value)}
+          />
+        </label>
+        <small className="field-hint">
+          Confirm your account password to create an API key.
+        </small>
         <div className="actions">
           <button
             className="primary"
@@ -332,6 +494,9 @@ export function ApiKeysModal({
                 ? "All workspaces"
                 : key.workspaces.map((w) => w.name).join(", ") ||
                   "No accessible workspaces"}
+              {key.rootItemId
+                ? ` · Subtree: ${key.rootItemLabel ?? key.rootItemId.slice(0, 8)}`
+                : ""}
             </small>
             <small>
               Created {new Date(key.createdAt).toLocaleDateString()} ·{" "}
@@ -340,18 +505,60 @@ export function ApiKeysModal({
                 : "No expiration"}{" "}
               ·{" "}
               {key.lastUsedAt
-                ? `Last used ${new Date(key.lastUsedAt).toLocaleString()}`
+                ? `Last used ${new Date(key.lastUsedAt).toLocaleString()}${key.lastUsedIp ? ` (${key.lastUsedIp})` : ""}`
                 : "Never used"}
             </small>
-            <div className="actions">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void revoke(key)}
-              >
-                Revoke
-              </button>
-            </div>
+            {rotatingId === key.id ? (
+              <form onSubmit={(e) => void rotate(e, key)}>
+                <label>
+                  Confirm password to rotate {key.name}
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    maxLength={1024}
+                    required
+                    value={rotatePassword}
+                    onChange={(e) => setRotatePassword(e.target.value)}
+                  />
+                </label>
+                <div className="actions">
+                  <button className="primary" disabled={busy}>
+                    Confirm rotate
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setRotatingId(undefined);
+                      setRotatePassword("");
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="actions">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setError("");
+                    setRotatingId(key.id);
+                    setRotatePassword("");
+                  }}
+                >
+                  Rotate
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void revoke(key)}
+                >
+                  Revoke
+                </button>
+              </div>
+            )}
           </div>
         ))
       )}

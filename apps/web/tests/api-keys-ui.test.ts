@@ -10,23 +10,68 @@ const click = (p: Page, name: string) => button(p, name).click();
 const load = (p: Page) =>
   p.getByRole("status").filter({ hasText: "Synced" }).waitFor();
 
-test("API keys UI creates a scoped key, attributes agent edits in History, and revokes keys cleanly", async (t) => {
-  const { origin, password, client } = await fixture(t);
+test("API keys & Account security UI: password confirmation, subtree scoping, key rotation, active session revocation, and password change", async (t) => {
+  const { origin, password, client } = await fixture(t, {
+    registration: "invite",
+    signupCode: "invite-only-2027",
+  });
   const paul = await client("paul");
-  const websiteId = randomUUID();
+  const websiteId = randomUUID(),
+    blogBranchId = randomUUID(),
+    privateBranchId = randomUUID();
   await paul.call("/workspaces", { id: websiteId, name: "Website" });
+  await paul.call(`/workspaces/${websiteId}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: blogBranchId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Blog" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: privateBranchId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Internal Drafts" },
+      },
+    ],
+  });
 
   const browser = await chromium.launch();
   const context = await browser.newContext();
   context.setDefaultTimeout(10000);
   const p = await context.newPage();
+  const secondCtx = await browser.newContext();
+  secondCtx.setDefaultTimeout(10000);
+  const p2 = await secondCtx.newPage();
+  const inviteCtx = await browser.newContext();
+  inviteCtx.setDefaultTimeout(10000);
+  const pInvite = await inviteCtx.newPage();
   const errors: string[] = [];
-  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  for (const page of [p, p2, pInvite])
+    page.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
   t.after(async () => {
     await browser.close();
     assert.deepEqual(errors, []);
   });
 
+  // 1. Invite-only registration UI on /signup
+  await pInvite.setViewportSize({ width: 390, height: 840 });
+  await pInvite.goto(origin + "/signup");
+  await pInvite.getByLabel("Invite code").waitFor();
+  await pInvite.getByLabel("Username").fill("inviteduser");
+  await pInvite.getByLabel("Password").fill("pass 1234");
+  await pInvite.getByLabel("Invite code").fill("wrong-invite");
+  await click(pInvite, "Create account");
+  await pInvite.getByText(/valid invite code/i).waitFor();
+  await pInvite.getByLabel("Invite code").fill("invite-only-2027");
+  await click(pInvite, "Create account");
+  await load(pInvite);
+
+  // 2. Sign in paul on two separate browsers (p and p2)
   await p.setViewportSize({ width: 390, height: 840 });
   await p.goto(origin + "/login");
   await p.getByLabel("Username").fill("paul");
@@ -34,7 +79,13 @@ test("API keys UI creates a scoped key, attributes agent edits in History, and r
   await click(p, "Sign in");
   await load(p);
 
-  // Switch to Website workspace and open API keys modal.
+  await p2.goto(origin + "/login");
+  await p2.getByLabel("Username").fill("paul");
+  await p2.getByLabel("Password").fill(password);
+  await click(p2, "Sign in");
+  await load(p2);
+
+  // Switch p to Website workspace and open API keys modal at 390px width.
   await p.getByLabel("Workspace", { exact: true }).selectOption(websiteId);
   await load(p);
   await click(p, "API keys");
@@ -46,31 +97,42 @@ test("API keys UI creates a scoped key, attributes agent edits in History, and r
     true,
   );
 
-  // Create a Read & write key scoped to Website.
+  // Wrong current password rejected before minting a key
   await dialog.getByLabel("Key name").fill("Blog Agent");
   await dialog.getByLabel("Permission").selectOption("write");
+  await dialog.getByLabel("Subtree scope").selectOption(blogBranchId);
   await dialog.getByLabel("Expiration").selectOption("30");
+  await dialog.getByLabel("Current password").fill("wrong-password");
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByText("Enter your current password correctly.").waitFor();
+
+  // Correct current password mints subtree-scoped key
+  await dialog.getByLabel("Current password").fill(password);
   await dialog
     .getByRole("button", { name: "Create API key", exact: true })
     .click();
 
   await dialog.getByText(/Copy this API key now/).waitFor();
-  const token = await dialog.getByLabel("API key for Blog Agent").inputValue();
-  assert.match(token, /^cms_k1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
-  await dialog.getByText(/Authorization: Bearer/).waitFor();
+  const firstToken = await dialog
+    .getByLabel("API key for Blog Agent")
+    .inputValue();
+  assert.match(firstToken, /^cms_k1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+  await dialog.getByText(/Subtree: Blog/).waitFor();
   assert.equal(
     await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
     true,
   );
 
-  // Use the real Bearer token from outside the browser (like an AI agent) to add content.
+  // Use the Bearer token to create a child under Blog (while root sibling creation is blocked)
   const itemId = randomUUID();
   const writeRes = await fetch(
     `${origin}/api/v1/workspaces/${websiteId}/commands`,
     {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${firstToken}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -78,11 +140,42 @@ test("API keys UI creates a scoped key, attributes agent edits in History, and r
         mutationId: randomUUID(),
         itemId,
         baseVersion: "0",
-        data: { parentId: null, body: "Published by Blog Agent" },
+        data: { parentId: blogBranchId, body: "Published by Blog Agent" },
       }),
     },
   );
   assert.equal(writeRes.status, 200);
+
+  // Rotate the key inline in the modal -> old token stops working, new token works
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await dialog
+    .getByLabel("Confirm password to rotate Blog Agent")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog.getByText(/Copy this API key now/).waitFor();
+  const rotatedToken = await dialog
+    .getByLabel("API key for Blog Agent")
+    .inputValue();
+  assert.notEqual(rotatedToken, firstToken);
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${firstToken}` },
+      })
+    ).status,
+    401,
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${rotatedToken}` },
+      })
+    ).status,
+    200,
+  );
 
   // Close modal, sync Website, inspect item History, and confirm attribution.
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
@@ -92,34 +185,49 @@ test("API keys UI creates a scoped key, attributes agent edits in History, and r
   await p.getByText(/via Blog Agent/).waitFor();
   await click(p, "Close history");
 
-  // Reopen API keys modal, verify key appears with Last used, then revoke it.
-  await click(p, "API keys");
-  await dialog.getByText("Blog Agent", { exact: true }).waitFor();
-  await dialog.getByText(/Last used/).waitFor();
-
-  p.once("dialog", (d) => d.accept());
-  await dialog.getByRole("button", { name: "Revoke", exact: true }).click();
-  await dialog.getByText("No active API keys.").waitFor();
-  await dialog.getByText(/Revoked or expired keys \(1\)/).waitFor();
-
-  // Revoked token is immediately rejected.
-  const afterRevoke = await fetch(`${origin}/api/v1/me`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  assert.equal(afterRevoke.status, 401);
-
-  // Create two more keys and verify Revoke all API keys.
-  for (const keyName of ["Site A", "Site B"]) {
-    await dialog.getByLabel("Key name").fill(keyName);
-    await dialog
-      .getByRole("button", { name: "Create API key", exact: true })
-      .click();
-    await dialog.getByRole("button", { name: "Done", exact: true }).click();
-  }
-  await dialog.getByText("Active keys (2)").waitFor();
-  p.once("dialog", (d) => d.accept());
-  await dialog
-    .getByRole("button", { name: "Revoke all API keys", exact: true })
+  // 3. Open Account & security modal at 390px width, inspect 3 active sessions (fixture client + p + p2),
+  // revoke one session directly, then change password + revoke API keys!
+  await click(p, "Account");
+  const accDialog = p.getByRole("dialog", { name: "Account & security" });
+  await accDialog.getByText("Active sessions (3)").waitFor();
+  await accDialog.getByText("This browser").waitFor();
+  assert.equal(
+    await accDialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    true,
+  );
+  await accDialog
+    .getByRole("button", { name: "Sign out session", exact: true })
+    .first()
     .click();
-  await dialog.getByText("No active API keys.").waitFor();
+  await accDialog.getByText("Active sessions (2)").waitFor();
+
+  const nextPassword = "brand new pass 2027!";
+  await accDialog.getByLabel("Current password").fill(password);
+  await accDialog
+    .getByLabel("New password", { exact: true })
+    .fill(nextPassword);
+  await accDialog.getByLabel("Confirm new password").fill(nextPassword);
+  await accDialog.getByLabel(/Also revoke all active API keys/).check();
+  await accDialog
+    .getByRole("button", { name: "Update password", exact: true })
+    .click();
+  await accDialog.getByText(/Password updated\./).waitFor();
+  await accDialog.getByText(/Revoked 1 active API key\./).waitFor();
+  await accDialog.getByText("Active sessions (1)").waitFor();
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+
+  // Browser 2's session is revoked on next Sync, and the rotated API key is also revoked!
+  await click(p2, "Sync");
+  await p2.getByLabel("Password").waitFor();
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${rotatedToken}` },
+      })
+    ).status,
+    401,
+  );
+  // Current browser p remains signed in and operational!
+  await click(p, "Sync");
+  await load(p);
 });

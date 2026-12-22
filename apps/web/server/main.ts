@@ -22,13 +22,24 @@ try {
   process.exit(1);
 }
 const env = process.env;
-const { secure, host, port, tailscaleHost } = serverConfig(env);
+const {
+  secure,
+  host,
+  port,
+  tailscaleHost,
+  trustProxyHops,
+  registration,
+  signupCode,
+} = serverConfig(env);
 const app = application({
   pool,
   secret: env.SESSION_SECRET ?? "",
   storage: storage(),
   secure,
   tailscaleHost,
+  trustProxyHops,
+  registration,
+  signupCode,
   limit: z.coerce
     .number()
     .int()

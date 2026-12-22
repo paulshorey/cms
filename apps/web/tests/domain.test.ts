@@ -303,12 +303,15 @@ function rawRequest(
   });
 }
 
-test("serverConfig honors HOST and TAILSCALE_DEV_HOST only outside production", () => {
+test("serverConfig honors HOST, TAILSCALE_DEV_HOST, TRUST_PROXY_HOPS and CMS_REGISTRATION", () => {
   assert.deepEqual(serverConfig({}), {
     secure: false,
     host: "0.0.0.0",
     port: 4380,
     tailscaleHost: undefined,
+    trustProxyHops: 1,
+    registration: "open",
+    signupCode: undefined,
   });
   assert.deepEqual(
     serverConfig({
@@ -321,6 +324,9 @@ test("serverConfig honors HOST and TAILSCALE_DEV_HOST only outside production", 
       host: "127.0.0.1",
       port: 5300,
       tailscaleHost: "mac.tailnet.ts.net",
+      trustProxyHops: 1,
+      registration: "open",
+      signupCode: undefined,
     },
   );
   assert.equal(serverConfig({ HOST: "   " }).host, "0.0.0.0");
@@ -329,12 +335,18 @@ test("serverConfig honors HOST and TAILSCALE_DEV_HOST only outside production", 
       NODE_ENV: "production",
       HOST: "127.0.0.1",
       TAILSCALE_DEV_HOST: "mac.tailnet.ts.net",
+      TRUST_PROXY_HOPS: "2",
+      CMS_REGISTRATION: "invite",
+      CMS_SIGNUP_CODE: "secret-invite-code",
     }),
     {
       secure: true,
       host: "0.0.0.0",
       port: 4380,
       tailscaleHost: undefined,
+      trustProxyHops: 2,
+      registration: "invite",
+      signupCode: "secret-invite-code",
     },
   );
   assert.deepEqual(
@@ -342,13 +354,20 @@ test("serverConfig honors HOST and TAILSCALE_DEV_HOST only outside production", 
       RAILWAY_PROJECT_ID: "proj-1",
       HOST: "127.0.0.1",
       TAILSCALE_DEV_HOST: "mac.tailnet.ts.net",
+      CMS_REGISTRATION: "off",
     }),
     {
       secure: true,
       host: "0.0.0.0",
       port: 4380,
       tailscaleHost: undefined,
+      trustProxyHops: 1,
+      registration: "off",
+      signupCode: undefined,
     },
+  );
+  assert.throws(() =>
+    serverConfig({ CMS_REGISTRATION: "invite", CMS_SIGNUP_CODE: "short" }),
   );
 });
 

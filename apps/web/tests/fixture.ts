@@ -10,12 +10,17 @@ import { poolFor, hash } from "../server/config.ts";
 import { storage } from "../server/files.ts";
 import { application } from "../server/app.ts";
 import type { SmsConfig } from "../server/sms.ts";
+import type { RegistrationMode } from "@cms/core/model";
 
 export async function fixture(
   t: TestContext,
   options: {
     secure?: boolean;
     tailscaleHost?: string;
+    trustProxyHops?: number;
+    registration?: RegistrationMode;
+    signupCode?: string;
+    sessionIdleTimeoutMs?: number;
     passwordReset?: {
       readConfig?: () => SmsConfig;
       send?: (message: string, config: SmsConfig) => Promise<void>;
@@ -58,6 +63,10 @@ export async function fixture(
     limit: 1024 * 32,
     secure: options.secure ?? false,
     tailscaleHost: options.tailscaleHost,
+    trustProxyHops: options.trustProxyHops,
+    registration: options.registration,
+    signupCode: options.signupCode,
+    sessionIdleTimeoutMs: options.sessionIdleTimeoutMs,
     passwordReset: options.passwordReset,
   });
   drain = app.locals.transferWorker?.idle;
