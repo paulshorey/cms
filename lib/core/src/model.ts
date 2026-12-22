@@ -43,6 +43,7 @@ export type ApiKeySummary = {
   scope: ApiKeyScope;
   allWorkspaces: boolean;
   workspaces: { id: string; name: string }[];
+  inaccessibleWorkspaces: number;
   rootItemId: string | null;
   rootItemLabel: string | null;
   createdAt: string;

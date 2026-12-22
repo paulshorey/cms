@@ -148,7 +148,7 @@ async function insertVerifiedApiKey(
     );
   }
 
-  return { ...row, workspaces, rootItemLabel };
+  return { ...row, workspaces, inaccessibleWorkspaces: 0, rootItemLabel };
 }
 
 export type ApiKeySessionGuard = {
@@ -371,6 +371,10 @@ export async function rotateApiKey(
   options: {
     expiresAt?: string | null;
     sessionGuard?: ApiKeySessionGuard;
+    expectedScope?: ApiKeyScope;
+    expectedAllWorkspaces?: boolean;
+    expectedWorkspaceIds?: string[];
+    expectedRootItemId?: string | null;
   } = {},
 ): Promise<{ key: ApiKeySummary; token: string; revokedKeyId: string }> {
   if (options.expiresAt !== undefined) validateFutureExpiry(options.expiresAt);
@@ -413,6 +417,30 @@ export async function rotateApiKey(
               [keyId],
             )
           ).rows.map((r) => r.workspace_id);
+
+      if (
+        (options.expectedScope !== undefined &&
+          options.expectedScope !== existing.scope) ||
+        (options.expectedAllWorkspaces !== undefined &&
+          options.expectedAllWorkspaces !== existing.allWorkspaces) ||
+        (options.expectedRootItemId !== undefined &&
+          options.expectedRootItemId !== existing.rootItemId)
+      ) {
+        throw new Fault(409, "scope_changed");
+      }
+      if (options.expectedWorkspaceIds !== undefined) {
+        requireThat(!existing.allWorkspaces, 409, "scope_changed");
+        const expectedSorted = [
+          ...new Set(options.expectedWorkspaceIds),
+        ].sort();
+        const actualSorted = [...workspaceIds].sort();
+        if (
+          expectedSorted.length !== actualSorted.length ||
+          expectedSorted.some((id, i) => id !== actualSorted[i])
+        ) {
+          throw new Fault(409, "scope_changed");
+        }
+      }
 
       let nextExpiresAt: string | null;
       if (options.expiresAt !== undefined) {
@@ -468,7 +496,12 @@ export async function listApiKeys(
     pool,
     async (db) => {
       const rows = (
-        await db.query<Omit<ApiKeySummary, "workspaces" | "rootItemLabel">>(
+        await db.query<
+          Omit<
+            ApiKeySummary,
+            "workspaces" | "inaccessibleWorkspaces" | "rootItemLabel"
+          >
+        >(
           `SELECT k.id, k.name, k.key_prefix "keyPrefix", k.scope, k.all_workspaces "allWorkspaces",
              k.root_item_id "rootItemId", k.created_at "createdAt", k.expires_at "expiresAt",
              k.last_used_at "lastUsedAt", k.last_used_ip "lastUsedIp", k.revoked_at "revokedAt"
@@ -481,22 +514,37 @@ export async function listApiKeys(
       ).rows;
       if (!rows.length) return [];
       const mappings = (
-        await db.query<{ apiKeyId: string; id: string; name: string }>(
-          `SELECT kw.api_key_id "apiKeyId", w.id, w.name
+        await db.query<{
+          apiKeyId: string;
+          id: string | null;
+          name: string | null;
+          accessible: boolean;
+        }>(
+          `SELECT kw.api_key_id "apiKeyId",
+             CASE WHEN (w.owner_id = $1 OR m.role IS NOT NULL) THEN w.id ELSE NULL END AS id,
+             CASE WHEN (w.owner_id = $1 OR m.role IS NOT NULL) THEN w.name ELSE NULL END AS name,
+             (w.owner_id IS NOT NULL AND (w.owner_id = $1 OR m.role IS NOT NULL)) AS accessible
            FROM api_key_workspaces kw
-           JOIN workspaces w ON w.id = kw.workspace_id
+           LEFT JOIN workspaces w ON w.id = kw.workspace_id
            LEFT JOIN workspace_members m ON m.workspace_id = w.id AND m.account_id = $1
            WHERE kw.api_key_id = ANY($2::uuid[])
-             AND (w.owner_id = $1 OR m.role IS NOT NULL)
            ORDER BY w.created_at, w.id`,
           [accountId, rows.map((r) => r.id)],
         )
       ).rows;
       const byKey = new Map<string, { id: string; name: string }[]>();
+      const inaccessibleByKey = new Map<string, number>();
       for (const m of mappings) {
-        const list = byKey.get(m.apiKeyId) ?? [];
-        list.push({ id: m.id, name: m.name });
-        byKey.set(m.apiKeyId, list);
+        if (m.accessible && m.id && m.name) {
+          const list = byKey.get(m.apiKeyId) ?? [];
+          list.push({ id: m.id, name: m.name });
+          byKey.set(m.apiKeyId, list);
+        } else {
+          inaccessibleByKey.set(
+            m.apiKeyId,
+            (inaccessibleByKey.get(m.apiKeyId) ?? 0) + 1,
+          );
+        }
       }
       const rootIds = [
         ...new Set(
@@ -551,6 +599,9 @@ export async function listApiKeys(
       return rows.map((r) => ({
         ...r,
         workspaces: byKey.get(r.id) ?? [],
+        inaccessibleWorkspaces: r.allWorkspaces
+          ? 0
+          : (inaccessibleByKey.get(r.id) ?? 0),
         rootItemLabel: r.rootItemId
           ? (labelByRoot.get(r.rootItemId) ?? null)
           : null,

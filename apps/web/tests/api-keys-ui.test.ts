@@ -3891,3 +3891,424 @@ test("delayed 201 key creation and rotation responses arriving after subtree 401
   await dialog.waitFor({ state: "hidden" });
   assert.equal(discardPrompts, 0);
 });
+
+test("background workspace membership promotions never silently widen a subtree creation grant, and multi-workspace rotation discloses inaccessible mappings and binds confirmation to the reviewed workspace allowlist", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const editor = await client("editor");
+
+  const spaceA = randomUUID(),
+    spaceB = randomUUID(),
+    allowedSubtreeId = randomUUID(),
+    privateSiblingId = randomUUID();
+  await paul.call("/workspaces", { id: spaceA, name: "Publishing Alpha" });
+  await paul.call("/workspaces", { id: spaceB, name: "Confidential Beta" });
+  await paul.call(`/workspaces/${spaceA}/commands/batch`, {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: allowedSubtreeId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Allowed Docs Subtree" },
+      },
+      {
+        op: "create",
+        mutationId: randomUUID(),
+        itemId: privateSiblingId,
+        baseVersion: "0",
+        data: { parentId: null, body: "Restricted Sibling Branch" },
+      },
+    ],
+  });
+
+  // editor starts as editor in Publishing Alpha and viewer-only in Confidential Beta!
+  await paul.call(
+    `/workspaces/${spaceA}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  await paul.call(
+    `/workspaces/${spaceB}/members/${editor.actor}`,
+    { role: "viewer" },
+    200,
+    "PUT",
+  );
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("editor");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  // --- PART 1: Live membership promotion during open key-creation form preserves subtree restriction & requires explicit scope review ---
+  await click(p, "API keys");
+  const dialog = p.getByRole("dialog", { name: "API keys" });
+  await dialog.getByText("No active API keys.").waitFor();
+
+  // 1. Under Read only, select Publishing Alpha AND Confidential Beta (unchecking editor's Personal workspace).
+  const workspacesGroup = dialog.getByRole("group", { name: "Workspaces" });
+  await workspacesGroup.getByLabel(/Personal/).uncheck();
+  await workspacesGroup.getByLabel(/Publishing Alpha/).check();
+  await workspacesGroup.getByLabel(/Confidential Beta/).check();
+
+  // 2. Switch to Read & write -> Confidential Beta is viewer-only, so Publishing Alpha is the single writable workspace!
+  await dialog.getByLabel("Permission").selectOption("write");
+  await dialog.getByLabel("Subtree scope").selectOption(allowedSubtreeId);
+  await dialog.getByLabel("Key name").fill("Scoped Alpha Writer");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByTestId("grant-summary")
+    .filter({
+      hasText: new RegExp(
+        `Read & write access to Publishing Alpha → subtree “Allowed Docs Subtree” \\(${allowedSubtreeId.slice(0, 8)}\\)`,
+      ),
+    })
+    .waitFor();
+
+  // 3. Owner promotes editor to editor in Confidential Beta while modal stays open; trigger focus sync (/me)!
+  await paul.call(
+    `/workspaces/${spaceB}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  const meRefreshed = p.waitForResponse(
+    (res) =>
+      res.url().endsWith("/api/v1/me") &&
+      res.request().method() === "GET" &&
+      res.status() === 200,
+  );
+  await p.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await meRefreshed;
+
+  // Scope review notice appears, password is cleared, Confidential Beta appears UNCHECKED, and Publishing Alpha's subtree stays intact!
+  await dialog.getByTestId("scope-review-notice").waitFor();
+  assert.equal(
+    await dialog.getByLabel("Current password").inputValue(),
+    "",
+    "background membership change must clear populated confirmation password",
+  );
+  assert.equal(
+    await workspacesGroup
+      .getByLabel(/Confidential Beta \(editor\)/)
+      .isChecked(),
+    false,
+    "newly writable workspace must NOT auto-select and widen the reviewed grant",
+  );
+  assert.equal(
+    await workspacesGroup.getByLabel(/Publishing Alpha \(editor\)/).isChecked(),
+    true,
+  );
+  assert.equal(
+    await dialog.getByLabel("Subtree scope").inputValue(),
+    allowedSubtreeId,
+  );
+  await dialog
+    .getByTestId("grant-summary")
+    .filter({
+      hasText: new RegExp(
+        `Read & write access to Publishing Alpha → subtree “Allowed Docs Subtree” \\(${allowedSubtreeId.slice(0, 8)}\\)`,
+      ),
+    })
+    .waitFor();
+
+  // Attempting to submit before completing scope review is blocked!
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog
+    .getByText(/Review and confirm the workspace and subtree scope above/i)
+    .waitFor();
+
+  // Confirm reviewed scope, re-enter password, and verify actual POST /api/v1/api-keys payload + issued key boundaries!
+  let capturedCreateBody: Record<string, unknown> | undefined;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "POST") {
+      capturedCreateBody = JSON.parse(route.request().postData() ?? "{}");
+    }
+    await route.continue();
+  });
+  await dialog
+    .getByRole("button", { name: "Confirm reviewed scope", exact: true })
+    .click();
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  const createdSubtreeToken = await dialog
+    .getByLabel("API key for Scoped Alpha Writer")
+    .inputValue();
+  await p.unroute("**/api/v1/api-keys");
+
+  assert.deepEqual(capturedCreateBody?.workspaceIds, [spaceA]);
+  assert.equal(capturedCreateBody?.rootItemId, allowedSubtreeId);
+  assert.match(createdSubtreeToken, /^cms_s1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+
+  // Issued credential can access ONLY allowedSubtreeId in spaceA, and returns 404 on spaceB!
+  const alphaSnapRes = await fetch(
+    `${origin}/api/v1/workspaces/${spaceA}/snapshot`,
+    {
+      headers: { Authorization: `Bearer ${createdSubtreeToken}` },
+    },
+  );
+  assert.equal(alphaSnapRes.status, 200);
+  const alphaSnap = (await alphaSnapRes.json()) as {
+    items: { id: string }[];
+  };
+  assert.deepEqual(
+    alphaSnap.items.map((i) => i.id),
+    [allowedSubtreeId],
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/workspaces/${spaceB}/snapshot`, {
+        headers: { Authorization: `Bearer ${createdSubtreeToken}` },
+      })
+    ).status,
+    404,
+  );
+
+  p.once("dialog", (d) => void d.accept());
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+
+  // --- PART 2: Multi-workspace rotation across inaccessible workspace, background access restoration, and complete refreshed confirmation ---
+  const activeMulti = (await editor.call(
+    "/api-keys",
+    {
+      name: "Active Multi Pipeline",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [spaceA, spaceB],
+      expiresInDays: 30,
+      currentPassword: password,
+    },
+    201,
+  )) as { key: { id: string }; token: string };
+  const expiredMulti = (await editor.call(
+    "/api-keys",
+    {
+      name: "Expired Multi Pipeline",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [spaceA, spaceB],
+      expiresInDays: 30,
+      currentPassword: password,
+    },
+    201,
+  )) as { key: { id: string }; token: string };
+  await db.query(
+    `UPDATE api_keys
+     SET created_at = now() - interval '31 days',
+         expires_at = now() - interval '1 day'
+     WHERE id = $1`,
+    [expiredMulti.key.id],
+  );
+
+  // Open API keys while BOTH workspaces are accessible, then remove editor from Confidential Beta!
+  await click(p, "API keys");
+  const activeMultiRow = dialog
+    .locator(".key-row")
+    .filter({ hasText: "Active Multi Pipeline" });
+  await activeMultiRow
+    .getByText(/Publishing Alpha, Confidential Beta/)
+    .waitFor();
+
+  await paul.call(
+    `/workspaces/${spaceB}/members/${editor.actor}`,
+    undefined,
+    200,
+    "DELETE",
+  );
+
+  // Scenario 1: One original workspace remains inaccessible -> rotation fails with 409 scope_unavailable WITHOUT revoking original key!
+  await activeMultiRow
+    .getByRole("button", { name: "Rotate", exact: true })
+    .click();
+  await activeMultiRow
+    .getByLabel("Confirm password to rotate Active Multi Pipeline")
+    .fill(password);
+  await activeMultiRow
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /Can’t rotate this API key while its workspace or subtree is archived or inaccessible/i,
+    )
+    .waitFor();
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/workspaces/${spaceA}/snapshot`, {
+        headers: { Authorization: `Bearer ${activeMulti.token}` },
+      })
+    ).status,
+    200,
+    "failed rotation while one workspace is inaccessible must preserve the original active key",
+  );
+
+  // GET /api-keys omits Confidential Beta's name and ID while disclosing `inaccessibleWorkspaces: 1`!
+  const listedWithHidden = (await editor.call("/api-keys")) as {
+    id: string;
+    workspaces: { id: string; name: string }[];
+    inaccessibleWorkspaces: number;
+    revokedAt: string | null;
+  }[];
+  for (const targetId of [activeMulti.key.id, expiredMulti.key.id]) {
+    const entry = listedWithHidden.find((k) => k.id === targetId)!;
+    assert.equal(entry.revokedAt, null);
+    assert.equal(entry.inaccessibleWorkspaces, 1);
+    assert.deepEqual(entry.workspaces, [
+      { id: spaceA, name: "Publishing Alpha" },
+    ]);
+  }
+  assert.doesNotMatch(JSON.stringify(listedWithHidden), /Confidential Beta/);
+  assert.doesNotMatch(JSON.stringify(listedWithHidden), new RegExp(spaceB));
+
+  // Open Revoked or expired keys -> Expired Multi Pipeline explicitly discloses `+ 1 inaccessible workspace` and blocks Confirm rotate!
+  await dialog.locator("summary").click();
+  const expiredMultiRow = dialog
+    .locator(".key-row")
+    .filter({ hasText: "Expired Multi Pipeline" });
+  await expiredMultiRow
+    .getByText(/Publishing Alpha \+ 1 inaccessible workspace/)
+    .waitFor();
+  await expiredMultiRow
+    .getByRole("button", { name: "Rotate", exact: true })
+    .click();
+  await expiredMultiRow
+    .getByTestId("incomplete-rotation-grant")
+    .filter({
+      hasText: /also includes 1 workspace you couldn’t access/,
+    })
+    .waitFor();
+  assert.equal(
+    await expiredMultiRow
+      .getByRole("button", { name: "Confirm rotate", exact: true })
+      .count(),
+    0,
+  );
+
+  // Scenario 2: Access is restored AFTER the incomplete confirmation was rendered ->
+  // stale confirmation cannot issue a replacement with undisclosed access (blocked in UI AND rejected 409 scope_changed on server)!
+  await paul.call(
+    `/workspaces/${spaceB}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  assert.equal(
+    await expiredMultiRow
+      .getByRole("button", { name: "Confirm rotate", exact: true })
+      .count(),
+    0,
+    "restoring membership in background must still require reloading and reviewing the complete grant",
+  );
+  const staleRotateAttempt = await editor.call(
+    `/api-keys/${expiredMulti.key.id}/rotate`,
+    {
+      currentPassword: password,
+      expectedScope: "write",
+      expectedAllWorkspaces: false,
+      expectedWorkspaceIds: [spaceA],
+      expectedRootItemId: null,
+    },
+    409,
+  );
+  assert.equal(staleRotateAttempt.code, "scope_changed");
+  assert.equal(
+    (
+      (await editor.call("/api-keys")) as {
+        id: string;
+        revokedAt: string | null;
+      }[]
+    ).find((k) => k.id === expiredMulti.key.id)?.revokedAt,
+    null,
+    "409 scope_changed must not revoke the existing key",
+  );
+
+  // Scenario 3: Refresh complete grant and explicitly confirm -> rotation succeeds ONCE with exact [spaceA, spaceB] scope!
+  let capturedRotateBody: Record<string, unknown> | undefined;
+  await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    capturedRotateBody = JSON.parse(route.request().postData() ?? "{}");
+    await route.continue();
+  });
+  await expiredMultiRow
+    .getByRole("button", {
+      name: "Reload keys to review grant",
+      exact: true,
+    })
+    .click();
+  await expiredMultiRow
+    .getByTestId("rotation-grant-summary")
+    .filter({
+      hasText:
+        /Reactivating with: Read & write access to Publishing Alpha, Confidential Beta · renewed for ~30 days/,
+    })
+    .waitFor();
+  await expiredMultiRow
+    .getByLabel("Confirm password to rotate Expired Multi Pipeline")
+    .fill(password);
+  await expiredMultiRow
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+
+  const renewedToken = await dialog
+    .getByLabel("API key for Expired Multi Pipeline")
+    .inputValue();
+  await p.unroute("**/api/v1/api-keys/*/rotate");
+
+  assert.deepEqual(
+    ((capturedRotateBody?.expectedWorkspaceIds as string[]) ?? []).sort(),
+    [spaceA, spaceB].sort(),
+  );
+  assert.match(renewedToken, /^cms_k1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+
+  // Retrying rotation on the already-rotated key returns 409 key_already_revoked, and renewedToken accesses spaceA & spaceB ONLY!
+  const secondRotate = await editor.call(
+    `/api-keys/${expiredMulti.key.id}/rotate`,
+    { currentPassword: password },
+    409,
+  );
+  assert.equal(secondRotate.code, "key_already_revoked");
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/workspaces/${spaceA}/snapshot`, {
+        headers: { Authorization: `Bearer ${renewedToken}` },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/workspaces/${spaceB}/snapshot`, {
+        headers: { Authorization: `Bearer ${renewedToken}` },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/workspaces/${editor.w}/snapshot`, {
+        headers: { Authorization: `Bearer ${renewedToken}` },
+      })
+    ).status,
+    404,
+  );
+});

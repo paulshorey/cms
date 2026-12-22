@@ -1202,10 +1202,21 @@ export function application({
 
   api.post("/api-keys/:keyId/rotate", async (req, res) => {
     requireSession(res);
-    const { currentPassword, expiresInDays } = z
+    const {
+      currentPassword,
+      expiresInDays,
+      expectedScope,
+      expectedAllWorkspaces,
+      expectedWorkspaceIds,
+      expectedRootItemId,
+    } = z
       .strictObject({
         currentPassword: z.string().max(1024),
         expiresInDays: z.number().int().min(1).max(3650).nullable().optional(),
+        expectedScope: apiKeyScopeSchema.optional(),
+        expectedAllWorkspaces: z.boolean().optional(),
+        expectedWorkspaceIds: z.array(uuid).max(100).optional(),
+        expectedRootItemId: uuid.nullable().optional(),
       })
       .parse(req.body);
     const guard = sessionGuardFor(req, res);
@@ -1226,7 +1237,14 @@ export function application({
       pool,
       res.locals.actor,
       String(req.params.keyId),
-      { expiresAt, sessionGuard: guard },
+      {
+        expiresAt,
+        sessionGuard: guard,
+        expectedScope,
+        expectedAllWorkspaces,
+        expectedWorkspaceIds,
+        expectedRootItemId,
+      },
     );
     res.status(201).json(rotated);
   });

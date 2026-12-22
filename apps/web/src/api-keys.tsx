@@ -83,18 +83,33 @@ function formatSubtreeTarget(key: ApiKeySummary) {
 }
 
 function formatKeyWorkspaceTarget(key: ApiKeySummary) {
-  return key.allWorkspaces
-    ? "All workspaces"
-    : key.workspaces.map((w) => w.name).join(", ") ||
-        "No accessible workspaces";
+  if (key.allWorkspaces) return "All workspaces";
+  const hidden = key.inaccessibleWorkspaces ?? 0;
+  const hiddenSuffix =
+    hidden > 0
+      ? `${hidden} inaccessible workspace${hidden === 1 ? "" : "s"}`
+      : "";
+  const visible = key.workspaces.map((w) => w.name).join(", ");
+  if (visible && hiddenSuffix) return `${visible} + ${hiddenSuffix}`;
+  if (hiddenSuffix) return hiddenSuffix;
+  return visible || "No accessible workspaces";
 }
 
 function formatRotationGrantSummary(key: ApiKeySummary) {
   const permission = key.scope === "write" ? "Read & write" : "Read-only";
+  const hidden = key.allWorkspaces ? 0 : (key.inaccessibleWorkspaces ?? 0);
+  const hiddenSuffix =
+    hidden > 0
+      ? `${hidden} inaccessible workspace${hidden === 1 ? "" : "s"}`
+      : "";
+  const visible = key.workspaces.map((w) => w.name).join(", ");
+  const workspaceSummary =
+    visible && hiddenSuffix
+      ? `${visible} + ${hiddenSuffix}`
+      : hiddenSuffix || visible || "no currently accessible workspaces";
   const target = key.allWorkspaces
     ? "all workspaces in this account (including any workspaces added since this key was issued)"
-    : (key.workspaces.map((w) => w.name).join(", ") ||
-        "no currently accessible workspaces") +
+    : workspaceSummary +
       (key.rootItemId ? ` → subtree ${formatSubtreeTarget(key)}` : "");
   let renewal = "no expiration";
   if (key.expiresAt) {
@@ -109,6 +124,13 @@ function formatRotationGrantSummary(key: ApiKeySummary) {
   return `${permission} access to ${target} · ${renewal}.`;
 }
 
+function workspaceMembershipSignature(workspaces: Identity["workspaces"]) {
+  return workspaces
+    .map((w) => `${w.id}:${w.role}`)
+    .sort()
+    .join(",");
+}
+
 function keyError(error: unknown) {
   if (error instanceof HttpError) {
     if (error.code === "invalid_current_password")
@@ -120,6 +142,8 @@ function keyError(error: unknown) {
       return "This tab’s account changed. Reload and try again.";
     if (error.code === "scope_unavailable")
       return "Can’t rotate this API key while its workspace or subtree is archived or inaccessible. The existing key was not revoked—restore access or unarchive the subtree first, or revoke the key if it’s no longer needed.";
+    if (error.code === "scope_changed")
+      return "This key’s accessible workspaces changed since keys were loaded. Review the updated replacement grant below and confirm your password again to rotate.";
     if (error.code === "unavailable")
       return "That API key, workspace, or subtree item is no longer available.";
     if (error.code === "api_key_limit")
@@ -166,6 +190,8 @@ export function ApiKeysModal({
   const [subtreeNonce, setSubtreeNonce] = useState(0);
   const [confirmFullOnSubtreeError, setConfirmFullOnSubtreeError] =
     useState(false);
+  const [pendingScopeReview, setPendingScopeReview] = useState(false);
+  const prevWorkspacesRef = useRef<Identity["workspaces"]>(me.workspaces);
   const [expiresInDays, setExpiresInDays] = useState("90");
   const [currentPassword, setCurrentPassword] = useState("");
   const [rotatingId, setRotatingId] = useState<string>();
@@ -207,6 +233,7 @@ export function ApiKeysModal({
     setSubtreeOptions([]);
     setSubtreeState("idle");
     setConfirmFullOnSubtreeError(false);
+    setPendingScopeReview(false);
     setSessionLost(err.status === 401);
     setAccountChanged(err.code === "wrong_account");
     if (updateError) setError(keyError(err));
@@ -306,11 +333,70 @@ export function ApiKeysModal({
   useEffect(() => {
     authGenRef.current += 1;
     authLostRef.current = false;
+    prevWorkspacesRef.current = me.workspaces;
+    setPendingScopeReview(false);
     setSessionLost(false);
     setAccountChanged(false);
     clearCreatedBanner();
     void refresh();
   }, [me.accountId]);
+
+  useEffect(() => {
+    const prevWorkspaces = prevWorkspacesRef.current;
+    const nextWorkspaces = me.workspaces;
+    if (
+      workspaceMembershipSignature(prevWorkspaces) ===
+      workspaceMembershipSignature(nextWorkspaces)
+    ) {
+      prevWorkspacesRef.current = nextWorkspaces;
+      return;
+    }
+    prevWorkspacesRef.current = nextWorkspaces;
+    const isEligible = (w: Identity["workspaces"][number]) =>
+      scope === "read" || w.role !== "viewer";
+    const prevEligible = new Set(
+      prevWorkspaces.filter(isEligible).map((w) => w.id),
+    );
+    const nextEligible = new Set(
+      nextWorkspaces.filter(isEligible).map((w) => w.id),
+    );
+    const prevRoleById = new Map(prevWorkspaces.map((w) => [w.id, w.role]));
+    const nextRoleById = new Map(nextWorkspaces.map((w) => [w.id, w.role]));
+
+    // Never silently expand `selected` with a workspace that was previously
+    // ineligible when checked under another permission level, and never drop
+    // an existing single-workspace subtree restriction due to background sync.
+    const prevReviewedSelected = selected.filter((id) => prevEligible.has(id));
+    const stabilizedSelected = prevReviewedSelected.filter((id) =>
+      nextEligible.has(id),
+    );
+    const selectedEligibilityChanged = selected.some(
+      (id) => prevEligible.has(id) !== nextEligible.has(id),
+    );
+    const reviewedRoleChanged = prevReviewedSelected.some(
+      (id) => prevRoleById.get(id) !== nextRoleById.get(id),
+    );
+    const eligibleSetChanged =
+      prevEligible.size !== nextEligible.size ||
+      [...prevEligible].some((id) => !nextEligible.has(id));
+
+    if (
+      stabilizedSelected.length !== selected.length ||
+      stabilizedSelected.some((id, i) => id !== selected[i])
+    ) {
+      setSelected(stabilizedSelected);
+    }
+
+    if (
+      allWorkspaces ||
+      selectedEligibilityChanged ||
+      reviewedRoleChanged ||
+      (currentPassword !== "" && eligibleSetChanged)
+    ) {
+      setCurrentPassword("");
+      setPendingScopeReview(true);
+    }
+  }, [me.workspaces, scope, selected, allWorkspaces, currentPassword]);
 
   const eligibleWorkspaces = me.workspaces.filter(
     (w) => scope === "read" || w.role !== "viewer",
@@ -337,6 +423,7 @@ export function ApiKeysModal({
 
   function setWorkspaceRoot(workspaceId: string, nextRootId: string) {
     setCurrentPassword("");
+    setPendingScopeReview(false);
     setRootByWorkspace((prev) => {
       if (!nextRootId) {
         if (!(workspaceId in prev)) return prev;
@@ -384,6 +471,7 @@ export function ApiKeysModal({
 
   function toggleWorkspace(id: string) {
     setCurrentPassword("");
+    setPendingScopeReview(false);
     setSelected((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
     );
@@ -423,6 +511,12 @@ export function ApiKeysModal({
     if (missingSelectedSubtree) {
       setError(
         "The previously selected subtree is no longer available. Choose another subtree or select Entire workspace.",
+      );
+      return;
+    }
+    if (pendingScopeReview) {
+      setError(
+        "Your workspace permissions changed while configuring this key. Review and confirm the workspace and subtree scope above before creating an API key.",
       );
       return;
     }
@@ -476,6 +570,7 @@ export function ApiKeysModal({
         });
       }
       setConfirmFullOnSubtreeError(false);
+      setPendingScopeReview(false);
       keyList.setItems((prev) => [
         result.key,
         ...(prev ?? []).filter((k) => k.id !== result.key.id),
@@ -528,6 +623,13 @@ export function ApiKeysModal({
   async function rotate(event: FormEvent<HTMLFormElement>, key: ApiKeySummary) {
     event.preventDefault();
     if (busy) return;
+    if (!key.allWorkspaces && (key.inaccessibleWorkspaces ?? 0) > 0) {
+      setRotatePassword("");
+      setError(
+        "Can’t rotate this API key until all of its authorized workspaces are accessible. Restore workspace access and click Reload keys to review the complete replacement grant.",
+      );
+      return;
+    }
     if (!rotatePassword) {
       setError("Confirm your current password to rotate this API key.");
       return;
@@ -546,7 +648,15 @@ export function ApiKeysModal({
       const result = await request<CreatedKey & { revokedKeyId: string }>(
         `/api-keys/${key.id}/rotate`,
         me.accountId,
-        { currentPassword: submittedPassword },
+        {
+          currentPassword: submittedPassword,
+          expectedScope: key.scope,
+          expectedAllWorkspaces: key.allWorkspaces,
+          ...(key.allWorkspaces
+            ? {}
+            : { expectedWorkspaceIds: key.workspaces.map((w) => w.id) }),
+          expectedRootItemId: key.rootItemId,
+        },
       );
       if (authGen !== authGenRef.current || authLostRef.current) {
         clearCreatedBanner();
@@ -587,6 +697,7 @@ export function ApiKeysModal({
     } catch (e) {
       const confirmedKeyRevoked =
         e instanceof HttpError && e.code === "key_already_revoked";
+      const scopeChanged = e instanceof HttpError && e.code === "scope_changed";
       const scopeOrTargetUnavailable =
         e instanceof HttpError &&
         (e.code === "scope_unavailable" || e.code === "unavailable");
@@ -616,7 +727,7 @@ export function ApiKeysModal({
           setRotatingId((prev) => (prev === key.id ? undefined : prev));
         }
         await handleDefiniteKeyReject(e);
-        if (scopeOrTargetUnavailable && keys !== undefined) {
+        if ((scopeOrTargetUnavailable || scopeChanged) && keys !== undefined) {
           await refresh(false);
         }
       } else {
@@ -868,38 +979,75 @@ export function ApiKeysModal({
     const expired = Boolean(
       key.expiresAt && Date.parse(key.expiresAt) <= Date.now(),
     );
+    const hiddenCount = key.allWorkspaces
+      ? 0
+      : (key.inaccessibleWorkspaces ?? 0);
     return (
       <form onSubmit={(e) => void rotate(e, key)}>
         <p className="field-hint" data-testid="rotation-grant-summary">
           {expired ? "Reactivating with: " : "Replacement grant: "}
           <strong>{formatRotationGrantSummary(key)}</strong>
         </p>
-        <label>
-          Confirm password to rotate {key.name}
-          <input
-            type="password"
-            autoComplete="current-password"
-            maxLength={1024}
-            required
-            value={rotatePassword}
-            onChange={(e) => setRotatePassword(e.target.value)}
-          />
-        </label>
-        <div className="actions">
-          <button className="primary" disabled={busy}>
-            Confirm rotate
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => {
-              setRotatingId(undefined);
-              setRotatePassword("");
-            }}
-          >
-            Cancel
-          </button>
-        </div>
+        {hiddenCount > 0 ? (
+          <>
+            <p
+              className="note"
+              role="alert"
+              data-testid="incomplete-rotation-grant"
+            >
+              {`This key also includes ${hiddenCount} workspace${hiddenCount === 1 ? "" : "s"} you couldn’t access when keys were loaded. Restore workspace access and reload keys to review the complete grant before rotating, or revoke this key and create a narrower replacement.`}
+            </p>
+            <div className="actions">
+              <button
+                type="button"
+                className="primary"
+                disabled={busy || reloading}
+                onClick={() => void reloadKeys()}
+              >
+                Reload keys to review grant
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setRotatingId(undefined);
+                  setRotatePassword("");
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <label>
+              Confirm password to rotate {key.name}
+              <input
+                type="password"
+                autoComplete="current-password"
+                maxLength={1024}
+                required
+                value={rotatePassword}
+                onChange={(e) => setRotatePassword(e.target.value)}
+              />
+            </label>
+            <div className="actions">
+              <button className="primary" disabled={busy}>
+                Confirm rotate
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setRotatingId(undefined);
+                  setRotatePassword("");
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </>
+        )}
       </form>
     );
   }
@@ -1007,6 +1155,7 @@ export function ApiKeysModal({
               value={scope}
               onChange={(e) => {
                 setCurrentPassword("");
+                setPendingScopeReview(false);
                 setScope(e.target.value as ApiKeyScope);
               }}
             >
@@ -1023,6 +1172,7 @@ export function ApiKeysModal({
               checked={allWorkspaces}
               onChange={(e) => {
                 setCurrentPassword("");
+                setPendingScopeReview(false);
                 setAllWorkspaces(e.target.checked);
               }}
             />
@@ -1114,6 +1264,7 @@ export function ApiKeysModal({
                       checked={confirmFullOnSubtreeError}
                       onChange={(e) => {
                         setCurrentPassword("");
+                        setPendingScopeReview(false);
                         setConfirmFullOnSubtreeError(e.target.checked);
                       }}
                     />
@@ -1154,6 +1305,30 @@ export function ApiKeysModal({
           <small className="field-hint">
             Confirm your account password to create an API key.
           </small>
+          {pendingScopeReview && (
+            <div
+              className="subtree-error"
+              role="alert"
+              data-testid="scope-review-notice"
+            >
+              <small>
+                Your workspace permissions changed while configuring this key.
+                Review the selected workspaces and subtree scope below, or
+                adjust your selection before continuing.
+              </small>
+              <div className="actions">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingScopeReview(false);
+                    setError("");
+                  }}
+                >
+                  Confirm reviewed scope
+                </button>
+              </div>
+            </div>
+          )}
           <p className="field-hint" data-testid="grant-summary">
             Effective grant:{" "}
             <strong>{scope === "write" ? "Read & write" : "Read-only"}</strong>{" "}
