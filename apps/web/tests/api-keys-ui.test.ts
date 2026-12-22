@@ -318,6 +318,13 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
     )
     .waitFor();
   assert.equal(
+    await dialog
+      .getByLabel("Confirm password to rotate Blog Agent")
+      .inputValue(),
+    "",
+    "interrupted rotation + failed refresh must consume rotatePassword so an unattended tab cannot replay it",
+  );
+  assert.equal(
     await dialog.getByText(/Copy this API key now/).count(),
     0,
     "revoked token banner must be cleared when rotation outcome is ambiguous",
@@ -458,4 +465,284 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   // Current browser p remains signed in and operational!
   await click(p, "Sync");
   await load(p);
+});
+
+test("API keys & Account UI preserve freshly minted plaintext tokens against out-of-order reloads and consume confirmation passwords on every submission", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const other = await client("other");
+  const w = other.w;
+  const subBranchId = randomUUID();
+  await other.call(`${other.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: subBranchId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Scoped Branch" },
+  });
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("other");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  // --- 1. Hold initial GET /api-keys after fetching pre-creation [], complete creation + post-creation refresh, then release initial GET ---
+  let releaseInitialGet!: () => void;
+  let markInitialGetFetched!: () => void;
+  const initialGetFetched = new Promise<void>((r) => {
+    markInitialGetFetched = r;
+  });
+  const initialGetGate = new Promise<void>((r) => {
+    releaseInitialGet = r;
+  });
+  let getCount = 0;
+
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    getCount += 1;
+    if (getCount === 1) {
+      const preCreationRes = await route.fetch();
+      assert.deepEqual(await preCreationRes.json(), []);
+      markInitialGetFetched();
+      await initialGetGate;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: "[]",
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await click(p, "API keys");
+  const dialog = p.getByRole("dialog", { name: "API keys" });
+  await initialGetFetched;
+
+  await dialog.getByLabel("Key name").fill("First OutOfOrder Key");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByText(/Copy this API key now/).waitFor();
+  const token1 = await dialog
+    .getByLabel("API key for First OutOfOrder Key")
+    .inputValue();
+  assert.match(token1, /^cms_k1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+
+  // Release delayed initial GET ([]) AFTER creation and post-creation GET have completed!
+  releaseInitialGet();
+  // Give the fulfilled initial response a full browser round-trip via an independent fetch + tick.
+  await p.evaluate(() => new Promise((r) => setTimeout(r, 60)));
+  assert.equal(
+    await dialog.getByLabel("API key for First OutOfOrder Key").inputValue(),
+    token1,
+    "delayed initial GET /api-keys must not discard a freshly minted plaintext token",
+  );
+  await dialog.getByText("First OutOfOrder Key", { exact: true }).waitFor();
+
+  // --- 2. Hold manual Reload keys GET after fetching [key1], create Second Key + post-creation refresh, then release manual reload ---
+  await p.unroute("**/api/v1/api-keys");
+  let releaseManualReload!: () => void;
+  let markManualReloadFetched!: () => void;
+  const manualReloadFetched = new Promise<void>((r) => {
+    markManualReloadFetched = r;
+  });
+  const manualReloadGate = new Promise<void>((r) => {
+    releaseManualReload = r;
+  });
+  let interceptNextGet = true;
+
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (interceptNextGet && route.request().method() === "GET") {
+      interceptNextGet = false;
+      const staleRes = await route.fetch();
+      const staleBody = await staleRes.text();
+      markManualReloadFetched();
+      await manualReloadGate;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: staleBody,
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await manualReloadFetched;
+
+  await dialog.getByLabel("Key name").fill("Second OutOfOrder Key");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByLabel("API key for Second OutOfOrder Key").waitFor();
+  const token2 = await dialog
+    .getByLabel("API key for Second OutOfOrder Key")
+    .inputValue();
+  assert.match(token2, /^cms_k1_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+
+  releaseManualReload();
+  await p.evaluate(() => new Promise((r) => setTimeout(r, 60)));
+  assert.equal(
+    await dialog.getByLabel("API key for Second OutOfOrder Key").inputValue(),
+    token2,
+    "stale manual Reload keys response must not overwrite newer key list or plaintext token",
+  );
+  await dialog.getByText("Second OutOfOrder Key", { exact: true }).waitFor();
+  await p.unroute("**/api/v1/api-keys");
+
+  // --- 3. Confirmation password consumption on unavailable subtree (404) & api_key_limit (422) & already-revoked rotation (409) ---
+  await dialog.getByLabel("Subtree scope").selectOption(subBranchId);
+  // Archive subBranchId on the server so creation fails 404 unavailable AFTER valid password submission!
+  await other.call(`${other.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: subBranchId,
+    baseVersion: "1",
+    data: { archived: true },
+  });
+  await dialog.getByLabel("Key name").fill("Archived Subtree Attempt");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByText(/no longer available/i).waitFor();
+  assert.equal(
+    await dialog.getByLabel("Current password").inputValue(),
+    "",
+    "unavailable subtree failure must consume currentPassword",
+  );
+  // Submitting again without re-entering password is blocked by the empty required password input (no POST sent)!
+  await dialog.getByLabel("Subtree scope").selectOption("");
+  assert.equal(
+    await dialog
+      .getByLabel("Current password")
+      .evaluate((el: HTMLInputElement) => el.validity.valueMissing),
+    true,
+  );
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  assert.equal((await other.call("/api-keys")).length, 2);
+
+  // Fill remaining 23 active keys via API to hit MAX_ACTIVE_API_KEYS (25), then verify 422 api_key_limit consumes currentPassword!
+  for (let i = 0; i < 23; i++) {
+    await other.call(
+      "/api-keys",
+      {
+        name: `Cap Filler ${i}`,
+        scope: "read",
+        allWorkspaces: true,
+        currentPassword: password,
+      },
+      201,
+    );
+  }
+  await dialog.getByLabel("Key name").fill("Over Limit Attempt");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog.getByText(/at most 25 active API keys/i).waitFor();
+  assert.equal(
+    await dialog.getByLabel("Current password").inputValue(),
+    "",
+    "api_key_limit rejection must consume currentPassword so an unattended tab cannot revoke a key and replay the password",
+  );
+
+  // Revoke cap fillers except Second OutOfOrder Key, trigger 409 key_already_revoked on Second OutOfOrder Key,
+  // and verify rotating the active replacement requires entering the password fresh!
+  const allOtherKeys = (await other.call("/api-keys")) as {
+    id: string;
+    name: string;
+    revokedAt: string | null;
+  }[];
+  for (const k of allOtherKeys) {
+    if (!k.revokedAt && k.name !== "Second OutOfOrder Key") {
+      await other.call(`/api-keys/${k.id}`, undefined, 200, "DELETE");
+    }
+  }
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog.getByText("Revoked or expired keys (24)").waitFor();
+
+  const secondKeyId = allOtherKeys.find(
+    (k) => k.name === "Second OutOfOrder Key" && !k.revokedAt,
+  )!.id;
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  // Rotate secondKeyId on server behind this tab's back so Confirm rotate receives 409 key_already_revoked + reloads replacement!
+  await other.call(
+    `/api-keys/${secondKeyId}/rotate`,
+    { currentPassword: password },
+    201,
+  );
+  await dialog
+    .getByLabel("Confirm password to rotate Second OutOfOrder Key")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog.getByText(/already rotated or revoked/i).waitFor();
+
+  // Replacement row is now loaded; opening Rotate on it starts with an empty password field and succeeds once re-entered!
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  assert.equal(
+    await dialog
+      .getByLabel("Confirm password to rotate Second OutOfOrder Key")
+      .inputValue(),
+    "",
+  );
+  await dialog
+    .getByLabel("Confirm password to rotate Second OutOfOrder Key")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog.getByText(/Copy this API key now/).waitFor();
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+
+  // --- 4. Account password form also consumes passwords immediately on failed submission ---
+  await click(p, "Account");
+  const accDialog = p.getByRole("dialog", { name: "Account & security" });
+  await accDialog.getByLabel("Current password").fill("wrong-current-pass");
+  await accDialog
+    .getByLabel("New password", { exact: true })
+    .fill("valid new pass 2027");
+  await accDialog
+    .getByLabel("Confirm new password")
+    .fill("valid new pass 2027");
+  await accDialog
+    .getByRole("button", { name: "Update password", exact: true })
+    .click();
+  await accDialog.getByText("Enter your current password correctly.").waitFor();
+  assert.equal(await accDialog.getByLabel("Current password").inputValue(), "");
+  assert.equal(
+    await accDialog.getByLabel("New password", { exact: true }).inputValue(),
+    "",
+  );
+  assert.equal(
+    await accDialog.getByLabel("Confirm new password").inputValue(),
+    "",
+  );
 });

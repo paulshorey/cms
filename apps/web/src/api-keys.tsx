@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   label,
   type ApiKeyScope,
@@ -109,11 +109,22 @@ export function ApiKeysModal({
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [error, setError] = useState("");
+  const refreshGen = useRef(0);
+
+  useEffect(
+    () => () => {
+      refreshGen.current += 1;
+    },
+    [],
+  );
 
   async function refresh(clearError = true): Promise<boolean> {
+    const gen = ++refreshGen.current;
     try {
       const loaded = await request<ApiKeySummary[]>("/api-keys", me.accountId);
+      if (gen !== refreshGen.current) return false;
       setKeys(loaded);
       setCreated((prev) =>
         prev && loaded.some((k) => k.id === prev.key.id && isKeyActive(k))
@@ -128,6 +139,7 @@ export function ApiKeysModal({
       if (clearError) setError("");
       return true;
     } catch {
+      if (gen !== refreshGen.current) return false;
       if (clearError)
         setError(
           "Couldn’t load API keys. Check your connection and try again.",
@@ -137,12 +149,12 @@ export function ApiKeysModal({
   }
 
   async function reloadKeys() {
-    if (busy) return;
-    setBusy(true);
+    if (busy || reloading) return;
+    setReloading(true);
     try {
       await refresh(true);
     } finally {
-      setBusy(false);
+      setReloading(false);
     }
   }
 
@@ -233,6 +245,10 @@ export function ApiKeysModal({
       setError("Confirm your current password to create an API key.");
       return;
     }
+    const submittedPassword = currentPassword;
+    setCurrentPassword("");
+    refreshGen.current += 1;
+    setReloading(false);
     setBusy(true);
     setError("");
     try {
@@ -246,7 +262,7 @@ export function ApiKeysModal({
             ? rootItemId
             : null,
         expiresInDays: expiresInDays ? Number(expiresInDays) : null,
-        currentPassword,
+        currentPassword: submittedPassword,
       });
       setCreated(result);
       setCopied(false);
@@ -254,10 +270,19 @@ export function ApiKeysModal({
       setName("");
       setRootItemId("");
       setConfirmFullOnSubtreeError(false);
-      setCurrentPassword("");
       await refresh();
     } catch (e) {
-      setError(keyError(e));
+      const definitePreCommitReject = e instanceof HttpError && e.status < 500;
+      if (definitePreCommitReject) {
+        setError(keyError(e));
+      } else {
+        const refreshed = await refresh(false);
+        setError(
+          refreshed
+            ? "The key-creation response was interrupted, so Active keys were reloaded. If the new key appeared below, rotate it to get a fresh token or revoke it before creating another."
+            : "The key-creation response was interrupted and active keys couldn’t be reloaded. Once your connection returns, click Reload keys—if the new key was created, rotate or revoke it before trying again.",
+        );
+      }
     } finally {
       setBusy(false);
     }
@@ -270,19 +295,22 @@ export function ApiKeysModal({
       setError("Confirm your current password to rotate this API key.");
       return;
     }
+    const submittedPassword = rotatePassword;
+    setRotatePassword("");
+    refreshGen.current += 1;
+    setReloading(false);
     setBusy(true);
     setError("");
     try {
       const result = await request<CreatedKey & { revokedKeyId: string }>(
         `/api-keys/${key.id}/rotate`,
         me.accountId,
-        { currentPassword: rotatePassword },
+        { currentPassword: submittedPassword },
       );
       setCreated({ key: result.key, token: result.token });
       setCopied(false);
       setCopyError(false);
       setRotatingId(undefined);
-      setRotatePassword("");
       await refresh();
     } catch (e) {
       const confirmedKeyRevoked =
@@ -302,7 +330,6 @@ export function ApiKeysModal({
       }
       if (confirmedKeyRevoked) {
         setRotatingId((prev) => (prev === key.id ? undefined : prev));
-        setRotatePassword("");
         setKeys((prev) =>
           prev?.map((k) =>
             k.id === key.id && !k.revokedAt
@@ -326,7 +353,6 @@ export function ApiKeysModal({
               : " Couldn’t reload the key list—click Reload keys once your connection returns."),
         );
       } else if (refreshed) {
-        setRotatePassword("");
         setError(
           "The rotation response was interrupted, so Active keys were reloaded. If the previous key moved to Revoked and a replacement key appeared below, rotate that replacement key to get a fresh token.",
         );
@@ -348,6 +374,10 @@ export function ApiKeysModal({
       )
     )
       return;
+    setCurrentPassword("");
+    setRotatePassword("");
+    refreshGen.current += 1;
+    setReloading(false);
     setBusy(true);
     setError("");
     try {
@@ -379,6 +409,10 @@ export function ApiKeysModal({
       )
     )
       return;
+    setCurrentPassword("");
+    setRotatePassword("");
+    refreshGen.current += 1;
+    setReloading(false);
     setBusy(true);
     setError("");
     try {
@@ -603,7 +637,11 @@ export function ApiKeysModal({
 
       <div className="line">
         <h2>Active keys ({activeKeys.length})</h2>
-        <button type="button" disabled={busy} onClick={() => void reloadKeys()}>
+        <button
+          type="button"
+          disabled={busy || reloading}
+          onClick={() => void reloadKeys()}
+        >
           Reload keys
         </button>
         {activeKeys.length > 0 && (
@@ -686,6 +724,7 @@ export function ApiKeysModal({
                   disabled={busy}
                   onClick={() => {
                     setError("");
+                    setCurrentPassword("");
                     setRotatingId(key.id);
                     setRotatePassword("");
                   }}

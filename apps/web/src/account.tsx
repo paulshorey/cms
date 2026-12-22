@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { ApiKeySummary, Identity, SessionSummary } from "@cms/core/model";
 import { Modal } from "./guest-panel";
 import { isKeyActive } from "./api-keys";
@@ -70,16 +70,27 @@ export function AccountModal({
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+  const refreshGen = useRef(0);
+
+  useEffect(
+    () => () => {
+      refreshGen.current += 1;
+    },
+    [],
+  );
 
   async function refresh() {
+    const gen = ++refreshGen.current;
     try {
       const [loadedSessions, loadedKeys] = await Promise.all([
         request<SessionSummary[]>("/sessions", me.accountId),
         request<ApiKeySummary[]>("/api-keys", me.accountId),
       ]);
+      if (gen !== refreshGen.current) return;
       setSessions(loadedSessions);
       setActiveKeyCount(loadedKeys.filter(isKeyActive).length);
     } catch {
+      if (gen !== refreshGen.current) return;
       setError(
         "Couldn’t load active sessions. Check your connection and try again.",
       );
@@ -109,6 +120,12 @@ export function AccountModal({
       setError("The new passwords must match.");
       return;
     }
+    const submittedCurrent = currentPassword;
+    const submittedNew = newPassword;
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmPassword("");
+    refreshGen.current += 1;
     setBusy(true);
     setError("");
     setStatus("");
@@ -118,13 +135,10 @@ export function AccountModal({
         revokedSessions: number;
         revokedApiKeys: number;
       }>("/account/password", me.accountId, {
-        currentPassword,
-        newPassword,
+        currentPassword: submittedCurrent,
+        newPassword: submittedNew,
         revokeApiKeys,
       });
-      setCurrentPassword("");
-      setNewPassword("");
-      setConfirmPassword("");
       setRevokeApiKeys(false);
       const parts = [
         "Password updated.",
@@ -148,6 +162,7 @@ export function AccountModal({
 
   async function revokeOne(session: SessionSummary) {
     if (busy) return;
+    refreshGen.current += 1;
     setBusy(true);
     setError("");
     setStatus("");
@@ -176,6 +191,7 @@ export function AccountModal({
       )
     )
       return;
+    refreshGen.current += 1;
     setBusy(true);
     setError("");
     setStatus("");
