@@ -1,6 +1,10 @@
 import type pg from "pg";
 import { randomUUID } from "node:crypto";
 import { access, requireThat, transaction, type DB } from "./db.ts";
+import {
+  assertLiveWriteCredential,
+  type WriteCredentialGuard,
+} from "./api-keys.ts";
 import { active, itemColumns } from "./read.ts";
 import {
   between,
@@ -346,7 +350,12 @@ type Confirmation = {
   acceptShared: boolean;
   anotherCopy: boolean;
 };
-export function commitBatch(pool: pg.Pool, key: JobKey, confirm: Confirmation) {
+export function commitBatch(
+  pool: pg.Pool,
+  key: JobKey,
+  confirm: Confirmation,
+  credentialGuard?: WriteCredentialGuard,
+) {
   return transaction(pool, async (db) => {
     const { actor, id } = key,
       { planId, operation } = confirm;
@@ -364,9 +373,16 @@ export function commitBatch(pool: pg.Pool, key: JobKey, confirm: Confirmation) {
     const w = prior?.workspace_id ?? initial?.destination.workspace;
     requireThat(w, 409, "review_again");
     // Existing workspace first, job second. New workspaces only become visible upon commit.
-    await db.query("SELECT id FROM workspaces WHERE id=$1 FOR NO KEY UPDATE", [
-      w,
-    ]);
+    const lockedWorkspace = await db.query(
+      "SELECT id FROM workspaces WHERE id=$1 FOR NO KEY UPDATE",
+      [w],
+    );
+    if (!lockedWorkspace.rowCount) {
+      await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+        actor + before.digest,
+      ]);
+    }
+    await assertLiveWriteCredential(db, actor, undefined, credentialGuard);
     const job = await getJob(db, key, true);
     const receipt = await old();
     if (receipt) {
@@ -453,7 +469,12 @@ export function commitBatch(pool: pg.Pool, key: JobKey, confirm: Confirmation) {
   });
 }
 // Conservative undo. Even unrelated subsequent workspace writes require manual review.
-export async function archiveCopy(db: DB, key: JobKey, operation: string) {
+export async function archiveCopy(
+  db: DB,
+  key: JobKey,
+  operation: string,
+  credentialGuard?: WriteCredentialGuard,
+) {
   const { actor, id } = key;
   const row = (
     await db.query(
@@ -464,6 +485,7 @@ export async function archiveCopy(db: DB, key: JobKey, operation: string) {
   requireThat(row);
   const w = row.workspace_id,
     space = await access(db, actor, w, "editor", true);
+  await assertLiveWriteCredential(db, actor, w, credentialGuard);
   const r = (
     await db.query(
       "SELECT result,undone_at FROM transfer_receipts WHERE actor=$1 AND operation=$2 FOR UPDATE",

@@ -5,6 +5,7 @@ import multer from "multer";
 import { rateLimit } from "express-rate-limit";
 import type pg from "pg";
 import {
+  assertLiveWriteCredential,
   beginGuest,
   cancelGuest,
   guestProgress,
@@ -15,6 +16,7 @@ import {
   requireThat,
   guestLimits,
   Fault,
+  type WriteCredentialGuard,
 } from "@cms/core";
 import { uuid } from "@cms/core/model";
 import { inspect, type Storage } from "./files.ts";
@@ -26,6 +28,7 @@ export function guestRoutes(
   storage: Storage,
   limit: number,
   wake: () => void,
+  guardFor?: (req: Request, res: Response) => WriteCredentialGuard,
 ) {
   const path = "/guest/:job";
   const fileLimit = Math.min(limit, guestLimits.file);
@@ -61,7 +64,10 @@ export function guestRoutes(
       requireThat(process.env.CMS_GUEST !== "off", 503, "guest_disabled");
       requireThat(Buffer.isBuffer(req.body), 422, "invalid_request");
       const job = key(req, res);
-      await transaction(pool, (db) => beginGuest(db, job, req.body, fileLimit));
+      const credGuard = guardFor?.(req, res);
+      await transaction(pool, (db) =>
+        beginGuest(db, job, req.body, fileLimit, credGuard),
+      );
       res.json(await transaction(pool, (db) => guestProgress(db, job)));
     },
   );
@@ -72,8 +78,11 @@ export function guestRoutes(
       422,
       "invalid_request",
     );
+    const credGuard = guardFor?.(req, res);
     res.json(
-      await transaction(pool, (db) => cancelGuest(db, key(req, res), digest)),
+      await transaction(pool, (db) =>
+        cancelGuest(db, key(req, res), digest, credGuard),
+      ),
     );
     wake();
   });
@@ -116,9 +125,19 @@ export function guestRoutes(
         );
         if (!expected.present) {
           const stored = await storage.put(file.path, file.size);
-          const added = await transaction(pool, (db) =>
-            stageGuestFile(db, job, ref, { key: stored, digest: info.digest }),
-          ).catch(async (e) => {
+          const credGuard = guardFor?.(req, res);
+          const added = await transaction(pool, async (db) => {
+            await assertLiveWriteCredential(
+              db,
+              job.actor,
+              undefined,
+              credGuard,
+            );
+            return stageGuestFile(db, job, ref, {
+              key: stored,
+              digest: info.digest,
+            });
+          }).catch(async (e) => {
             // Never delete a key on ambiguous COMMIT failure.
             if (e instanceof Fault)
               await storage.remove(stored).catch(() => {});

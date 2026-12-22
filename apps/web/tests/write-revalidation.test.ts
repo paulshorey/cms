@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
 import type pg from "pg";
 import { fixture } from "./fixture.ts";
 import type { SmsConfig } from "../server/sms.ts";
+import type { Plan, TransferStatus } from "@cms/core/model";
 
 const sampleSmsConfig: SmsConfig = {
   accountSid: "AC" + "1".repeat(32),
@@ -35,6 +37,40 @@ async function holdWorkspaceWriteLock(pool: pg.Pool, workspaceId: string) {
       await new Promise((r) => setTimeout(r, 15));
     }
     throw new Error("Timed out waiting for writer to block on workspace lock");
+  }
+
+  let released = false;
+  async function release() {
+    if (released) return;
+    released = true;
+    await locker.query("COMMIT").catch(() => {});
+    locker.release();
+  }
+
+  return { waitForBlockedWriter, release };
+}
+
+async function holdAdvisoryWriteLock(pool: pg.Pool, key: string) {
+  const locker = await pool.connect();
+  await locker.query("BEGIN");
+  await locker.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+    key,
+  ]);
+  const pidRow = await locker.query<{ pid: number }>(
+    "SELECT pg_backend_pid() AS pid",
+  );
+  const holderPid = pidRow.rows[0].pid;
+
+  async function waitForBlockedWriter() {
+    for (let i = 0; i < 150; i++) {
+      const waiting = await pool.query(
+        "SELECT 1 FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0 AND $1 = ANY(pg_blocking_pids(pid))",
+        [holderPid],
+      );
+      if (waiting.rowCount && waiting.rowCount > 0) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error("Timed out waiting for writer to block on advisory lock");
   }
 
   let released = false;
@@ -639,6 +675,582 @@ test("malformed version strings in batch baseVersion, restoreText.fromVersion, a
   );
   assert.equal(
     (await paul.call(`${paul.path}/items/${childId}`)).childSort,
+    null,
+  );
+});
+
+test("portable transfer commits, new-workspace imports, guest merges, and transfer archive undo revalidate browser sessions under the workspace or advisory lock while preserving authorized retry and receipt recovery", async (t) => {
+  const smsMessages: string[] = [];
+  const { origin, db, client, password, drainPasswordResets } = await fixture(
+    t,
+    {
+      passwordReset: {
+        readConfig: () => sampleSmsConfig,
+        send: async (msg) => {
+          smsMessages.push(msg);
+        },
+      },
+    },
+  );
+  const paul = await client("paul");
+  const w = paul.w;
+
+  const loginSession = async (username: string, pwd: string) => {
+    const loginRes = await fetch(`${origin}/api/v1/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({ username, password: pwd }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0];
+    const sessRes = await fetch(`${origin}/api/v1/sessions`, {
+      headers: { cookie, "X-CMS": "1" },
+    });
+    assert.equal(sessRes.status, 200);
+    const sessions = (await sessRes.json()) as {
+      id: string;
+      current: boolean;
+    }[];
+    const currentKey = sessions.find((s) => s.current)!.id;
+    return { cookie, sessionKey: currentKey };
+  };
+
+  const pollTransfer = async (
+    c: Awaited<ReturnType<typeof client>>,
+    path: string,
+    expected = "ready",
+  ): Promise<TransferStatus> => {
+    for (let i = 0; i < 400; i++) {
+      const s = (await c.call(path)) as TransferStatus;
+      if (!["queued", "working"].includes(s.status)) {
+        assert.equal(s.status, expected);
+        return s;
+      }
+      await wait(30);
+    }
+    throw new Error("Timed out waiting for transfer job");
+  };
+
+  // Seed one item and export a ZIP archive from paul's workspace.
+  const sourceItemId = randomUUID();
+  await paul.call(`${paul.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: sourceItemId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Portable security note" },
+  });
+
+  const exportPath = `/transfers/${randomUUID()}`;
+  await paul.call(`${exportPath}/export`, {
+    scope: "workspace",
+    workspace: w,
+  });
+  await pollTransfer(paul, exportPath);
+  const zipBytes = await paul.binary(`${exportPath}/download`);
+
+  // --- 1. Prepared ZIP import into existing workspace revoked while waiting on workspaces FOR NO KEY UPDATE ---
+  const impExistingId = randomUUID();
+  const impExistingPath = `/transfers/${impExistingId}`;
+  const impForm1 = new FormData();
+  impForm1.set("file", new Blob([new Uint8Array(zipBytes)]), "backup.zip");
+  await paul.call(`${impExistingPath}/import`, impForm1);
+  await pollTransfer(paul, impExistingPath);
+  const impExistingPlan = (await paul.call(`${impExistingPath}/plan`, {
+    selections: [
+      {
+        workspace: w,
+        source: "w01",
+        parent: null,
+        root: null,
+        keepHidden: true,
+      },
+    ],
+  })) as Plan;
+
+  const paulBeforeSnap = (await paul.call(`${paul.path}/snapshot`)) as {
+    revision: string;
+    items: { id: string; body: string }[];
+  };
+  const paulImportSession = await loginSession("paul", password);
+
+  const lockExisting = await holdWorkspaceWriteLock(db, w);
+  t.after(() => lockExisting.release());
+
+  const pendingImportCommit = fetch(
+    `${origin}/api/v1${impExistingPath}/commit`,
+    {
+      method: "POST",
+      headers: {
+        cookie: paulImportSession.cookie,
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": paul.actor,
+      },
+      body: JSON.stringify({
+        planId: impExistingPlan.id,
+        operation: impExistingPlan.operation,
+        acceptShared: false,
+        anotherCopy: false,
+      }),
+    },
+  );
+  await lockExisting.waitForBlockedWriter();
+  await paul.call(
+    `/sessions/${paulImportSession.sessionKey}`,
+    undefined,
+    200,
+    "DELETE",
+  );
+  await lockExisting.release();
+
+  const impRevokedRes = await pendingImportCommit;
+  assert.equal(impRevokedRes.status, 401);
+  assert.equal(
+    ((await impRevokedRes.json()) as { code: string }).code,
+    "unauthenticated",
+  );
+  assert.deepEqual(await paul.call(`${paul.path}/snapshot`), paulBeforeSnap);
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM transfer_receipts WHERE actor = $1 AND job = $2",
+        [paul.actor, impExistingId],
+      )
+    ).rows[0].n,
+    0,
+  );
+  assert.equal(
+    ((await paul.call(impExistingPath)) as TransferStatus).status,
+    "ready",
+  );
+
+  // --- 2. Prepared ZIP import creating a new workspace (workspace: null) revoked while waiting on advisory lock ---
+  const impNewWsId = randomUUID();
+  const impNewWsPath = `/transfers/${impNewWsId}`;
+  const impForm2 = new FormData();
+  impForm2.set("file", new Blob([new Uint8Array(zipBytes)]), "backup-new.zip");
+  await paul.call(`${impNewWsPath}/import`, impForm2);
+  await pollTransfer(paul, impNewWsPath);
+  const impNewWsPlan = (await paul.call(`${impNewWsPath}/plan`, {
+    selections: [
+      {
+        workspace: null,
+        source: "w01",
+        parent: null,
+        root: null,
+        keepHidden: true,
+      },
+    ],
+  })) as Plan;
+  const newWsDigest = (
+    await db.query<{ digest: string }>(
+      "SELECT digest FROM transfer_jobs WHERE actor = $1 AND id = $2",
+      [paul.actor, impNewWsId],
+    )
+  ).rows[0].digest;
+  const workspacesBeforeNew = (
+    await db.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM workspaces WHERE owner_id = $1",
+      [paul.actor],
+    )
+  ).rows[0].n;
+
+  const paulNewWsSession = await loginSession("paul", password);
+  const lockNewWs = await holdAdvisoryWriteLock(db, paul.actor + newWsDigest);
+  t.after(() => lockNewWs.release());
+
+  const pendingNewWsCommit = fetch(`${origin}/api/v1${impNewWsPath}/commit`, {
+    method: "POST",
+    headers: {
+      cookie: paulNewWsSession.cookie,
+      "Content-Type": "application/json",
+      "X-CMS": "1",
+      "X-Expected-Account-Id": paul.actor,
+    },
+    body: JSON.stringify({
+      planId: impNewWsPlan.id,
+      operation: impNewWsPlan.operation,
+      acceptShared: false,
+      anotherCopy: false,
+    }),
+  });
+  await lockNewWs.waitForBlockedWriter();
+  await paul.call(
+    `/sessions/${paulNewWsSession.sessionKey}`,
+    undefined,
+    200,
+    "DELETE",
+  );
+  await lockNewWs.release();
+
+  const newWsRevokedRes = await pendingNewWsCommit;
+  assert.equal(newWsRevokedRes.status, 401);
+  assert.equal(
+    ((await newWsRevokedRes.json()) as { code: string }).code,
+    "unauthenticated",
+  );
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM workspaces WHERE owner_id = $1",
+        [paul.actor],
+      )
+    ).rows[0].n,
+    workspacesBeforeNew,
+  );
+  // Authorized retry from paul's primary session creates the new workspace cleanly.
+  const newWsCommitted = (await paul.call(`${impNewWsPath}/commit`, {
+    planId: impNewWsPlan.id,
+    operation: impNewWsPlan.operation,
+    acceptShared: false,
+    anotherCopy: true,
+  })) as { workspace: string; roots: string[] };
+  assert.equal(newWsCommitted.roots.length, 1);
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM workspaces WHERE owner_id = $1",
+        [paul.actor],
+      )
+    ).rows[0].n,
+    workspacesBeforeNew + 1,
+  );
+
+  // --- 3. Confirmed guest merge invalidated by SMS password reset while waiting on workspaces FOR NO KEY UPDATE ---
+  const editor = await client("editor");
+  const ew = editor.w;
+  const editorPreReset = await loginSession("editor", password);
+  const editorSnapBefore = (await editor.call(`${editor.path}/snapshot`)) as {
+    revision: string;
+    items: { id: string; body: string }[];
+  };
+
+  const guestSecret = randomBytes(32).toString("hex");
+  const guestJobId = randomUUID();
+  const guestNow = "2027-01-01T00:00:00.000Z";
+  const guestWire = new Blob(
+    [
+      JSON.stringify({
+        secret: guestSecret,
+        target: {
+          workspace: ew,
+          revision: editorSnapBefore.revision,
+          parent: null,
+          shared: false,
+        },
+        hashes: {},
+        forest: [
+          {
+            ref: "w01",
+            name: "Temporary",
+            revision: "1",
+            roots: [{ ref: "n01", hiddenByAncestor: false }],
+            nodes: [
+              {
+                ref: "n01",
+                body: "Guest note preserved across revoked session",
+                parent: null,
+                order: "1",
+                archived: false,
+                numberValue: null,
+                dateValue: null,
+                taskStatus: null,
+                dueOn: null,
+                completedAt: null,
+                createdAt: guestNow,
+                updatedAt: guestNow,
+                outgoing: [],
+                unresolved: [],
+                extensions: {},
+                attachments: [],
+              },
+            ],
+          },
+        ],
+      }),
+    ],
+    { type: "application/octet-stream" },
+  );
+  const regGuestRes = await fetch(`${origin}/api/v1/guest/${guestJobId}`, {
+    method: "POST",
+    headers: {
+      cookie: editorPreReset.cookie,
+      "X-CMS": "1",
+      "X-Expected-Account-Id": editor.actor,
+    },
+    body: guestWire,
+  });
+  assert.equal(regGuestRes.status, 200);
+  const guestPlan = (await regGuestRes.json()) as {
+    planId: string;
+    operation: string;
+    status: string;
+  };
+  assert.equal(guestPlan.status, "ready");
+
+  const reqReset = await fetch(`${origin}/api/v1/password-reset/request`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CMS": "1" },
+    body: JSON.stringify({ username: "editor" }),
+  });
+  const { requestId } = (await reqReset.json()) as { requestId: string };
+  await drainPasswordResets();
+  const resetCode = /^Code: ([0-9a-f]{32})$/m.exec(
+    smsMessages[smsMessages.length - 1],
+  )![1];
+
+  const lockGuest = await holdWorkspaceWriteLock(db, ew);
+  t.after(() => lockGuest.release());
+
+  const pendingGuestCommit = fetch(
+    `${origin}/api/v1/transfers/${guestJobId}/commit`,
+    {
+      method: "POST",
+      headers: {
+        cookie: editorPreReset.cookie,
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": editor.actor,
+      },
+      body: JSON.stringify({
+        planId: guestPlan.planId,
+        operation: guestPlan.operation,
+        acceptShared: false,
+        anotherCopy: false,
+      }),
+    },
+  );
+  await lockGuest.waitForBlockedWriter();
+
+  const newEditorPassword = "editor-reset-guest-2027!";
+  const resetRes = await fetch(`${origin}/api/v1/password-reset/complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CMS": "1" },
+    body: JSON.stringify({
+      requestId,
+      code: resetCode,
+      password: newEditorPassword,
+    }),
+  });
+  assert.equal(resetRes.status, 200);
+  await lockGuest.release();
+
+  const revokedGuestRes = await pendingGuestCommit;
+  assert.equal(revokedGuestRes.status, 401);
+  assert.equal(
+    ((await revokedGuestRes.json()) as { code: string }).code,
+    "unauthenticated",
+  );
+  // Single-use guest secret was NOT consumed and job remains ready for authorized retry!
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM guest_claims WHERE secret_digest = $1",
+        [createHash("sha256").update(guestSecret).digest("hex")],
+      )
+    ).rows[0].n,
+    0,
+  );
+  assert.equal(
+    (
+      await db.query<{ status: string }>(
+        "SELECT status FROM transfer_jobs WHERE actor = $1 AND id = $2",
+        [editor.actor, guestJobId],
+      )
+    ).rows[0].status,
+    "ready",
+  );
+
+  // --- 4. Fresh authorized session retries guest merge (commits once) and replays receipt without duplicating ---
+  const editorPostReset = await loginSession("editor", newEditorPassword);
+  const retryGuestRes = await fetch(
+    `${origin}/api/v1/transfers/${guestJobId}/commit`,
+    {
+      method: "POST",
+      headers: {
+        cookie: editorPostReset.cookie,
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": editor.actor,
+      },
+      body: JSON.stringify({
+        planId: guestPlan.planId,
+        operation: guestPlan.operation,
+        acceptShared: false,
+        anotherCopy: false,
+      }),
+    },
+  );
+  assert.equal(retryGuestRes.status, 200);
+  const guestReceipt = (await retryGuestRes.json()) as {
+    workspace: string;
+    operation: string;
+    roots: string[];
+    revision: string;
+  };
+  assert.equal(guestReceipt.roots.length, 1);
+  assert.equal(
+    (
+      await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM guest_claims WHERE secret_digest = $1",
+        [createHash("sha256").update(guestSecret).digest("hex")],
+      )
+    ).rows[0].n,
+    1,
+  );
+
+  // Lost-response replay from the authorized session returns the prior receipt without duplicating items.
+  const replayGuestRes = await fetch(
+    `${origin}/api/v1/transfers/${guestJobId}/commit`,
+    {
+      method: "POST",
+      headers: {
+        cookie: editorPostReset.cookie,
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": editor.actor,
+      },
+      body: JSON.stringify({
+        planId: guestPlan.planId,
+        operation: guestPlan.operation,
+        acceptShared: false,
+        anotherCopy: false,
+      }),
+    },
+  );
+  assert.equal(replayGuestRes.status, 200);
+  assert.deepEqual(await replayGuestRes.json(), {
+    ...guestReceipt,
+    undone: false,
+  });
+  const editorSnapAfterRes = await fetch(
+    `${origin}/api/v1/workspaces/${ew}/snapshot`,
+    {
+      headers: { cookie: editorPostReset.cookie, "X-CMS": "1" },
+    },
+  );
+  assert.equal(
+    (
+      (await editorSnapAfterRes.json()) as {
+        items: { id: string }[];
+      }
+    ).items.length,
+    editorSnapBefore.items.length + 1,
+  );
+
+  // A live session that passes middleware and gets revoked while waiting on the workspace lock cannot read or replay the prior receipt either!
+  const editorReplayRevoke = await loginSession("editor", newEditorPassword);
+  const lockReplay = await holdWorkspaceWriteLock(db, ew);
+  t.after(() => lockReplay.release());
+  const pendingRevokedReplay = fetch(
+    `${origin}/api/v1/transfers/${guestJobId}/commit`,
+    {
+      method: "POST",
+      headers: {
+        cookie: editorReplayRevoke.cookie,
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": editor.actor,
+      },
+      body: JSON.stringify({
+        planId: guestPlan.planId,
+        operation: guestPlan.operation,
+        acceptShared: false,
+        anotherCopy: false,
+      }),
+    },
+  );
+  await lockReplay.waitForBlockedWriter();
+  const delReplaySessRes = await fetch(
+    `${origin}/api/v1/sessions/${editorReplayRevoke.sessionKey}`,
+    {
+      method: "DELETE",
+      headers: {
+        cookie: editorPostReset.cookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": editor.actor,
+      },
+    },
+  );
+  assert.equal(delReplaySessRes.status, 200);
+  await lockReplay.release();
+  const revokedReplayRes = await pendingRevokedReplay;
+  assert.equal(revokedReplayRes.status, 401);
+
+  // --- 5. Authorized existing-workspace import retry + transfer undo (/archive) revoked under lock + authorized undo retry ---
+  const impCommitted = (await paul.call(`${impExistingPath}/commit`, {
+    planId: impExistingPlan.id,
+    operation: impExistingPlan.operation,
+    acceptShared: false,
+    anotherCopy: true,
+  })) as { roots: string[]; revision: string };
+  assert.equal(impCommitted.roots.length, 1);
+  const importedRootId = impCommitted.roots[0];
+
+  const paulUndoSession = await loginSession("paul", password);
+  const lockUndo = await holdWorkspaceWriteLock(db, w);
+  t.after(() => lockUndo.release());
+
+  const pendingUndo = fetch(`${origin}/api/v1${impExistingPath}/archive`, {
+    method: "POST",
+    headers: {
+      cookie: paulUndoSession.cookie,
+      "Content-Type": "application/json",
+      "X-CMS": "1",
+      "X-Expected-Account-Id": paul.actor,
+    },
+    body: JSON.stringify({ operation: impExistingPlan.operation }),
+  });
+  await lockUndo.waitForBlockedWriter();
+  await paul.call(
+    `/sessions/${paulUndoSession.sessionKey}`,
+    undefined,
+    200,
+    "DELETE",
+  );
+  await lockUndo.release();
+
+  const revokedUndoRes = await pendingUndo;
+  assert.equal(revokedUndoRes.status, 401);
+  assert.equal(
+    ((await revokedUndoRes.json()) as { code: string }).code,
+    "unauthenticated",
+  );
+  // Imported root remains active and transfer_receipts.undone_at remains NULL (still eligible for undo)!
+  const snapBeforeAuthorizedUndo = (await paul.call(
+    `${paul.path}/snapshot`,
+  )) as { items: { id: string }[] };
+  assert.ok(
+    snapBeforeAuthorizedUndo.items.some((i) => i.id === importedRootId),
+  );
+  assert.equal(
+    (
+      await db.query<{ undone_at: string | null }>(
+        "SELECT undone_at FROM transfer_receipts WHERE actor = $1 AND job = $2",
+        [paul.actor, impExistingId],
+      )
+    ).rows[0].undone_at,
+    null,
+  );
+
+  // Authorized session retries /archive and succeeds once!
+  await paul.call(`${impExistingPath}/archive`, {
+    operation: impExistingPlan.operation,
+  });
+  const snapAfterAuthorizedUndo = (await paul.call(
+    `${paul.path}/snapshot`,
+  )) as { items: { id: string }[] };
+  assert.ok(
+    !snapAfterAuthorizedUndo.items.some((i) => i.id === importedRootId),
+  );
+  assert.notEqual(
+    (
+      await db.query<{ undone_at: string | null }>(
+        "SELECT undone_at FROM transfer_receipts WHERE actor = $1 AND job = $2",
+        [paul.actor, impExistingId],
+      )
+    ).rows[0].undone_at,
     null,
   );
 });

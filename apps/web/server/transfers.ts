@@ -35,9 +35,11 @@ import {
   planTransfer,
   commitBatch,
   archiveCopy,
+  assertLiveWriteCredential,
   type Job,
   type SourceDocument,
   type JobKey,
+  type WriteCredentialGuard,
 } from "@cms/core";
 import { uuid } from "@cms/core/model";
 import type { Storage } from "./files.ts";
@@ -192,6 +194,7 @@ export function routes(
   pool: pg.Pool,
   storage: Storage,
   wake: () => void,
+  guardFor?: (req: Request, res: Response) => WriteCredentialGuard,
 ) {
   const start = rateLimit({
     windowMs: 60_000,
@@ -211,8 +214,9 @@ export function routes(
     const digest = createHash("sha256")
       .update(JSON.stringify(scope))
       .digest("hex");
+    const credGuard = guardFor?.(req, res);
     await transaction(pool, (db) =>
-      register(db, job, { kind: "export", scope, digest }),
+      register(db, job, { kind: "export", scope, digest }, credGuard),
     );
     wake();
     res.json({ id: job.id });
@@ -244,8 +248,19 @@ export function routes(
       for await (const chunk of createReadStream(file.path)) hash.update(chunk);
       const digest = hash.digest("hex");
       const source = await storage.put(file.path, file.size);
+      const credGuard = guardFor?.(req, res);
       const inserted = await transaction(pool, (db) =>
-        register(db, job, { kind: "import", key: source, digest, target }),
+        register(
+          db,
+          job,
+          {
+            kind: "import",
+            key: source,
+            digest,
+            target,
+          },
+          credGuard,
+        ),
       ).catch(async (error) => {
         // A domain error means rollback is certain. A connection loss during COMMIT does not.
         if (error instanceof Fault)
@@ -289,10 +304,13 @@ export function routes(
         selections: z.array(selectionSchema).min(1).max(limits.workspaces),
       })
       .parse(req.body);
+    const job = key(req, res);
+    const credGuard = guardFor?.(req, res);
     res.json(
-      await transaction(pool, (db) =>
-        planTransfer(db, key(req, res), selections),
-      ),
+      await transaction(pool, async (db) => {
+        await assertLiveWriteCredential(db, job.actor, undefined, credGuard);
+        return planTransfer(db, job, selections);
+      }),
     );
   });
   api.post(root + "/commit", async (req, res) => {
@@ -304,16 +322,25 @@ export function routes(
         anotherCopy: z.boolean(),
       })
       .parse(req.body);
-    res.json(await commitBatch(pool, key(req, res), confirm));
+    const credGuard = guardFor?.(req, res);
+    res.json(await commitBatch(pool, key(req, res), confirm, credGuard));
     wake();
   });
   api.post(root + "/archive", async (req, res) => {
     const { operation } = z.strictObject({ operation: uuid }).parse(req.body);
-    await transaction(pool, (db) => archiveCopy(db, key(req, res), operation));
+    const credGuard = guardFor?.(req, res);
+    await transaction(pool, (db) =>
+      archiveCopy(db, key(req, res), operation, credGuard),
+    );
     res.json({ ok: true });
   });
   api.post(root + "/cancel", async (req, res) => {
-    await transaction(pool, (db) => retire(db, key(req, res)));
+    const job = key(req, res);
+    const credGuard = guardFor?.(req, res);
+    await transaction(pool, async (db) => {
+      await assertLiveWriteCredential(db, job.actor, undefined, credGuard);
+      await retire(db, job);
+    });
     wake();
     res.json({ ok: true });
   });

@@ -1677,8 +1677,8 @@ export function application({
       requireSession(res);
       next();
     });
-    routes(api, pool, storage, wake);
-    guestRoutes(api, pool, storage, limit, wake);
+    routes(api, pool, storage, wake, writeCredentialGuardFor);
+    guestRoutes(api, pool, storage, limit, wake, writeCredentialGuardFor);
   }
   app.use("/api", () => {
     throw new Fault(404, "unavailable");

@@ -4678,6 +4678,9 @@ test("pre-007 legacy sessions past their original cookie deadline fail on their 
     }>("SELECT expire, sess FROM session WHERE sid = $1", [unexpiredLegacySid])
   ).rows[0];
   assert.equal(typeof upgradedRow.sess.createdAt, "string");
+  assert.ok(
+    Date.now() - Date.parse(upgradedRow.sess.createdAt!) > 14 * 86_400_000,
+  );
   assert.equal(typeof upgradedRow.sess.lastSeenAt, "string");
   assert.ok(Math.abs(upgradedRow.expire.getTime() - tenDaysAheadMs) < 5_000);
 
