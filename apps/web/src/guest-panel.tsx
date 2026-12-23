@@ -19,6 +19,8 @@ import {
 import { freeze, merge, repair } from "./guest-merge";
 
 type Action = { set: Capture; close: () => void };
+const openModals: HTMLDialogElement[] = [];
+
 export function Modal({
   name,
   close,
@@ -31,25 +33,32 @@ export function Modal({
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  const mountedRef = useRef(true);
-  const busyRef = useRef(busy);
-  const closeRef = useRef(close);
-  busyRef.current = busy;
-  closeRef.current = close;
+  const stateRef = useRef({ busy, close });
+  stateRef.current = { busy, close };
+  const dismiss = () => {
+    if (!stateRef.current.busy) stateRef.current.close();
+  };
 
   useEffect(() => {
-    mountedRef.current = true;
-    ref.current?.showModal();
+    const dialog = ref.current;
+    if (!dialog) return;
+    openModals.push(dialog);
+    dialog.showModal();
+    // Chromium drops focus to document.body when a submit button becomes
+    // disabled={busy}, and its CloseWatcher force-closes <dialog> on repeated
+    // Escape presses without firing a cancelable `cancel` event. Route Escape
+    // strictly to the topmost open modal dialog.
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && ref.current?.open) {
+      if (e.key === "Escape" && openModals.at(-1) === dialog) {
         e.preventDefault();
         e.stopPropagation();
-        if (!busyRef.current) closeRef.current();
+        dismiss();
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
-      mountedRef.current = false;
+      const idx = openModals.lastIndexOf(dialog);
+      if (idx >= 0) openModals.splice(idx, 1);
       window.removeEventListener("keydown", onKeyDown, true);
     };
   }, []);
@@ -62,33 +71,23 @@ export function Modal({
       ref={ref}
       onCancel={(e) => {
         e.preventDefault();
-        if (!busy) close();
+        if (openModals.at(-1) === ref.current) dismiss();
       }}
       onClose={() => {
-        if (busyRef.current && ref.current?.isConnected && !ref.current.open) {
-          ref.current.showModal();
-          return;
+        const dialog = ref.current;
+        if (
+          dialog &&
+          openModals.includes(dialog) &&
+          dialog.isConnected &&
+          !dialog.open
+        ) {
+          dialog.showModal();
         }
-        window.setTimeout(() => {
-          if (
-            mountedRef.current &&
-            ref.current?.isConnected &&
-            !ref.current.open
-          ) {
-            ref.current.showModal();
-          }
-        }, 0);
       }}
     >
       <div className="line">
         <h1>{name}</h1>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => {
-            if (!busy) close();
-          }}
-        >
+        <button type="button" disabled={busy} onClick={dismiss}>
           Close
         </button>
       </div>

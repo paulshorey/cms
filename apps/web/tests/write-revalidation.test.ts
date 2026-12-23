@@ -2914,3 +2914,273 @@ test("createApiKey and rotateApiKey lock governing workspace_members and subtree
     `);
   }
 });
+
+test("API key operations admit concurrent initial operationIds without 500 errors, roll back delayed executions whose pending lease expired or was superseded, and preserve replacement operation receipts", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+
+  const sessionHeaders = async () => {
+    const loginRes = await fetch(`${origin}/api/v1/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CMS": "1" },
+      body: JSON.stringify({ username: "paul", password }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0];
+    return {
+      cookie,
+      "Content-Type": "application/json",
+      "X-CMS": "1",
+      "X-Expected-Account-Id": paul.actor,
+    };
+  };
+  const headers = await sessionHeaders();
+
+  async function holdRowLock(sql: string, params: unknown[]) {
+    const locker = await db.connect();
+    await locker.query("BEGIN");
+    await locker.query(sql, params);
+    const holderPid = (
+      await locker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+    ).rows[0].pid;
+
+    async function waitForBlocked(expected = 1) {
+      for (let i = 0; i < 150; i++) {
+        const waiting = await db.query<{ n: number }>(
+          `SELECT count(*)::int AS n
+           FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> $1
+             AND wait_event_type = 'Lock'`,
+          [holderPid],
+        );
+        if ((waiting.rows[0]?.n ?? 0) >= expected) return;
+        await wait(15);
+      }
+      throw new Error("Timed out waiting for blocked lock waiter");
+    }
+
+    let released = false;
+    async function release() {
+      if (released) return;
+      released = true;
+      try {
+        await locker.query("COMMIT");
+      } finally {
+        locker.release();
+      }
+    }
+    return { waitForBlocked, release };
+  }
+
+  // --- 1. Concurrent initial submissions of the same unseen operationId never surface 500 (23505) ---
+  const raceOpId = randomUUID();
+  const raceResponses = await Promise.all(
+    Array.from({ length: 4 }, () =>
+      fetch(`${origin}/api/v1/api-keys`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "Concurrent Admission Race Key",
+          scope: "read",
+          allWorkspaces: true,
+          currentPassword: password,
+          operationId: raceOpId,
+        }),
+      }),
+    ),
+  );
+  const raceResults = await Promise.all(
+    raceResponses.map(async (r) => ({
+      status: r.status,
+      body: (await r.json()) as { code?: string; key?: { id: string } },
+    })),
+  );
+  assert.equal(
+    raceResults.some((r) => r.status >= 500),
+    false,
+    `concurrent operation admission must never return 5xx: ${JSON.stringify(raceResults)}`,
+  );
+  const winners = raceResults.filter((r) => r.status === 201);
+  const losers = raceResults.filter((r) => r.status === 409);
+  assert.equal(winners.length, 1);
+  assert.equal(losers.length, 3);
+  for (const loser of losers) {
+    assert.ok(
+      loser.body.code === "operation_in_progress" ||
+        loser.body.code === "operation_already_committed",
+    );
+  }
+
+  // --- 2. Obsolete execution whose pending lease expired and was replaced under the SAME operationId rolls back with 409 operation_expired and cannot delete or overwrite the replacement receipt ---
+  const sameOpId = randomUUID();
+  const acctLock = await holdRowLock(
+    "SELECT id FROM accounts WHERE id = $1 FOR SHARE",
+    [paul.actor],
+  );
+  let m1Res!: Response;
+  let m2Res!: Response;
+  try {
+    const pM1 = fetch(`${origin}/api/v1/api-keys`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "Lease Replaced Same OpId",
+        scope: "read",
+        allWorkspaces: true,
+        currentPassword: password,
+        operationId: sameOpId,
+      }),
+    });
+    await acctLock.waitForBlocked(1);
+
+    const exec1 = (
+      await db.query<{ execution_id: string }>(
+        "SELECT execution_id FROM api_key_operations WHERE account_id = $1 AND operation_id = $2",
+        [paul.actor, sameOpId],
+      )
+    ).rows[0]?.execution_id;
+    assert.ok(exec1);
+
+    // Age M1's pending lease past its deadline while M1 is still blocked on accounts FOR NO KEY UPDATE!
+    await db.query(
+      `UPDATE api_key_operations
+       SET expires_at = clock_timestamp() - interval '1 second'
+       WHERE account_id = $1 AND operation_id = $2`,
+      [paul.actor, sameOpId],
+    );
+    const expiredStatus = await paul.call(`/api-keys/operations/${sameOpId}`);
+    assert.deepEqual(expiredStatus, { status: "unknown" });
+
+    // Admit replacement M2 carrying the EXACT SAME operationId while M1 is still alive!
+    const pM2 = fetch(`${origin}/api/v1/api-keys`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "Lease Replaced Same OpId",
+        scope: "read",
+        allWorkspaces: true,
+        currentPassword: password,
+        operationId: sameOpId,
+      }),
+    });
+    await acctLock.waitForBlocked(2);
+
+    const exec2 = (
+      await db.query<{ execution_id: string; status: string }>(
+        "SELECT execution_id, status FROM api_key_operations WHERE account_id = $1 AND operation_id = $2",
+        [paul.actor, sameOpId],
+      )
+    ).rows[0];
+    assert.equal(exec2.status, "pending");
+    assert.notEqual(exec2.execution_id, exec1);
+
+    await acctLock.release();
+    [m1Res, m2Res] = await Promise.all([pM1, pM2]);
+  } finally {
+    await acctLock.release();
+  }
+
+  assert.equal(m1Res.status, 409);
+  assert.equal(
+    ((await m1Res.json()) as { code: string }).code,
+    "operation_expired",
+  );
+  assert.equal(m2Res.status, 201);
+  const m2Body = (await m2Res.json()) as { key: { id: string } };
+
+  // M1's abort handler must NOT have deleted M2's row, and M1's transaction rolled back so only M2's key exists!
+  const finalSameStatus = await paul.call(`/api-keys/operations/${sameOpId}`);
+  assert.deepEqual(finalSameStatus, {
+    status: "committed",
+    kind: "create",
+    targetKeyId: null,
+    createdKeyId: m2Body.key.id,
+    revokedCount: 0,
+  });
+  const sameOpKeys = (
+    await db.query<{ id: string }>(
+      "SELECT id FROM api_keys WHERE account_id = $1 AND name = 'Lease Replaced Same OpId'",
+      [paul.actor],
+    )
+  ).rows;
+  assert.deepEqual(
+    sameOpKeys.map((r) => r.id),
+    [m2Body.key.id],
+  );
+
+  // --- 3. Obsolete rotation execution whose pending lease expired rolls back cleanly while a fresh-operationId retry succeeds exact-once ---
+  const rotOp1 = randomUUID();
+  const rotOp2 = randomUUID();
+  const keyLock = await holdRowLock(
+    "SELECT id FROM api_keys WHERE id = $1 FOR SHARE",
+    [m2Body.key.id],
+  );
+  let r1Res!: Response;
+  let r2Res!: Response;
+  try {
+    const pR1 = fetch(`${origin}/api/v1/api-keys/${m2Body.key.id}/rotate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        currentPassword: password,
+        operationId: rotOp1,
+      }),
+    });
+    await keyLock.waitForBlocked(1);
+
+    await db.query(
+      `UPDATE api_key_operations
+       SET expires_at = clock_timestamp() - interval '1 second'
+       WHERE account_id = $1 AND operation_id = $2`,
+      [paul.actor, rotOp1],
+    );
+    assert.deepEqual(await paul.call(`/api-keys/operations/${rotOp1}`), {
+      status: "unknown",
+    });
+
+    const pR2 = fetch(`${origin}/api/v1/api-keys/${m2Body.key.id}/rotate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        currentPassword: password,
+        operationId: rotOp2,
+      }),
+    });
+    await keyLock.waitForBlocked(2);
+
+    await keyLock.release();
+    [r1Res, r2Res] = await Promise.all([pR1, pR2]);
+  } finally {
+    await keyLock.release();
+  }
+
+  assert.equal(r1Res.status, 409);
+  const r1Code = ((await r1Res.json()) as { code: string }).code;
+  assert.ok(
+    r1Code === "operation_expired" || r1Code === "key_already_revoked",
+    `expected obsolete rotation to fail with operation_expired or key_already_revoked, got ${r1Code}`,
+  );
+  assert.equal(r2Res.status, 201);
+  const r2Body = (await r2Res.json()) as { key: { id: string } };
+  assert.deepEqual(await paul.call(`/api-keys/operations/${rotOp1}`), {
+    status: "unknown",
+  });
+  assert.deepEqual(await paul.call(`/api-keys/operations/${rotOp2}`), {
+    status: "committed",
+    kind: "rotate",
+    targetKeyId: m2Body.key.id,
+    createdKeyId: r2Body.key.id,
+    revokedCount: 1,
+  });
+  const activeReplacements = (
+    await db.query<{ id: string }>(
+      "SELECT id FROM api_keys WHERE account_id = $1 AND name = 'Lease Replaced Same OpId' AND revoked_at IS NULL",
+      [paul.actor],
+    )
+  ).rows;
+  assert.deepEqual(
+    activeReplacements.map((r) => r.id),
+    [r2Body.key.id],
+  );
+});

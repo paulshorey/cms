@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { ApiKeySummary, Identity, SessionSummary } from "@cms/core/model";
 import { Modal } from "./guest-panel";
-import { isKeyActive } from "./api-keys";
+import { isKeyActive, type ExternalAuthLoss } from "./api-key-lifecycle";
 import {
   HttpError,
   isDefinitePreCommitReject,
@@ -63,14 +63,18 @@ function accountError(error: unknown) {
 
 export function AccountModal({
   me,
+  externalAuthLoss,
   close,
   onSessionExpired,
-  onSessionRotated,
+  onSessionRotationStart,
+  onSessionRotationEnd,
 }: {
   me: Identity;
+  externalAuthLoss?: ExternalAuthLoss;
   close: () => void;
   onSessionExpired?: () => void;
-  onSessionRotated?: () => void;
+  onSessionRotationStart?: () => void;
+  onSessionRotationEnd?: (rotated: boolean) => void;
 }) {
   const sessionList = useVerifiedList<SessionSummary>();
   const sessions = sessionList.items;
@@ -196,6 +200,15 @@ export function AccountModal({
     void refresh();
   }, [me.accountId]);
 
+  useEffect(() => {
+    if (!externalAuthLoss || authLostRef.current) return;
+    const syntheticErr =
+      externalAuthLoss === "wrong_account"
+        ? new HttpError(403, "wrong_account")
+        : new HttpError(401, "unauthenticated");
+    handleAccountAuthFailure(syntheticErr, !error);
+  }, [externalAuthLoss]);
+
   async function handleAccountFailure(
     kind: "password" | "revoke-one" | "revoke-others",
     e: unknown,
@@ -305,6 +318,8 @@ export function AccountModal({
     setBusy(true);
     setError("");
     setStatus("");
+    let rotated = false;
+    onSessionRotationStart?.();
     try {
       const result = await request<{
         ok: true;
@@ -315,6 +330,8 @@ export function AccountModal({
         newPassword: submittedNew,
         revokeApiKeys,
       });
+      rotated = true;
+      onSessionRotationEnd?.(true);
       if (authGen !== authGenRef.current || authLostRef.current) {
         setRevokeApiKeys(false);
         setStatus("");
@@ -336,7 +353,6 @@ export function AccountModal({
         );
       }
       setStatus(parts.join(" "));
-      onSessionRotated?.();
       const refreshOutcome = await refresh(false);
       if (refreshOutcome === "auth_failed") {
         setError(
@@ -349,9 +365,14 @@ export function AccountModal({
         );
       }
     } catch (e) {
+      if (!rotated) {
+        rotated = true;
+        onSessionRotationEnd?.(false);
+      }
       if (authGen !== authGenRef.current || authLostRef.current) return;
       await handleAccountFailure("password", e);
     } finally {
+      if (!rotated) onSessionRotationEnd?.(false);
       setBusy(false);
     }
   }
@@ -413,12 +434,16 @@ export function AccountModal({
     setBusy(true);
     setError("");
     setStatus("");
+    let rotated = false;
+    onSessionRotationStart?.();
     try {
       const result = await request<{ ok: true; revokedCount: number }>(
         "/sessions/revoke-others",
         me.accountId,
         {},
       );
+      rotated = true;
+      onSessionRotationEnd?.(true);
       if (authGen !== authGenRef.current || authLostRef.current) {
         setStatus("");
         setError(
@@ -431,7 +456,6 @@ export function AccountModal({
           ? `Signed out ${result.revokedCount} other browser session${result.revokedCount === 1 ? "" : "s"}.`
           : "No other active browser sessions were found.",
       );
-      onSessionRotated?.();
       const refreshOutcome = await refresh(false);
       if (refreshOutcome === "auth_failed") {
         setError(
@@ -444,9 +468,14 @@ export function AccountModal({
         );
       }
     } catch (e) {
+      if (!rotated) {
+        rotated = true;
+        onSessionRotationEnd?.(false);
+      }
       if (authGen !== authGenRef.current || authLostRef.current) return;
       await handleAccountFailure("revoke-others", e);
     } finally {
+      if (!rotated) onSessionRotationEnd?.(false);
       setBusy(false);
     }
   }

@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type pg from "pg";
 import { Fault, requireThat, transaction, type DB } from "./db.ts";
 import { assertLiveAccountSession, revokeActiveKeysInTx } from "./auth.ts";
@@ -41,6 +41,11 @@ export type AuthenticatedApiKey = {
   rootItemId: string | null;
 };
 
+export type ApiKeyOperationClaim = {
+  operationId: string;
+  executionId: string;
+};
+
 export type CreateApiKeyInput = {
   name: string;
   scope: ApiKeyScope;
@@ -48,43 +53,52 @@ export type CreateApiKeyInput = {
   workspaceIds?: string[];
   rootItemId?: string | null;
   expiresAt?: string | null;
-  operationId?: string;
+  operation?: ApiKeyOperationClaim;
 };
 
-const API_KEY_OP_PENDING_TTL_SQL = "interval '5 minutes'";
+const API_KEY_OP_PENDING_TTL_MS = 5 * 60 * 1000;
 const API_KEY_OP_RETENTION_SQL = "interval '24 hours'";
 
 async function commitApiKeyOperationInTx(
   db: DB,
   input: {
     accountId: string;
-    operationId: string;
+    claim: ApiKeyOperationClaim;
     kind: ApiKeyOperationKind;
     targetKeyId?: string | null;
     createdKeyId?: string | null;
     revokedCount?: number;
   },
 ) {
-  await db.query(
-    `INSERT INTO api_key_operations(
-       account_id, operation_id, kind, status, target_key_id, created_key_id, revoked_count, recorded_at
-     )
-     VALUES ($1, $2, $3, 'committed', $4, $5, $6, clock_timestamp())
-     ON CONFLICT (account_id, operation_id) DO UPDATE
+  // Finalize only the matching, still-unexpired pending execution claim; if
+  // the admission expired, was aborted, or was superseded by a replacement
+  // execution, roll back the entire key mutation so an obsolete execution can
+  // never mint a duplicate key or overwrite a replacement receipt.
+  const updated = await db.query(
+    `UPDATE api_key_operations
      SET status = 'committed',
-         target_key_id = EXCLUDED.target_key_id,
-         created_key_id = EXCLUDED.created_key_id,
-         revoked_count = EXCLUDED.revoked_count,
-         recorded_at = clock_timestamp()`,
+         target_key_id = $4,
+         created_key_id = $5,
+         revoked_count = $6,
+         recorded_at = clock_timestamp(),
+         expires_at = clock_timestamp() + ${API_KEY_OP_RETENTION_SQL}
+     WHERE account_id = $1
+       AND operation_id = $2
+       AND execution_id = $3
+       AND status = 'pending'
+       AND expires_at > clock_timestamp()
+       AND kind = $7`,
     [
       input.accountId,
-      input.operationId,
-      input.kind,
+      input.claim.operationId,
+      input.claim.executionId,
       input.targetKeyId ?? null,
       input.createdKeyId ?? null,
       input.revokedCount ?? 0,
+      input.kind,
     ],
   );
+  requireThat(updated.rowCount === 1, 409, "operation_expired");
 }
 
 export async function beginApiKeyOperation(
@@ -94,45 +108,89 @@ export async function beginApiKeyOperation(
     operationId: string;
     kind: ApiKeyOperationKind;
     targetKeyId?: string | null;
+    pendingTtlMs?: number;
   },
 ): Promise<
-  | { alreadyCommitted: false }
+  | { alreadyCommitted: false; executionId: string }
   | { alreadyCommitted: true; kind: "revoke"; revoked: boolean }
   | { alreadyCommitted: true; kind: "revoke_all"; revokedCount: number }
 > {
+  const ttlMs = Math.max(100, input.pendingTtlMs ?? API_KEY_OP_PENDING_TTL_MS);
   return transaction(pool, async (db) => {
     await db.query(
       `DELETE FROM api_key_operations
        WHERE account_id = $1
-         AND ((status = 'pending' AND recorded_at <= clock_timestamp() - ${API_KEY_OP_PENDING_TTL_SQL})
-           OR recorded_at <= clock_timestamp() - ${API_KEY_OP_RETENTION_SQL})`,
+         AND expires_at <= clock_timestamp()`,
       [input.accountId],
     );
-    const existing = (
-      await db.query<{
-        kind: ApiKeyOperationKind;
-        status: "pending" | "committed";
-        targetKeyId: string | null;
-        createdKeyId: string | null;
-        revokedCount: number;
-      }>(
-        `SELECT kind, status,
-           target_key_id AS "targetKeyId",
-           created_key_id AS "createdKeyId",
-           revoked_count AS "revokedCount"
-         FROM api_key_operations
-         WHERE account_id = $1 AND operation_id = $2
-         FOR UPDATE`,
-        [input.accountId, input.operationId],
-      )
-    ).rows[0];
-    if (existing) {
+    for (let pass = 0; pass < 3; pass++) {
+      const executionId = randomUUID();
+      const inserted = await db.query<{ executionId: string }>(
+        `INSERT INTO api_key_operations(
+           account_id, operation_id, execution_id, kind, status, target_key_id, recorded_at, expires_at
+         )
+         VALUES (
+           $1, $2, $3, $4, 'pending', $5, clock_timestamp(),
+           clock_timestamp() + ($6::int * interval '1 millisecond')
+         )
+         ON CONFLICT (account_id, operation_id) DO NOTHING
+         RETURNING execution_id AS "executionId"`,
+        [
+          input.accountId,
+          input.operationId,
+          executionId,
+          input.kind,
+          input.targetKeyId ?? null,
+          ttlMs,
+        ],
+      );
+      if ((inserted.rowCount ?? 0) > 0) {
+        return { alreadyCommitted: false, executionId };
+      }
+
+      const existing = (
+        await db.query<{
+          kind: ApiKeyOperationKind;
+          status: "pending" | "committed";
+          targetKeyId: string | null;
+          createdKeyId: string | null;
+          revokedCount: number;
+          expired: boolean;
+        }>(
+          `SELECT kind, status,
+             target_key_id AS "targetKeyId",
+             created_key_id AS "createdKeyId",
+             revoked_count AS "revokedCount",
+             (expires_at <= clock_timestamp()) AS expired
+           FROM api_key_operations
+           WHERE account_id = $1 AND operation_id = $2
+           FOR UPDATE`,
+          [input.accountId, input.operationId],
+        )
+      ).rows[0];
+      if (!existing) {
+        continue;
+      }
       requireThat(
         existing.kind === input.kind &&
           (existing.targetKeyId ?? null) === (input.targetKeyId ?? null),
         409,
         "operation_reused",
       );
+      if (existing.expired) {
+        await db.query(
+          `UPDATE api_key_operations
+           SET execution_id = $3,
+               status = 'pending',
+               created_key_id = NULL,
+               revoked_count = 0,
+               recorded_at = clock_timestamp(),
+               expires_at = clock_timestamp() + ($4::int * interval '1 millisecond')
+           WHERE account_id = $1 AND operation_id = $2`,
+          [input.accountId, input.operationId, executionId, ttlMs],
+        );
+        return { alreadyCommitted: false, executionId };
+      }
       if (existing.status === "pending") {
         throw new Fault(409, "operation_in_progress");
       }
@@ -156,31 +214,24 @@ export async function beginApiKeyOperation(
         createdKeyId: existing.createdKeyId,
       });
     }
-    await db.query(
-      `INSERT INTO api_key_operations(account_id, operation_id, kind, status, target_key_id, recorded_at)
-       VALUES ($1, $2, $3, 'pending', $4, clock_timestamp())`,
-      [
-        input.accountId,
-        input.operationId,
-        input.kind,
-        input.targetKeyId ?? null,
-      ],
-    );
-    return { alreadyCommitted: false };
+    throw new Fault(409, "operation_in_progress");
   });
 }
 
 export async function abortApiKeyOperation(
   pool: pg.Pool,
   accountId: string,
-  operationId?: string,
+  claim?: ApiKeyOperationClaim,
 ) {
-  if (!operationId) return;
+  if (!claim) return;
   await pool
     .query(
       `DELETE FROM api_key_operations
-       WHERE account_id = $1 AND operation_id = $2 AND status = 'pending'`,
-      [accountId, operationId],
+       WHERE account_id = $1
+         AND operation_id = $2
+         AND execution_id = $3
+         AND status = 'pending'`,
+      [accountId, claim.operationId, claim.executionId],
     )
     .catch(() => {});
 }
@@ -205,7 +256,7 @@ export async function getApiKeyOperationStatus(
        FROM api_key_operations
        WHERE account_id = $1
          AND operation_id = $2
-         AND (status = 'committed' OR recorded_at > clock_timestamp() - ${API_KEY_OP_PENDING_TTL_SQL})`,
+         AND expires_at > clock_timestamp()`,
       [accountId, operationId],
     )
   ).rows[0];
@@ -239,10 +290,10 @@ async function lockVerifiedWorkspaceAccess(
   workspaceId: string,
   need: "viewer" | "editor",
 ): Promise<{ id: string; name: string }> {
-  // Read immutable ownership without taking a row lock on workspaces (so
-  // emergency key rotation never stalls behind long-running workspace writes),
-  // then lock the governing workspace_members row FOR SHARE for non-owners so
-  // concurrent membership downgrades or removals serialize cleanly.
+  // Read immutable ownership without locking workspaces (so key issuance can
+  // proceed alongside unrelated workspace writes, while still serializing on
+  // accounts, the target api_keys row, governing workspace_members rows, and
+  // any pinned subtree ancestor items).
   const ws = (
     await db.query<{ id: string; name: string; isOwner: boolean }>(
       `SELECT id, name, (owner_id = $1) AS "isOwner"
@@ -606,10 +657,10 @@ export async function createApiKey(
         keyPrefix,
         tokenHash,
       });
-      if (input.operationId) {
+      if (input.operation) {
         await commitApiKeyOperationInTx(db, {
           accountId,
-          operationId: input.operationId,
+          claim: input.operation,
           kind: "create",
           createdKeyId: summary.id,
         });
@@ -632,7 +683,7 @@ export async function rotateApiKey(
     expectedAllWorkspaces?: boolean;
     expectedWorkspaceIds?: string[];
     expectedRootItemId?: string | null;
-    operationId?: string;
+    operation?: ApiKeyOperationClaim;
   } = {},
 ): Promise<{ key: ApiKeySummary; token: string; revokedKeyId: string }> {
   if (options.expiresAt !== undefined) validateFutureExpiry(options.expiresAt);
@@ -739,10 +790,10 @@ export async function rotateApiKey(
         }
         throw err;
       }
-      if (options.operationId) {
+      if (options.operation) {
         await commitApiKeyOperationInTx(db, {
           accountId,
-          operationId: options.operationId,
+          claim: options.operation,
           kind: "rotate",
           targetKeyId: keyId,
           createdKeyId: summary.id,
@@ -884,7 +935,7 @@ export async function revokeApiKey(
   accountId: string,
   keyId: string,
   sessionGuard?: ApiKeySessionGuard,
-  operationId?: string,
+  operation?: ApiKeyOperationClaim,
 ) {
   return transaction(pool, (db) =>
     withVerifiedAccount(db, accountId, sessionGuard, async () => {
@@ -902,10 +953,10 @@ export async function revokeApiKey(
         ]);
         revoked = true;
       }
-      if (operationId) {
+      if (operation) {
         await commitApiKeyOperationInTx(db, {
           accountId,
-          operationId,
+          claim: operation,
           kind: "revoke",
           targetKeyId: keyId,
           revokedCount: revoked ? 1 : 0,
@@ -920,15 +971,15 @@ export async function revokeAllApiKeys(
   pool: pg.Pool,
   accountId: string,
   sessionGuard?: ApiKeySessionGuard,
-  operationId?: string,
+  operation?: ApiKeyOperationClaim,
 ) {
   return transaction(pool, (db) =>
     withVerifiedAccount(db, accountId, sessionGuard, async () => {
       const revokedCount = await revokeActiveKeysInTx(db, accountId);
-      if (operationId) {
+      if (operation) {
         await commitApiKeyOperationInTx(db, {
           accountId,
-          operationId,
+          claim: operation,
           kind: "revoke_all",
           revokedCount,
         });

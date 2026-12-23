@@ -209,6 +209,16 @@ test("first visits share a writer, stale discard checks, failed saves block cros
   await count(reader, "1 item, 0 files");
   await reader.getByText("Temporary", { exact: true }).click();
   await click(reader, "Discard anonymous content");
+  await reader
+    .getByRole("dialog", { name: "Discard anonymous content?" })
+    .waitFor();
+  // Pressing Escape dismisses the confirmation modal while leaving the expanded Temporary banner intact!
+  await reader.keyboard.press("Escape");
+  await reader
+    .getByRole("dialog", { name: "Discard anonymous content?" })
+    .waitFor({ state: "detached" });
+  await button(reader, "Discard anonymous content").waitFor();
+  await click(reader, "Discard anonymous content");
   await click(writer, "+ Child");
   await text(writer).fill("Second");
   await button(reader, "Review updated counts").waitFor();

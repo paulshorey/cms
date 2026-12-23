@@ -144,15 +144,34 @@ export class Sync {
   private uploads = new Map<string, File>();
   private again = false;
   private retryAt = 0;
+  private rotatingCount = 0;
+  private rotationEpoch = 0;
+  private authPendingAfterRotation = false;
   constructor(
     public account: string,
     public space: Space,
     public draw: () => void,
-    public identity: (i?: Identity) => void,
+    public identity: (
+      i?: Identity,
+      authReason?: "session_lost" | "wrong_account",
+    ) => void,
     public preview = false,
   ) {
     this.key = account + "/" + space.id;
     this.path = "/workspaces/" + space.id;
+  }
+  beginSessionRotation() {
+    this.rotatingCount++;
+    this.rotationEpoch++;
+  }
+  endSessionRotation(rotated: boolean) {
+    if (rotated) this.rotationEpoch++;
+    this.rotatingCount = Math.max(0, this.rotatingCount - 1);
+    if (this.rotatingCount > 0) return;
+    if (rotated || this.authPendingAfterRotation) {
+      this.authPendingAfterRotation = false;
+      void this.sync(true);
+    }
   }
   get guest(): boolean {
     return false;
@@ -594,6 +613,8 @@ export class Sync {
     const { promise, resolve } = Promise.withResolvers<void>();
     this.cycle = promise;
     this.draw();
+    const cycleEpoch = this.rotationEpoch;
+    const cycleSawRotation = this.rotatingCount > 0;
     let current: Entry | undefined;
     try {
       if (!this.leader && !this.unsupported) {
@@ -660,26 +681,49 @@ export class Sync {
       if (this.stopped) return;
       if (e instanceof HttpError && e.code === "wrong_account") {
         this.stop();
-        this.identity();
+        this.identity(undefined, "wrong_account");
         return;
       }
       if (e instanceof HttpError && e.status === 401) {
-        // An in-flight sync request started before a password change or
-        // other-session sign-out rotated this tab's session cookie can return
-        // 401 after the replacement cookie is already valid. Probe /me bound to
-        // this.account before ending the browser session while preserving all
-        // queued mutation IDs and versions untouched.
+        // An in-flight sync request started before or during a same-account
+        // password change or other-session sign-out can observe 401 both before
+        // and immediately after the replacement cookie arrives. Always probe
+        // /me bound to this.account; if /me also returns 401 while a session
+        // rotation is in flight (or just settled), suspend sign-out without
+        // stopping Sync or touching queued mutation IDs/versions so rotation
+        // completion can re-verify under the resulting cookie.
+        const probeEpoch = this.rotationEpoch;
+        const probeRotating = this.rotatingCount > 0;
         try {
-          if (await this.verify()) this.again = true;
+          if (await this.verify()) {
+            this.authPendingAfterRotation = false;
+            this.again = true;
+          }
           return;
         } catch (verifyErr) {
           if (this.stopped) return;
           if (
             verifyErr instanceof HttpError &&
-            (verifyErr.status === 401 || verifyErr.code === "wrong_account")
+            verifyErr.code === "wrong_account"
           ) {
             this.stop();
-            this.identity();
+            this.identity(undefined, "wrong_account");
+            return;
+          }
+          if (verifyErr instanceof HttpError && verifyErr.status === 401) {
+            if (
+              this.rotatingCount > 0 ||
+              cycleSawRotation ||
+              probeRotating ||
+              cycleEpoch !== this.rotationEpoch ||
+              probeEpoch !== this.rotationEpoch
+            ) {
+              if (this.rotatingCount > 0) this.authPendingAfterRotation = true;
+              else this.again = true;
+              return;
+            }
+            this.stop();
+            this.identity(undefined, "session_lost");
             return;
           }
           this.retry(verifyErr instanceof HttpError ? verifyErr.delay : 0);

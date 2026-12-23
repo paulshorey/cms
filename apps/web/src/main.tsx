@@ -21,6 +21,7 @@ import { Pending } from "./guest-panel";
 import { recoverGuest } from "./guest-sync";
 import { Auth } from "./auth";
 import { AccountModal } from "./account";
+import type { ExternalAuthLoss } from "./api-key-lifecycle";
 import { ApiKeysModal } from "./api-keys";
 import "./style.css";
 
@@ -43,6 +44,7 @@ function Workspace({
       : "item";
   const [showApiKeys, setShowApiKeys] = useState(false);
   const [showAccount, setShowAccount] = useState(false);
+  const [externalAuthLoss, setExternalAuthLoss] = useState<ExternalAuthLoss>();
   const securityModalOpenRef = useRef(false);
   securityModalOpenRef.current = showApiKeys || showAccount;
   const deferredSignOutRef = useRef(false);
@@ -52,14 +54,16 @@ function Workspace({
         me.accountId,
         space,
         draw,
-        (next) => {
+        (next, authReason) => {
           if (next) {
             deferredSignOutRef.current = false;
+            setExternalAuthLoss(undefined);
             update(next);
             return;
           }
           if (securityModalOpenRef.current) {
             deferredSignOutRef.current = true;
+            setExternalAuthLoss(authReason ?? "session_lost");
             return;
           }
           update();
@@ -250,6 +254,7 @@ function Workspace({
         <ApiKeysModal
           me={me}
           activeWorkspaceId={space.id}
+          externalAuthLoss={externalAuthLoss}
           close={() => {
             setShowApiKeys(false);
             if (deferredSignOutRef.current) {
@@ -268,6 +273,7 @@ function Workspace({
       {showAccount && (
         <AccountModal
           me={me}
+          externalAuthLoss={externalAuthLoss}
           close={() => {
             setShowAccount(false);
             if (deferredSignOutRef.current) {
@@ -281,7 +287,8 @@ function Workspace({
             sync.stop();
             update();
           }}
-          onSessionRotated={() => void sync.sync(true)}
+          onSessionRotationStart={() => sync.beginSessionRotation()}
+          onSessionRotationEnd={(rotated) => sync.endSessionRotation(rotated)}
         />
       )}
       <Pending key={me.accountId} me={me} sync={sync} />

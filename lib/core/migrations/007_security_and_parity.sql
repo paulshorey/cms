@@ -22,12 +22,14 @@ CREATE INDEX ON api_keys (root_item_id) WHERE root_item_id IS NOT NULL;
 CREATE TABLE api_key_operations (
  account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
  operation_id uuid NOT NULL,
+ execution_id uuid NOT NULL,
  kind text NOT NULL CHECK (kind IN ('create', 'rotate', 'revoke', 'revoke_all')),
  status text NOT NULL CHECK (status IN ('pending', 'committed')),
  target_key_id uuid,
  created_key_id uuid,
  revoked_count integer NOT NULL DEFAULT 0 CHECK (revoked_count >= 0),
  recorded_at timestamptz NOT NULL DEFAULT now(),
+ expires_at timestamptz NOT NULL DEFAULT (now() + interval '5 minutes'),
  PRIMARY KEY (account_id, operation_id)
 );
 CREATE INDEX ON api_key_operations (account_id, recorded_at DESC);

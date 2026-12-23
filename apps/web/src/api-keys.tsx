@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   label,
-  type ApiKeyOperationKind,
   type ApiKeyOperationStatus,
   type ApiKeyScope,
   type ApiKeySummary,
@@ -10,6 +9,19 @@ import {
   type Item,
   type Snapshot,
 } from "@cms/core/model";
+import {
+  clearPersistedKeyOperation,
+  committedOperationNotice,
+  isKeyActive,
+  loadPersistedKeyOperation,
+  pendingOperationMessage,
+  persistKeyOperation,
+  postIssueAuthLossMessage,
+  reconcileOperationBanner,
+  type CreatedKey,
+  type ExternalAuthLoss,
+  type UnresolvedKeyOperation,
+} from "./api-key-lifecycle";
 import { Modal } from "./guest-panel";
 import {
   HttpError,
@@ -20,24 +32,8 @@ import {
 } from "./http";
 import { useVerifiedList } from "./verified-list";
 
-type CreatedKey = { key: ApiKeySummary; token: string };
+export { isKeyActive };
 type SubtreeOption = { id: string; text: string; path: string };
-type UnresolvedKeyOperation = {
-  operationId: string;
-  kind: ApiKeyOperationKind;
-  targetKeyId?: string;
-  keyName?: string;
-  draftGen?: number;
-  nameGen?: number;
-  workspaceId?: string;
-  hadSubtreeRoot?: boolean;
-};
-
-export function isKeyActive(key: ApiKeySummary) {
-  if (key.revokedAt) return false;
-  if (key.expiresAt && Date.parse(key.expiresAt) <= Date.now()) return false;
-  return true;
-}
 
 function buildSubtreeOptions(snapshot: Snapshot): SubtreeOption[] {
   const filesByItem = new Map<string, FileInfo[]>();
@@ -170,6 +166,8 @@ function keyError(error: unknown) {
       return "That API key request is still finishing on the server. Wait a moment and click Reload keys to verify the result.";
     if (error.code === "operation_already_committed")
       return "That API key request already completed on the server. Check Active keys below and rotate the new key to get a fresh copyable token.";
+    if (error.code === "operation_expired")
+      return "That delayed API key request expired before completing and was rolled back. Reload keys and try again.";
     if (error.code === "invalid_name")
       return "Enter a key name up to 100 characters.";
     if (error.code === "forbidden")
@@ -181,11 +179,13 @@ function keyError(error: unknown) {
 export function ApiKeysModal({
   me,
   activeWorkspaceId,
+  externalAuthLoss,
   close,
   onSessionExpired,
 }: {
   me: Identity;
   activeWorkspaceId: string;
+  externalAuthLoss?: ExternalAuthLoss;
   close: () => void;
   onSessionExpired?: () => void;
 }) {
@@ -216,6 +216,8 @@ export function ApiKeysModal({
   const createdRef = useRef<CreatedKey>(undefined);
   createdRef.current = created;
   const [createdPendingVerify, setCreatedPendingVerify] = useState(false);
+  const createdPendingVerifyRef = useRef(false);
+  createdPendingVerifyRef.current = createdPendingVerify;
   const [copiedKeyId, setCopiedKeyId] = useState<string>();
   const [copyError, setCopyError] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -237,47 +239,20 @@ export function ApiKeysModal({
   const authLostRef = useRef(false);
   authLostRef.current = authLost;
 
-  function setUnresolvedOp(next: UnresolvedKeyOperation | undefined) {
+  function setUnresolvedOp(
+    next: UnresolvedKeyOperation | undefined,
+    syncStorage = true,
+  ) {
     unresolvedOpRef.current = next;
     setUnresolvedOpState(next);
-  }
-
-  function pendingOperationMessage(op: UnresolvedKeyOperation) {
-    if (op.kind === "create") {
-      return "The previous key-creation request is still finishing on the server. Wait a moment and click Reload keys before retrying so you don’t create a duplicate key.";
-    }
-    if (op.kind === "rotate") {
-      return "The previous key-rotation request is still finishing on the server. Wait a moment and click Reload keys to verify the final result.";
-    }
-    if (op.kind === "revoke_all") {
-      return "The previous revoke-all request is still finishing on the server. Wait a moment and click Reload keys to verify remaining active keys.";
-    }
-    return "The previous key-revocation request is still finishing on the server. Wait a moment and click Reload keys to verify remaining active keys.";
-  }
-
-  function committedOperationNotice(
-    op: UnresolvedKeyOperation,
-    opStatus: Extract<ApiKeyOperationStatus, { status: "committed" }>,
-    loaded: ApiKeySummary[],
-  ) {
-    const createdMatch = opStatus.createdKeyId
-      ? loaded.find((k) => k.id === opStatus.createdKeyId)
-      : undefined;
-    if (op.kind === "create") {
-      return createdMatch
-        ? `API key "${createdMatch.name}" (${createdMatch.keyPrefix}…) finished creating on the server. Because its one-time response was interrupted, click Rotate on "${createdMatch.name}" (${createdMatch.keyPrefix}…) below to issue a fresh copyable token or Revoke if you don’t need it.`
-        : "The interrupted key-creation request finished on the server. Review Active keys below and rotate the new key to issue a fresh token.";
-    }
-    if (op.kind === "rotate") {
-      return createdMatch
-        ? `Replacement API key "${createdMatch.name}" (${createdMatch.keyPrefix}…) is now active and the previous key was revoked. Because the rotation response was interrupted, click Rotate on "${createdMatch.name}" (${createdMatch.keyPrefix}…) below to issue a fresh copyable token.`
-        : "The interrupted key rotation finished on the server. Click Rotate on the active replacement key below to issue a fresh copyable token.";
-    }
-    return "";
+    if (!syncStorage) return;
+    if (next) persistKeyOperation(me.accountId, next);
+    else clearPersistedKeyOperation(me.accountId);
   }
 
   function clearCreatedBanner() {
     createdRef.current = undefined;
+    createdPendingVerifyRef.current = false;
     setCreated(undefined);
     setCreatedPendingVerify(false);
     setCopiedKeyId(undefined);
@@ -291,7 +266,7 @@ export function ApiKeysModal({
     subtreeGenRef.current += 1;
     markKeysUnverified();
     clearCreatedBanner();
-    setUnresolvedOp(undefined);
+    setUnresolvedOp(undefined, false);
     setRecoveryNotice("");
     setCurrentPassword("");
     setSubtreeOptions([]);
@@ -362,6 +337,14 @@ export function ApiKeysModal({
           handleSessionAuthFailure(opErr, clearError);
           return "auth_failed";
         }
+        if (
+          createdRef.current &&
+          (op.kind === "revoke_all" ||
+            op.targetKeyId === createdRef.current.key.id)
+        ) {
+          createdPendingVerifyRef.current = true;
+          setCreatedPendingVerify(true);
+        }
         markKeysUnverified();
         if (clearError) {
           setError(
@@ -422,13 +405,17 @@ export function ApiKeysModal({
     }
 
     if (op && opStatus?.status === "pending") {
-      if (
-        createdRef.current &&
-        (op.kind === "revoke_all" ||
-          op.targetKeyId === createdRef.current.key.id)
-      ) {
-        setCreatedPendingVerify(true);
-      }
+      const nextBanner = reconcileOperationBanner(
+        op,
+        "pending",
+        loaded,
+        createdRef.current,
+        createdPendingVerifyRef.current,
+      );
+      createdRef.current = nextBanner.created;
+      createdPendingVerifyRef.current = nextBanner.pendingVerify;
+      setCreated(nextBanner.created);
+      setCreatedPendingVerify(nextBanner.pendingVerify);
       setRotatingId((prev) =>
         prev && loaded.some((k) => k.id === prev && !k.revokedAt)
           ? prev
@@ -441,21 +428,19 @@ export function ApiKeysModal({
 
     if (op && opStatus?.status === "committed") {
       setUnresolvedOp(undefined);
-      if (
-        op.kind === "revoke_all" ||
-        (op.targetKeyId && createdRef.current?.key.id === op.targetKeyId)
-      ) {
+      const nextBanner = reconcileOperationBanner(
+        op,
+        "committed",
+        loaded,
+        createdRef.current,
+        createdPendingVerifyRef.current,
+      );
+      if (!nextBanner.created) {
         clearCreatedBanner();
       } else {
-        const retained =
-          createdRef.current &&
-          loaded.some(
-            (k) => k.id === createdRef.current!.key.id && isKeyActive(k),
-          )
-            ? createdRef.current
-            : undefined;
-        createdRef.current = retained;
-        setCreated(retained);
+        createdRef.current = nextBanner.created;
+        createdPendingVerifyRef.current = false;
+        setCreated(nextBanner.created);
         setCreatedPendingVerify(false);
       }
       if (op.kind === "create") {
@@ -495,14 +480,17 @@ export function ApiKeysModal({
       setUnresolvedOp(undefined);
       setRecoveryNotice("");
     }
-    const retained =
-      createdRef.current &&
-      loaded.some((k) => k.id === createdRef.current!.key.id && isKeyActive(k))
-        ? createdRef.current
-        : undefined;
-    createdRef.current = retained;
-    setCreated(retained);
-    setCreatedPendingVerify(false);
+    const nextBanner = reconcileOperationBanner(
+      op,
+      "unknown",
+      loaded,
+      createdRef.current,
+      createdPendingVerifyRef.current,
+    );
+    createdRef.current = nextBanner.created;
+    createdPendingVerifyRef.current = nextBanner.pendingVerify;
+    setCreated(nextBanner.created);
+    setCreatedPendingVerify(nextBanner.pendingVerify);
     setRotatingId((prev) =>
       prev && loaded.some((k) => k.id === prev && !k.revokedAt)
         ? prev
@@ -531,11 +519,66 @@ export function ApiKeysModal({
     setPendingScopeReview(false);
     setSessionLost(false);
     setAccountChanged(false);
-    setUnresolvedOp(undefined);
     setRecoveryNotice("");
     clearCreatedBanner();
+    const persisted = loadPersistedKeyOperation(me.accountId);
+    if (persisted) {
+      if (persisted.kind === "create") {
+        if (persisted.keyName !== undefined) setName(persisted.keyName);
+        if (persisted.scope !== undefined) setScope(persisted.scope);
+        if (persisted.allWorkspaces !== undefined) {
+          setAllWorkspaces(persisted.allWorkspaces);
+        }
+        if (persisted.workspaceIds !== undefined) {
+          setSelected(persisted.workspaceIds);
+        }
+        if (
+          !persisted.allWorkspaces &&
+          persisted.workspaceIds?.length === 1 &&
+          persisted.rootItemId
+        ) {
+          const wsId = persisted.workspaceIds[0];
+          setRootByWorkspace((prev) => ({
+            ...prev,
+            [wsId]: persisted.rootItemId!,
+          }));
+        }
+        if (persisted.expiresInDays !== undefined) {
+          setExpiresInDays(persisted.expiresInDays);
+        }
+      }
+      const singleWs =
+        !persisted.allWorkspaces && persisted.workspaceIds?.length === 1
+          ? persisted.workspaceIds[0]
+          : undefined;
+      setUnresolvedOp(
+        {
+          ...persisted,
+          ...(persisted.kind === "create"
+            ? {
+                draftGen: createDraftGenRef.current,
+                nameGen: nameDraftGenRef.current,
+                workspaceId: singleWs,
+                hadSubtreeRoot: Boolean(persisted.rootItemId),
+              }
+            : {}),
+        },
+        false,
+      );
+    } else {
+      setUnresolvedOp(undefined, false);
+    }
     void refresh();
   }, [me.accountId]);
+
+  useEffect(() => {
+    if (!externalAuthLoss || authLostRef.current) return;
+    const syntheticErr =
+      externalAuthLoss === "wrong_account"
+        ? new HttpError(403, "wrong_account")
+        : new HttpError(401, "unauthenticated");
+    handleSessionAuthFailure(syntheticErr, !error);
+  }, [externalAuthLoss]);
 
   useEffect(() => {
     const prevWorkspaces = prevWorkspacesRef.current;
@@ -748,7 +791,24 @@ export function ApiKeysModal({
       singleWorkspaceId && subtreeState === "ready" && rootItemId
         ? rootItemId
         : null;
+    const wasRetryingUnresolved = Boolean(existingOp);
     const operationId = existingOp?.operationId ?? crypto.randomUUID();
+    const submittedWorkspaceIds = allWorkspaces ? [] : [...effectiveSelected];
+    const opMeta: UnresolvedKeyOperation = {
+      operationId,
+      kind: "create",
+      keyName: trimmed,
+      scope,
+      allWorkspaces,
+      workspaceIds: submittedWorkspaceIds,
+      rootItemId: submittedRootItemId,
+      expiresInDays,
+      draftGen: submittedDraftGen,
+      nameGen: submittedNameGen,
+      workspaceId: submittedWorkspaceId,
+      hadSubtreeRoot: Boolean(submittedRootItemId),
+    };
+    persistKeyOperation(me.accountId, opMeta);
     const submittedPassword = currentPassword;
     setCurrentPassword("");
     setRecoveryNotice("");
@@ -761,7 +821,7 @@ export function ApiKeysModal({
         name: trimmed,
         scope,
         allWorkspaces,
-        workspaceIds: allWorkspaces ? [] : effectiveSelected,
+        workspaceIds: submittedWorkspaceIds,
         rootItemId: submittedRootItemId,
         expiresInDays: expiresInDays ? Number(expiresInDays) : null,
         currentPassword: submittedPassword,
@@ -772,12 +832,11 @@ export function ApiKeysModal({
         clearCreatedBanner();
         markKeysUnverified();
         if (nameDraftGenRef.current === submittedNameGen) setName("");
-        setError(
-          `API key "${result.key.name}" (${result.key.keyPrefix}…) was created and remains active, but your session ended or changed accounts before verification finished, so its one-time token was cleared. Sign back in to the issuing account and rotate or revoke that key.`,
-        );
+        setError(postIssueAuthLossMessage("create", result.key));
         return;
       }
       createdRef.current = result;
+      createdPendingVerifyRef.current = false;
       setCreated(result);
       setCreatedPendingVerify(false);
       setCopiedKeyId(undefined);
@@ -808,9 +867,7 @@ export function ApiKeysModal({
       ]);
       const refreshOutcome = await refresh(false);
       if (refreshOutcome === "auth_failed") {
-        setError(
-          `API key "${result.key.name}" (${result.key.keyPrefix}…) was created and remains active, but your session ended or changed accounts before verification finished, so its one-time token was cleared. Sign back in to the issuing account and rotate or revoke that key.`,
-        );
+        setError(postIssueAuthLossMessage("create", result.key));
       } else if (refreshOutcome === "failed") {
         setError(
           "API key created—copy it above now. The full key list couldn’t be reloaded; click Reload keys once your connection returns to verify all keys.",
@@ -818,6 +875,16 @@ export function ApiKeysModal({
       }
     } catch (e) {
       if (authGen !== authGenRef.current || authLostRef.current) {
+        if (
+          isDefinitePreCommitReject(
+            e,
+            "operation_in_progress",
+            "operation_already_committed",
+          ) &&
+          !wasRetryingUnresolved
+        ) {
+          clearPersistedKeyOperation(me.accountId);
+        }
         clearCreatedBanner();
         markKeysUnverified();
         if (!isDefinitePreCommitReject(e)) {
@@ -834,18 +901,10 @@ export function ApiKeysModal({
           "operation_already_committed",
         )
       ) {
-        setUnresolvedOp(undefined);
+        if (!wasRetryingUnresolved) setUnresolvedOp(undefined);
         await handleDefiniteKeyReject(e);
       } else {
-        setUnresolvedOp({
-          operationId,
-          kind: "create",
-          keyName: trimmed,
-          draftGen: submittedDraftGen,
-          nameGen: submittedNameGen,
-          workspaceId: submittedWorkspaceId,
-          hadSubtreeRoot: Boolean(submittedRootItemId),
-        });
+        setUnresolvedOp(opMeta);
         const refreshOutcome = await refresh(false);
         if (refreshOutcome === "auth_failed") {
           setError(
@@ -900,7 +959,15 @@ export function ApiKeysModal({
       return;
     }
     const authGen = authGenRef.current;
+    const wasRetryingUnresolved = Boolean(existingOp);
     const operationId = existingOp?.operationId ?? crypto.randomUUID();
+    const opMeta: UnresolvedKeyOperation = {
+      operationId,
+      kind: "rotate",
+      targetKeyId: key.id,
+      keyName: key.name,
+    };
+    persistKeyOperation(me.accountId, opMeta);
     const submittedPassword = rotatePassword;
     setRotatePassword("");
     setRecoveryNotice("");
@@ -927,13 +994,12 @@ export function ApiKeysModal({
       if (authGen !== authGenRef.current || authLostRef.current) {
         clearCreatedBanner();
         markKeysUnverified();
-        setError(
-          `API key "${result.key.name}" (${result.key.keyPrefix}…) was rotated and the replacement remains active, but your session ended or changed accounts before verification finished, so its one-time token was cleared. Sign back in to the issuing account and rotate or revoke that replacement key.`,
-        );
+        setError(postIssueAuthLossMessage("rotate", result.key));
         return;
       }
       const nextCreated = { key: result.key, token: result.token };
       createdRef.current = nextCreated;
+      createdPendingVerifyRef.current = false;
       setCreated(nextCreated);
       setCreatedPendingVerify(false);
       setCopiedKeyId(undefined);
@@ -952,9 +1018,7 @@ export function ApiKeysModal({
       ]);
       const refreshOutcome = await refresh(false);
       if (refreshOutcome === "auth_failed") {
-        setError(
-          `API key "${result.key.name}" (${result.key.keyPrefix}…) was rotated and the replacement remains active, but your session ended or changed accounts before verification finished, so its one-time token was cleared. Sign back in to the issuing account and rotate or revoke that replacement key.`,
-        );
+        setError(postIssueAuthLossMessage("rotate", result.key));
       } else if (refreshOutcome === "failed") {
         setError(
           "API key rotated—copy the replacement key above now. The full key list couldn’t be reloaded; click Reload keys once your connection returns to verify all keys.",
@@ -976,6 +1040,9 @@ export function ApiKeysModal({
         "operation_already_committed",
       );
       if (authGen !== authGenRef.current || authLostRef.current) {
+        if (definitePreCommitReject && !wasRetryingUnresolved) {
+          clearPersistedKeyOperation(me.accountId);
+        }
         clearCreatedBanner();
         markKeysUnverified();
         if (!definitePreCommitReject) {
@@ -990,10 +1057,11 @@ export function ApiKeysModal({
       if (confirmedKeyRevoked && created?.key.id === key.id) {
         clearCreatedBanner();
       } else if (!definitePreCommitReject && created?.key.id === key.id) {
+        createdPendingVerifyRef.current = true;
         setCreatedPendingVerify(true);
       }
       if (definitePreCommitReject) {
-        setUnresolvedOp(undefined);
+        if (!wasRetryingUnresolved) setUnresolvedOp(undefined);
         if (scopeOrTargetUnavailable) {
           setRotatingId((prev) => (prev === key.id ? undefined : prev));
         }
@@ -1004,7 +1072,14 @@ export function ApiKeysModal({
       } else {
         setRotatingId((prev) => (prev === key.id ? undefined : prev));
         if (confirmedKeyRevoked) {
-          setUnresolvedOp(undefined);
+          if (
+            e instanceof HttpError &&
+            e.code === "operation_already_committed"
+          ) {
+            setUnresolvedOp(opMeta);
+          } else {
+            setUnresolvedOp(undefined);
+          }
           const nowIso = new Date().toISOString();
           keyList.setItems((prev) =>
             prev?.map((k) =>
@@ -1012,12 +1087,7 @@ export function ApiKeysModal({
             ),
           );
         } else {
-          setUnresolvedOp({
-            operationId,
-            kind: "rotate",
-            targetKeyId: key.id,
-            keyName: key.name,
-          });
+          setUnresolvedOp(opMeta);
         }
         const refreshOutcome = await refresh(false);
         if (refreshOutcome === "auth_failed") {
@@ -1067,7 +1137,15 @@ export function ApiKeysModal({
     )
       return;
     const authGen = authGenRef.current;
+    const wasRetryingUnresolved = Boolean(existingOp);
     const operationId = existingOp?.operationId ?? crypto.randomUUID();
+    const opMeta: UnresolvedKeyOperation = {
+      operationId,
+      kind: "revoke",
+      targetKeyId: key.id,
+      keyName: key.name,
+    };
+    persistKeyOperation(me.accountId, opMeta);
     setCurrentPassword("");
     setRotatePassword("");
     setRecoveryNotice("");
@@ -1135,21 +1213,17 @@ export function ApiKeysModal({
       if (confirmedGone && created?.key.id === key.id) {
         clearCreatedBanner();
       } else if (!definitePreCommitReject && created?.key.id === key.id) {
+        createdPendingVerifyRef.current = true;
         setCreatedPendingVerify(true);
       }
       if (definitePreCommitReject) {
-        setUnresolvedOp(undefined);
+        if (!wasRetryingUnresolved) setUnresolvedOp(undefined);
         await handleDefiniteKeyReject(e);
       } else {
         if (confirmedGone) {
           setUnresolvedOp(undefined);
         } else {
-          setUnresolvedOp({
-            operationId,
-            kind: "revoke",
-            targetKeyId: key.id,
-            keyName: key.name,
-          });
+          setUnresolvedOp(opMeta);
         }
         const refreshOutcome = await refresh(false);
         if (refreshOutcome === "auth_failed") {
@@ -1192,7 +1266,13 @@ export function ApiKeysModal({
     )
       return;
     const authGen = authGenRef.current;
+    const wasRetryingUnresolved = Boolean(existingOp);
     const operationId = existingOp?.operationId ?? crypto.randomUUID();
+    const opMeta: UnresolvedKeyOperation = {
+      operationId,
+      kind: "revoke_all",
+    };
+    persistKeyOperation(me.accountId, opMeta);
     setCurrentPassword("");
     setRotatePassword("");
     setRecoveryNotice("");
@@ -1240,14 +1320,14 @@ export function ApiKeysModal({
         return;
       }
       if (isDefinitePreCommitReject(e, "operation_in_progress")) {
-        setUnresolvedOp(undefined);
+        if (!wasRetryingUnresolved) setUnresolvedOp(undefined);
         await handleDefiniteKeyReject(e);
       } else {
-        setUnresolvedOp({
-          operationId,
-          kind: "revoke_all",
-        });
-        if (created) setCreatedPendingVerify(true);
+        setUnresolvedOp(opMeta);
+        if (created) {
+          createdPendingVerifyRef.current = true;
+          setCreatedPendingVerify(true);
+        }
         const refreshOutcome = await refresh(false);
         if (refreshOutcome === "auth_failed") {
           setError(

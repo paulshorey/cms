@@ -1182,12 +1182,16 @@ export function application({
       .parse(req.body);
     const parsedName = apiKeyNameSchema.safeParse(keyName);
     requireThat(parsedName.success, 422, "invalid_name");
+    let opClaim: { operationId: string; executionId: string } | undefined;
     if (operationId) {
-      await beginApiKeyOperation(pool, {
+      const started = await beginApiKeyOperation(pool, {
         accountId: res.locals.actor,
         operationId,
         kind: "create",
       });
+      if (!started.alreadyCommitted) {
+        opClaim = { operationId, executionId: started.executionId };
+      }
     }
     try {
       const guard = sessionGuardFor(req, res);
@@ -1211,13 +1215,13 @@ export function application({
           workspaceIds,
           rootItemId: rootItemId ?? null,
           expiresAt,
-          operationId,
+          operation: opClaim,
         },
         guard,
       );
       res.status(201).json(created);
     } catch (err) {
-      await abortApiKeyOperation(pool, res.locals.actor, operationId);
+      await abortApiKeyOperation(pool, res.locals.actor, opClaim);
       throw err;
     }
   });
@@ -1227,6 +1231,7 @@ export function application({
     const { operationId } = z
       .strictObject({ operationId: uuid.optional() })
       .parse(req.body ?? {});
+    let opClaim: { operationId: string; executionId: string } | undefined;
     if (operationId) {
       const started = await beginApiKeyOperation(pool, {
         accountId: res.locals.actor,
@@ -1237,15 +1242,18 @@ export function application({
         res.json({ ok: true, revokedCount: started.revokedCount });
         return;
       }
+      if (!started.alreadyCommitted) {
+        opClaim = { operationId, executionId: started.executionId };
+      }
     }
     try {
       const guard = sessionGuardFor(req, res);
       res.json({
         ok: true,
-        ...(await revokeAllApiKeys(pool, res.locals.actor, guard, operationId)),
+        ...(await revokeAllApiKeys(pool, res.locals.actor, guard, opClaim)),
       });
     } catch (err) {
-      await abortApiKeyOperation(pool, res.locals.actor, operationId);
+      await abortApiKeyOperation(pool, res.locals.actor, opClaim);
       throw err;
     }
   });
@@ -1274,13 +1282,17 @@ export function application({
         operationId: uuid.optional(),
       })
       .parse(req.body);
+    let opClaim: { operationId: string; executionId: string } | undefined;
     if (operationId) {
-      await beginApiKeyOperation(pool, {
+      const started = await beginApiKeyOperation(pool, {
         accountId: res.locals.actor,
         operationId,
         kind: "rotate",
         targetKeyId,
       });
+      if (!started.alreadyCommitted) {
+        opClaim = { operationId, executionId: started.executionId };
+      }
     }
     try {
       const guard = sessionGuardFor(req, res);
@@ -1304,11 +1316,11 @@ export function application({
         expectedAllWorkspaces,
         expectedWorkspaceIds,
         expectedRootItemId,
-        operationId,
+        operation: opClaim,
       });
       res.status(201).json(rotated);
     } catch (err) {
-      await abortApiKeyOperation(pool, res.locals.actor, operationId);
+      await abortApiKeyOperation(pool, res.locals.actor, opClaim);
       throw err;
     }
   });
@@ -1322,6 +1334,7 @@ export function application({
       typeof req.query.operationId === "string"
         ? uuid.parse(req.query.operationId)
         : undefined;
+    let opClaim: { operationId: string; executionId: string } | undefined;
     if (operationId) {
       const started = await beginApiKeyOperation(pool, {
         accountId: res.locals.actor,
@@ -1333,6 +1346,9 @@ export function application({
         res.json({ ok: true, revoked: started.revoked });
         return;
       }
+      if (!started.alreadyCommitted) {
+        opClaim = { operationId, executionId: started.executionId };
+      }
     }
     try {
       const guard = sessionGuardFor(req, res);
@@ -1343,11 +1359,11 @@ export function application({
           res.locals.actor,
           targetKeyId,
           guard,
-          operationId,
+          opClaim,
         )),
       });
     } catch (err) {
-      await abortApiKeyOperation(pool, res.locals.actor, operationId);
+      await abortApiKeyOperation(pool, res.locals.actor, opClaim);
       throw err;
     }
   });

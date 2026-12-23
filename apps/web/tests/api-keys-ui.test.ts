@@ -4961,6 +4961,59 @@ test("interrupted key rotation and creation blocked on PostgreSQL locks preserve
       )
       .waitFor();
 
+    // Closing and reopening the API keys modal while the timed-out creation is still pending preserves retry protection!
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await click(p, "API keys");
+    await dialog
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor();
+    assert.equal(
+      await dialog.getByLabel("Key name").inputValue(),
+      "Lock-Blocked Created Key",
+    );
+
+    // Attempting to submit a DIFFERENT key name while the unresolved creation is still pending is blocked locally!
+    await dialog.getByLabel("Key name").fill("Different Key While Pending");
+    await dialog.getByLabel("Current password").fill(password);
+    await dialog
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialog
+      .getByText(/A previous API key request hasn’t been verified yet/i)
+      .waitFor();
+
+    // Reopen to restore the persisted pending draft, exercise a failed status lookup (503) followed by a successful lookup and retry!
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    let failOpLookupOnce = true;
+    await p.route("**/api/v1/api-keys/operations/*", async (route) => {
+      if (failOpLookupOnce) {
+        failOpLookupOnce = false;
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await click(p, "API keys");
+    await dialog
+      .getByText(/Couldn’t load API keys\. Check your connection/i)
+      .waitFor();
+    await dialog
+      .getByRole("button", { name: "Reload keys", exact: true })
+      .click();
+    await dialog
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor();
+
     // Retrying Create API key while still pending reuses operationId -> 409 operation_in_progress, zero duplicate!
     await dialog.getByLabel("Current password").fill(password);
     await dialog
@@ -5007,4 +5060,665 @@ test("interrupted key rotation and creation blocked on PostgreSQL locks preserve
     1,
     "retrying an interrupted creation must never mint a duplicate API key",
   );
+
+  // --- PART 3: Aging a lock-blocked pending creation record past its lease deadline rolls back the original execution (409 operation_expired) when the lock releases, so a UI retry creates exact-once ---
+  const acctShareLock2 = await holdDbLock(
+    "SELECT id FROM accounts WHERE id = $1 FOR SHARE",
+    [paul.actor],
+  );
+  let agedServerCreatePromise!: Promise<Response>;
+  let expiredOpId = "";
+  try {
+    let interceptAgedCreate = true;
+    await p.route("**/api/v1/api-keys", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      const postBody = JSON.parse(route.request().postData() ?? "{}") as {
+        operationId?: string;
+      };
+      if (interceptAgedCreate) {
+        interceptAgedCreate = false;
+        expiredOpId = postBody.operationId ?? "";
+        const cookie = await browserCookieHeader();
+        agedServerCreatePromise = fetch(route.request().url(), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CMS": "1",
+            "X-Expected-Account-Id": paul.actor,
+            cookie,
+          },
+          body: route.request().postData() ?? "{}",
+        });
+        await acctShareLock2.waitForBlocked();
+        await route.abort("timedout");
+        return;
+      }
+      // On the post-expiry retry, release the original DB lock so BOTH the expired execution and the retry race to finalize!
+      await acctShareLock2.release();
+      await route.continue();
+    });
+
+    await dialog.getByLabel("Key name").fill("Aged Lease UI Key");
+    await dialog.getByLabel("Current password").fill(password);
+    await dialog
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialog
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor();
+    assert.ok(expiredOpId);
+
+    // Age the pending record past its 5-minute lease while the original server transaction is still waiting on acctShareLock2!
+    await db.query(
+      `UPDATE api_key_operations
+       SET expires_at = clock_timestamp() - interval '1 second'
+       WHERE account_id = $1 AND operation_id = $2`,
+      [paul.actor, expiredOpId],
+    );
+
+    // Reload keys -> status lookup now reports `unknown` because the lease expired (and the old execution has lost commit authority)!
+    await dialog
+      .getByRole("button", { name: "Reload keys", exact: true })
+      .click();
+    await dialog
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor({ state: "hidden" });
+    await dialog.getByText("Active keys (2)").waitFor();
+
+    // Retry Create API key -> releases acctShareLock2, original execution rolls back with 409 operation_expired, retry commits 201!
+    await dialog.getByLabel("Current password").fill(password);
+    await dialog
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    const agedTokenInput = dialog.getByLabel("API key for Aged Lease UI Key");
+    await agedTokenInput.waitFor();
+    const agedServerRes = await agedServerCreatePromise;
+    assert.equal(agedServerRes.status, 409);
+    assert.equal(
+      ((await agedServerRes.json()) as { code: string }).code,
+      "operation_expired",
+    );
+  } finally {
+    await acctShareLock2.release();
+  }
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  await dialog.getByText("Active keys (3)").waitFor();
+  const agedMatches = (
+    (await paul.call("/api-keys")) as {
+      id: string;
+      name: string;
+      revokedAt: string | null;
+    }[]
+  ).filter((k) => k.name === "Aged Lease UI Key");
+  assert.equal(agedMatches.length, 1);
+  assert.deepEqual(await paul.call(`/api-keys/operations/${expiredOpId}`), {
+    status: "unknown",
+  });
+});
+
+test("background Sync authentication loss immediately invalidates open API-key plaintext and delayed 201 responses, and withheld session-rotation responses survive obsolete 401 command + /me probes before Set-Cookie delivery", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const noteId = randomUUID();
+  await paul.call(`${paul.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: noteId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Withheld rotation sync seed" },
+  });
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const pOther = await (await browser.newContext()).newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  pOther.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  const signInPage = async (page: typeof p, pwd = password) => {
+    await page.setViewportSize({ width: 390, height: 840 });
+    await page.goto(origin + "/login");
+    await page.getByLabel("Username").fill("paul");
+    await page.getByLabel("Password").fill(pwd);
+    await click(page, "Sign in");
+    await load(page);
+  };
+
+  // --- PART 1 (R1 & O2): Stacked Modal Escape routing + Background Sync authentication loss immediately clears visible plaintext tokens and blocks delayed 201 create/rotate responses ---
+  await signInPage(p);
+  await click(p, "API keys");
+  const keyDialog = p.getByRole("dialog", { name: "API keys" });
+  await keyDialog.getByText("No active API keys.").waitFor();
+
+  // O2: When a second Modal is stacked over an open Modal, Escape dismisses ONLY the topmost active dialog!
+  await p.evaluate(() => {
+    const btns = Array.from(document.querySelectorAll("header button"));
+    btns
+      .find((b) => b.textContent?.trim() === "Account")
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  const stackedAccount = p.getByRole("dialog", { name: "Account & security" });
+  await stackedAccount.getByText(/Active sessions \(\d+\)/).waitFor();
+  await p.keyboard.press("Escape");
+  await stackedAccount.waitFor({ state: "detached" });
+  await keyDialog.getByText("No active API keys.").waitFor();
+
+  // 1a. Visible plaintext token + Copy key button disappear immediately when background Sync detects 401 (zero modal requests!)
+  await keyDialog.getByLabel("Key name").fill("Visible Before Bg 401");
+  await keyDialog.getByLabel("Current password").fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await keyDialog.getByLabel("API key for Visible Before Bg 401").waitFor();
+  assert.equal(await keyDialog.locator("input.key-secret").count(), 1);
+  assert.equal(
+    await keyDialog
+      .getByRole("button", { name: "Copy key", exact: true })
+      .count(),
+    1,
+  );
+
+  let modalRequestsDuringBgAuthLoss = 0;
+  await p.route("**/api/v1/api-keys**", async (route) => {
+    modalRequestsDuringBgAuthLoss++;
+    await route.continue();
+  });
+  let forceBgMe401 = true;
+  await p.route("**/api/v1/me", async (route) => {
+    if (forceBgMe401) {
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await p.evaluate(() => window.dispatchEvent(new Event("online")));
+  await keyDialog
+    .getByText(/Your session expired\. Sign in again to manage API keys/i)
+    .waitFor();
+  assert.equal(modalRequestsDuringBgAuthLoss, 0);
+  assert.equal(await keyDialog.locator("input.key-secret").count(), 0);
+  assert.equal(
+    await keyDialog
+      .getByRole("button", { name: "Copy key", exact: true })
+      .count(),
+    0,
+  );
+  assert.equal(
+    await keyDialog
+      .getByRole("button", { name: "Create API key", exact: true })
+      .count(),
+    0,
+  );
+  forceBgMe401 = false;
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await keyDialog
+    .getByRole("button", { name: "Sign in again", exact: true })
+    .click();
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  // 1b. Visible plaintext token disappears immediately when background Sync detects 403 wrong_account
+  await click(p, "API keys");
+  await keyDialog.getByText("Active keys (1)").waitFor();
+  await keyDialog.getByLabel("Key name").fill("Visible Before Bg Wrong Acct");
+  await keyDialog.getByLabel("Current password").fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await keyDialog
+    .getByLabel("API key for Visible Before Bg Wrong Acct")
+    .waitFor();
+  assert.equal(await keyDialog.locator("input.key-secret").count(), 1);
+
+  await p.route("**/api/v1/me", async (route) => {
+    await route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "wrong_account" }),
+    });
+  });
+  await p.evaluate(() => window.dispatchEvent(new Event("online")));
+  await keyDialog
+    .getByText(/This tab’s account changed\. Reload and try again/i)
+    .waitFor();
+  assert.equal(await keyDialog.locator("input.key-secret").count(), 0);
+  await keyDialog
+    .getByRole("button", { name: "Reload page", exact: true })
+    .waitFor();
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  // 1c. Delayed 201 create response AND delayed 201 rotate response arriving AFTER background Sync authentication loss cannot publish plaintext tokens!
+  await p.reload();
+  await load(p);
+  await click(p, "API keys");
+  await keyDialog.getByText("Active keys (2)").waitFor();
+
+  let releaseDelayedCreate!: () => void;
+  let markDelayedCreateReady!: () => void;
+  const delayedCreateReady = new Promise<void>((r) => {
+    markDelayedCreateReady = r;
+  });
+  const delayedCreateGate = new Promise<void>((r) => {
+    releaseDelayedCreate = r;
+  });
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "POST") {
+      const resp = await route.fetch();
+      assert.equal(resp.status(), 201);
+      markDelayedCreateReady();
+      await delayedCreateGate;
+      await route.fulfill({ response: resp });
+      return;
+    }
+    await route.continue();
+  });
+  await keyDialog.getByLabel("Key name").fill("Delayed Create Bg Loss");
+  await keyDialog.getByLabel("Current password").fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await delayedCreateReady;
+
+  await p.route("**/api/v1/me", async (route) => {
+    await route.fulfill({
+      status: 401,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "unauthenticated" }),
+    });
+  });
+  await p.evaluate(() => window.dispatchEvent(new Event("online")));
+  await keyDialog
+    .getByText(/Your session expired\. Sign in again to manage API keys/i)
+    .waitFor();
+
+  releaseDelayedCreate();
+  await keyDialog
+    .getByText(
+      /API key "Delayed Create Bg Loss" \(cms_k1_[0-9a-f]{8}…\) was created and remains active, but your session ended/,
+    )
+    .waitFor();
+  assert.equal(await keyDialog.locator("input.key-secret").count(), 0);
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  await p.reload();
+  await load(p);
+  await click(p, "API keys");
+  await keyDialog.getByText("Active keys (3)").waitFor();
+
+  let releaseDelayedRotate!: () => void;
+  let markDelayedRotateReady!: () => void;
+  const delayedRotateReady = new Promise<void>((r) => {
+    markDelayedRotateReady = r;
+  });
+  const delayedRotateGate = new Promise<void>((r) => {
+    releaseDelayedRotate = r;
+  });
+  await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    const resp = await route.fetch();
+    assert.equal(resp.status(), 201);
+    markDelayedRotateReady();
+    await delayedRotateGate;
+    await route.fulfill({ response: resp });
+  });
+  await keyDialog
+    .getByRole("button", { name: "Rotate", exact: true })
+    .first()
+    .click();
+  await keyDialog.getByLabel(/Confirm password to rotate/).fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await delayedRotateReady;
+
+  await p.route("**/api/v1/me", async (route) => {
+    await route.fulfill({
+      status: 401,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "unauthenticated" }),
+    });
+  });
+  await p.evaluate(() => window.dispatchEvent(new Event("online")));
+  await keyDialog
+    .getByText(/Your session expired\. Sign in again to manage API keys/i)
+    .waitFor();
+
+  releaseDelayedRotate();
+  await keyDialog
+    .getByText(
+      /was rotated and the replacement remains active, but your session ended/,
+    )
+    .waitFor();
+  assert.equal(await keyDialog.locator("input.key-secret").count(), 0);
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  const browserCookieHeader = async () =>
+    (await context.cookies(origin))
+      .map((c) => `${c.name}=${c.value}`)
+      .join("; ");
+
+  const installSetCookieInContext = async (setCookie: string | null) => {
+    if (!setCookie) return;
+    const firstPair = setCookie.split(";")[0] ?? "";
+    const eq = firstPair.indexOf("=");
+    if (eq <= 0) return;
+    await context.addCookies([
+      {
+        name: firstPair.slice(0, eq).trim(),
+        value: firstPair.slice(eq + 1).trim(),
+        url: origin,
+      },
+    ]);
+  };
+
+  // --- PART 2 (R2): Withhold account-rotation responses until obsolete command AND /me probe both return 401, then deliver replacement cookie ---
+  await p.reload();
+  await load(p);
+  await signInPage(pOther);
+  await click(p, "Withheld rotation sync seed");
+  const accDialog = p.getByRole("dialog", { name: "Account & security" });
+
+  // 2a. Withheld POST /sessions/revoke-others response after PostgreSQL committed rotation:
+  // obsolete command returns 401 AND Sync's /me verification returns 401 BEFORE replacement Set-Cookie arrives!
+  let releaseCmdRevoke!: () => void;
+  let markCmdRevokeHeld!: () => void;
+  const cmdRevokeHeld = new Promise<void>((r) => {
+    markCmdRevokeHeld = r;
+  });
+  const cmdRevokeGate = new Promise<void>((r) => {
+    releaseCmdRevoke = r;
+  });
+  const revokeCmdMutations: { mutationId: string; baseVersion: string }[] = [];
+  let holdFirstRevokeCmd = true;
+  await p.route("**/api/v1/workspaces/*/commands", async (route) => {
+    const body = JSON.parse(route.request().postData() ?? "{}") as {
+      mutationId: string;
+      baseVersion: string;
+    };
+    revokeCmdMutations.push({
+      mutationId: body.mutationId,
+      baseVersion: body.baseVersion,
+    });
+    if (holdFirstRevokeCmd) {
+      holdFirstRevokeCmd = false;
+      markCmdRevokeHeld();
+      await cmdRevokeGate;
+    }
+    await route.continue();
+  });
+
+  await p
+    .getByLabel("Text")
+    .fill("Saved after withheld revoke-others 401 ordering");
+  await cmdRevokeHeld;
+
+  let markMe401DuringRevoke!: () => void;
+  const me401DuringRevoke = new Promise<void>((r) => {
+    markMe401DuringRevoke = r;
+  });
+  let watchingMe401Revoke = false;
+  await p.route("**/api/v1/me", async (route) => {
+    const resp = await route.fetch();
+    if (watchingMe401Revoke && resp.status() === 401) {
+      markMe401DuringRevoke();
+    }
+    await route.fulfill({ response: resp });
+  });
+
+  await p.route("**/api/v1/sessions/revoke-others", async (route) => {
+    // Use Node fetch so Playwright does NOT install Set-Cookie into `context`
+    // until after the obsolete command AND Sync's /me probe both receive 401!
+    const oldCookie = await browserCookieHeader();
+    const serverResp = await fetch(route.request().url(), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": paul.actor,
+        cookie: oldCookie,
+      },
+      body: route.request().postData() ?? "{}",
+    });
+    assert.equal(serverResp.status, 200);
+    const respText = await serverResp.text();
+    const setCookie = serverResp.headers.get("set-cookie");
+    assert.ok(setCookie);
+
+    watchingMe401Revoke = true;
+    releaseCmdRevoke();
+    await me401DuringRevoke;
+    watchingMe401Revoke = false;
+
+    await installSetCookieInContext(setCookie);
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: respText,
+    });
+  });
+
+  await click(p, "Account");
+  await accDialog.getByText(/Active sessions \([23]\)/).waitFor();
+  p.once("dialog", (d) => void d.accept());
+  await accDialog
+    .getByRole("button", { name: "Sign out other sessions", exact: true })
+    .click();
+  await accDialog.getByText(/Signed out \d+ other browser session/).waitFor();
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await accDialog.waitFor({ state: "hidden" });
+
+  await load(p);
+  assert.equal(await p.getByLabel("Username").count(), 0);
+  assert.equal(revokeCmdMutations.length, 2);
+  assert.deepEqual(revokeCmdMutations[1], revokeCmdMutations[0]);
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  // 2b. Withheld POST /account/password response after committed edit + server password rotation:
+  // obsolete command returns 401 AND Sync's /me verification returns 401 BEFORE replacement Set-Cookie arrives!
+  let releaseCmdPw!: () => void;
+  let markCmdPwCommitted!: () => void;
+  const cmdPwCommitted = new Promise<void>((r) => {
+    markCmdPwCommitted = r;
+  });
+  const cmdPwGate = new Promise<void>((r) => {
+    releaseCmdPw = r;
+  });
+  const pwCmdMutations: { mutationId: string; baseVersion: string }[] = [];
+  let interceptPwCmdOnce = true;
+  await p.route("**/api/v1/workspaces/*/commands", async (route) => {
+    const body = JSON.parse(route.request().postData() ?? "{}") as {
+      mutationId: string;
+      baseVersion: string;
+    };
+    pwCmdMutations.push({
+      mutationId: body.mutationId,
+      baseVersion: body.baseVersion,
+    });
+    if (interceptPwCmdOnce) {
+      interceptPwCmdOnce = false;
+      const committed = await route.fetch();
+      assert.equal(committed.status(), 200);
+      markCmdPwCommitted();
+      await cmdPwGate;
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await p
+    .getByLabel("Text")
+    .fill("Committed edit recovered across withheld password rotation");
+  await cmdPwCommitted;
+
+  let markMe401DuringPw!: () => void;
+  const me401DuringPw = new Promise<void>((r) => {
+    markMe401DuringPw = r;
+  });
+  let watchingMe401Pw = false;
+  await p.route("**/api/v1/me", async (route) => {
+    const resp = await route.fetch();
+    if (watchingMe401Pw && resp.status() === 401) {
+      markMe401DuringPw();
+    }
+    await route.fulfill({ response: resp });
+  });
+
+  const nextPassword = "withheld-rotated-pass-2027!";
+  await p.route("**/api/v1/account/password", async (route) => {
+    const oldCookie = await browserCookieHeader();
+    const serverResp = await fetch(route.request().url(), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": paul.actor,
+        cookie: oldCookie,
+      },
+      body: route.request().postData() ?? "{}",
+    });
+    assert.equal(serverResp.status, 200);
+    const respText = await serverResp.text();
+    const setCookie = serverResp.headers.get("set-cookie");
+    assert.ok(setCookie);
+
+    watchingMe401Pw = true;
+    releaseCmdPw();
+    await me401DuringPw;
+    watchingMe401Pw = false;
+
+    await installSetCookieInContext(setCookie);
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: respText,
+    });
+  });
+
+  await click(p, "Account");
+  await accDialog.getByText("Active sessions (1)").waitFor();
+  await accDialog.getByLabel("Current password").fill(password);
+  await accDialog
+    .getByLabel("New password", { exact: true })
+    .fill(nextPassword);
+  await accDialog.getByLabel("Confirm new password").fill(nextPassword);
+  await accDialog
+    .getByRole("button", { name: "Update password", exact: true })
+    .click();
+  await accDialog.getByText(/Password updated\./).waitFor();
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await accDialog.waitFor({ state: "hidden" });
+
+  await load(p);
+  assert.equal(await p.getByLabel("Username").count(), 0);
+  assert.equal(pwCmdMutations.length, 2);
+  assert.deepEqual(pwCmdMutations[1], pwCmdMutations[0]);
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  const itemAfterWithheldPw = (
+    await db.query<{ body: string; version: string; receipts: number }>(
+      `SELECT i.body, i.version::text AS version,
+         (SELECT count(*)::int FROM mutation_receipts WHERE workspace_id = $1 AND mutation_id = $3) AS receipts
+       FROM items i
+       WHERE i.workspace_id = $1 AND i.id = $2`,
+      [paul.w, noteId, pwCmdMutations[0].mutationId],
+    )
+  ).rows[0];
+  assert.equal(
+    itemAfterWithheldPw.body,
+    "Committed edit recovered across withheld password rotation",
+  );
+  assert.equal(itemAfterWithheldPw.version, "3");
+  assert.equal(itemAfterWithheldPw.receipts, 1);
+
+  // 2c. Failed rotation path (session genuinely expired before rotation completes):
+  // Sync suspends during in-flight rotation, rotation fails 401, closing modal signs out cleanly, and re-signing in preserves unsaved edit!
+  let abortFailedRotCmd = true;
+  await p.route("**/api/v1/workspaces/*/commands", async (route) => {
+    if (abortFailedRotCmd) {
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  await p
+    .getByLabel("Text")
+    .fill("Unsaved edit preserved across failed rotation sign-out");
+  await p
+    .getByRole("status")
+    .filter({ hasText: /Saved on this device/ })
+    .waitFor();
+
+  await click(p, "Account");
+  await accDialog.getByText("Active sessions (1)").waitFor();
+
+  // Invalidate all sessions for paul in PostgreSQL so rotation genuinely fails 401!
+  await db.query("DELETE FROM session WHERE sess->>'accountId' = $1", [
+    paul.actor,
+  ]);
+  await p.route("**/api/v1/account/password", async (route) => {
+    const resp = await route.fetch();
+    assert.equal(resp.status(), 401);
+    await p.evaluate(() => window.dispatchEvent(new Event("online")));
+    await new Promise((r) => setTimeout(r, 80));
+    await route.fulfill({ response: resp });
+  });
+
+  await accDialog.getByLabel("Current password").fill(nextPassword);
+  await accDialog
+    .getByLabel("New password", { exact: true })
+    .fill("unused-failed-rot-2027!");
+  await accDialog
+    .getByLabel("Confirm new password")
+    .fill("unused-failed-rot-2027!");
+  await accDialog
+    .getByRole("button", { name: "Update password", exact: true })
+    .click();
+  await accDialog
+    .getByText(/Your session expired\. Sign in again to manage your account/i)
+    .waitFor();
+
+  abortFailedRotCmd = false;
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await accDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await p.getByLabel("Username").waitFor();
+
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(nextPassword);
+  await click(p, "Sign in");
+  await load(p);
+  const afterFailedRotReauth = (
+    await db.query<{ body: string; version: string }>(
+      "SELECT body, version::text AS version FROM items WHERE workspace_id = $1 AND id = $2",
+      [paul.w, noteId],
+    )
+  ).rows[0];
+  assert.equal(
+    afterFailedRotReauth.body,
+    "Unsaved edit preserved across failed rotation sign-out",
+  );
+  assert.equal(afterFailedRotReauth.version, "4");
 });
