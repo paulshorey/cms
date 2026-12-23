@@ -255,27 +255,28 @@ export function reconcileOperationBanner(
   if (!current) {
     return { created: undefined, pendingVerify: false };
   }
-  if (op && (resolution === "pending" || resolution === "unknown")) {
-    const affectsCurrent =
-      op.kind === "revoke_all" || op.targetKeyId === current.key.id;
-    return {
-      created: current,
-      pendingVerify: currentlyPendingVerify || affectsCurrent,
-    };
-  }
-  if (
-    op &&
-    resolution === "committed" &&
-    (op.kind === "revoke_all" ||
-      (op.targetKeyId !== undefined && current.key.id === op.targetKeyId))
-  ) {
-    return { created: undefined, pendingVerify: false };
-  }
   const activeInInventory = loaded.some(
     (k) => k.id === current.key.id && isKeyActive(k),
   );
+  if (!activeInInventory) {
+    return { created: undefined, pendingVerify: false };
+  }
+  const affectsCurrent = Boolean(
+    op &&
+    (op.kind === "revoke_all" ||
+      (op.targetKeyId !== undefined && current.key.id === op.targetKeyId)),
+  );
+  if (affectsCurrent && resolution === "committed") {
+    return { created: undefined, pendingVerify: false };
+  }
+  if (op && (resolution === "pending" || resolution === "unknown")) {
+    return {
+      created: current,
+      pendingVerify: affectsCurrent,
+    };
+  }
   return {
-    created: activeInInventory ? current : undefined,
+    created: current,
     pendingVerify: false,
   };
 }

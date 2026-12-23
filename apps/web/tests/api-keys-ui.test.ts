@@ -3400,7 +3400,9 @@ test("pre-commit interrupted same-key rotation restores the uncopied plaintext b
   assert.equal(await keyDialog.getByText(/Copy this API key now/).count(), 0);
   await p.unrouteAll({ behavior: "ignoreErrors" });
   await keyDialog.getByRole("button", { name: "Close", exact: true }).click();
-  await keyDialog.waitFor({ state: "hidden" });
+  await p.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+  await p.goto(origin);
+  await load(p);
 
   // --- 2. AccountModal wrong_account across initial load, supplementary key load + delayed 200 /sessions, mutation, and post-mutation refresh ---
   const accDialog = p.getByRole("dialog", { name: "Account & security" });
@@ -3433,6 +3435,9 @@ test("pre-commit interrupted same-key rotation restores the uncopied plaintext b
     .waitFor();
   await accDialog.getByRole("button", { name: "Close", exact: true }).click();
   await p.unrouteAll({ behavior: "ignoreErrors" });
+  await p.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+  await p.goto(origin);
+  await load(p);
 
   // 2b. Supplementary GET /api-keys returns 403 wrong_account while initial GET /sessions is delayed ->
   // clears password inputs, hides controls, and delayed 200 GET /sessions arriving afterward cannot restore stale controls!
@@ -3503,6 +3508,9 @@ test("pre-commit interrupted same-key rotation restores the uncopied plaintext b
   assert.equal(await accDialog.getByText("This browser").count(), 0);
   await accDialog.getByRole("button", { name: "Close", exact: true }).click();
   await p.unrouteAll({ behavior: "ignoreErrors" });
+  await p.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+  await p.goto(origin);
+  await load(p);
 
   // 2c. Password mutation returning 403 wrong_account clears form, hides actions, and shows Reload page!
   await click(p, "Account");
@@ -3537,6 +3545,9 @@ test("pre-commit interrupted same-key rotation restores the uncopied plaintext b
     .waitFor();
   await accDialog.getByRole("button", { name: "Close", exact: true }).click();
   await p.unrouteAll({ behavior: "ignoreErrors" });
+  await p.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+  await p.goto(origin);
+  await load(p);
 
   // 2d. Successful session mutation (Sign out other sessions) followed by 403 wrong_account on post-mutation GET /sessions refresh!
   const ctxOther = await browser.newContext();
@@ -3726,7 +3737,9 @@ test("delayed 201 key creation and rotation responses arriving after subtree 401
 
     await p.unrouteAll({ behavior: "ignoreErrors" });
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
-    await dialog.waitFor({ state: "hidden" });
+    await p.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+    await p.goto(origin);
+    await load(p);
   }
 
   // --- 2. Delayed 201 key rotation racing concurrent subtree 401 (with 503 GET /api-keys) AND wrong_account (with 200 GET /api-keys) ---
@@ -3822,7 +3835,9 @@ test("delayed 201 key creation and rotation responses arriving after subtree 401
 
     await p.unrouteAll({ behavior: "ignoreErrors" });
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
-    await dialog.waitFor({ state: "hidden" });
+    await p.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+    await p.goto(origin);
+    await load(p);
   }
 
   // --- 3. Suspended uncopied token (after failed pre-commit rotation + failed 503 refresh) stays permanently cleared once a retry encounters 401 ---
@@ -6889,4 +6904,612 @@ test("delayed and unmounted operation-status reconciliations cannot erase a newe
     1,
     "the single expired-unrevoked replacement row exposes Rotate for reactivation",
   );
+});
+
+test("modal-detected authentication loss immediately stops Sync and unmounts the previous account's workspace on Close or Escape while preserving isolated queued drafts, and pending unrelated key operations immediately clear independently revoked or expired displayed tokens on inventory reload", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const editor = await client("editor");
+  const noteId = randomUUID();
+  await paul.call(
+    `${paul.path}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  await paul.call(`${paul.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: noteId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Modal auth loss seed note" },
+  });
+
+  async function holdAccountShareLock(accountId: string) {
+    const locker = await db.connect();
+    await locker.query("BEGIN");
+    await locker.query("SELECT id FROM accounts WHERE id = $1 FOR SHARE", [
+      accountId,
+    ]);
+    const holderPid = (
+      await locker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+    ).rows[0].pid;
+
+    async function waitForBlocked() {
+      for (let i = 0; i < 150; i++) {
+        const waiting = await db.query<{ n: number }>(
+          `SELECT count(*)::int AS n
+           FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> $1
+             AND wait_event_type = 'Lock'`,
+          [holderPid],
+        );
+        if ((waiting.rows[0]?.n ?? 0) >= 1) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error("Timed out waiting for blocked key mutation");
+    }
+
+    let released = false;
+    async function release() {
+      if (released) return;
+      released = true;
+      try {
+        await locker.query("COMMIT");
+      } finally {
+        locker.release();
+      }
+    }
+    return { waitForBlocked, release };
+  }
+
+  const browser = await chromium.launch();
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  ctxA.setDefaultTimeout(10000);
+  ctxB.setDefaultTimeout(10000);
+  const pA = await ctxA.newPage();
+  const pB = await ctxB.newPage();
+  const errors: string[] = [];
+  pA.on("pageerror", (e) => errors.push("A:" + e.name + ": " + e.message));
+  pB.on("pageerror", (e) => errors.push("B:" + e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  const signInAs = async (page: typeof pA, user: string) => {
+    await page.setViewportSize({ width: 390, height: 840 });
+    await page.goto(origin + "/login");
+    await page.getByLabel("Username").fill(user);
+    await page.getByLabel("Password").fill(password);
+    await click(page, "Sign in");
+    await load(page);
+  };
+  await signInAs(pA, "paul");
+  await signInAs(pB, "paul");
+
+  const accountDialog = pA.getByRole("dialog", { name: "Account & security" });
+  const keyDialog = pA.getByRole("dialog", { name: "API keys" });
+  const keyDialogB = pB.getByRole("dialog", { name: "API keys" });
+
+  // --- PART 1 (Finding 1): Modal is the FIRST component to detect authentication loss (401 & wrong_account) ---
+  // 1a. Account & security fails reload once (503), retries and detects 401 first, then user clicks ordinary Close ->
+  // workspace disappears IMMEDIATELY without any additional network or focus event!
+  await click(pA, "Account");
+  await accountDialog.getByText(/Active sessions \(\d+\)/).waitFor();
+
+  let sessionsStep1 = 0;
+  let accountKeysStep1 = 0;
+  let postDismissWorkspaceRequests = 0;
+  await pA.route("**/api/v1/**", async (route) => {
+    const url = route.request().url();
+    if (
+      url.endsWith("/api/v1/sessions") &&
+      route.request().method() === "GET"
+    ) {
+      sessionsStep1++;
+      if (sessionsStep1 === 1) {
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+      return;
+    }
+    if (
+      url.endsWith("/api/v1/api-keys") &&
+      route.request().method() === "GET"
+    ) {
+      accountKeysStep1++;
+      if (accountKeysStep1 === 1) {
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+      return;
+    }
+    if (url.includes("/workspaces/") || url.endsWith("/api/v1/me")) {
+      postDismissWorkspaceRequests++;
+    }
+    await route.continue();
+  });
+
+  await accountDialog
+    .getByRole("button", { name: "Reload sessions", exact: true })
+    .click();
+  await accountDialog.getByText(/Couldn’t load active sessions/i).waitFor();
+  await accountDialog
+    .getByRole("button", { name: "Reload sessions", exact: true })
+    .click();
+  await accountDialog
+    .getByRole("button", { name: "Sign in again", exact: true })
+    .waitFor();
+
+  postDismissWorkspaceRequests = 0;
+  await accountDialog
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
+  await pA.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+  assert.equal(
+    await pA.getByText("Modal auth loss seed note").count(),
+    0,
+    "previous account's workspace disappears immediately on Close without focus or Sync requests",
+  );
+  assert.equal(postDismissWorkspaceRequests, 0);
+  await pA.unrouteAll({ behavior: "ignoreErrors" });
+
+  // 1b. API keys fails reload once (503), retries and detects 401 first while an unsaved queued edit is held in IndexedDB,
+  // then user presses Escape -> workspace disappears IMMEDIATELY and queued draft recovers on re-sign-in!
+  await pA.getByLabel("Username").fill("paul");
+  await pA.getByLabel("Password").fill(password);
+  await click(pA, "Sign in");
+  await load(pA);
+
+  let held401Mutation: { mutationId: string; baseVersion: string } | undefined;
+  let release401HeldCmd!: () => void;
+  let mark401HeldCmdStarted!: () => void;
+  const held401CmdStarted = new Promise<void>((r) => {
+    mark401HeldCmdStarted = r;
+  });
+  const held401CmdGate = new Promise<void>((r) => {
+    release401HeldCmd = r;
+  });
+  let holdFirst401Cmd = true;
+  const recovered401Commits: { mutationId: string; baseVersion: string }[] = [];
+  await pA.route("**/api/v1/workspaces/*/commands", async (route) => {
+    const body = JSON.parse(route.request().postData() ?? "{}") as {
+      mutationId: string;
+      baseVersion: string;
+    };
+    if (holdFirst401Cmd) {
+      holdFirst401Cmd = false;
+      held401Mutation = {
+        mutationId: body.mutationId,
+        baseVersion: body.baseVersion,
+      };
+      mark401HeldCmdStarted();
+      await held401CmdGate;
+      await route.abort("failed");
+      return;
+    }
+    recovered401Commits.push({
+      mutationId: body.mutationId,
+      baseVersion: body.baseVersion,
+    });
+    await route.continue();
+  });
+
+  await click(pA, "Modal auth loss seed note");
+  await pA
+    .locator("textarea")
+    .fill("Paul private queued draft before modal 401");
+  await held401CmdStarted;
+  assert.ok(held401Mutation?.mutationId);
+
+  await click(pA, "API keys");
+  await keyDialog.getByText("No active API keys.").waitFor();
+  let keysStep1b = 0;
+  let postEscapeWorkspaceRequests = 0;
+  await pA.route("**/api/v1/**", async (route) => {
+    const url = route.request().url();
+    if (
+      url.endsWith("/api/v1/api-keys") &&
+      route.request().method() === "GET"
+    ) {
+      keysStep1b++;
+      if (keysStep1b === 1) {
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated" }),
+      });
+      return;
+    }
+    if (url.includes("/workspaces/") || url.endsWith("/api/v1/me")) {
+      postEscapeWorkspaceRequests++;
+    }
+    await route.fallback();
+  });
+  await keyDialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await keyDialog.getByText(/Couldn’t load API keys/i).waitFor();
+  await keyDialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await keyDialog
+    .getByRole("button", { name: "Sign in again", exact: true })
+    .waitFor();
+
+  postEscapeWorkspaceRequests = 0;
+  await pA.keyboard.press("Escape");
+  await pA.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+  assert.equal(
+    await pA.getByText("Paul private queued draft before modal 401").count(),
+    0,
+  );
+  assert.equal(postEscapeWorkspaceRequests, 0);
+  release401HeldCmd();
+  await pA.unroute("**/api/v1/**");
+
+  // Sign back in as Paul -> queued edit from 1b commits exact-once with original mutationId and baseVersion!
+  await pA.getByLabel("Username").fill("paul");
+  await pA.getByLabel("Password").fill(password);
+  await click(pA, "Sign in");
+  await load(pA);
+  await pA
+    .getByText("Paul private queued draft before modal 401")
+    .first()
+    .waitFor();
+  await pA.getByText("Synced").waitFor();
+  assert.deepEqual(recovered401Commits, [held401Mutation]);
+  await pA.unrouteAll({ behavior: "ignoreErrors" });
+
+  // 1c. wrong_account detected first inside modal while an unsaved queued edit is held in IndexedDB ->
+  // dismissal (Escape / Close) immediately removes Paul's workspace, signing in as Editor CANNOT display Paul's draft,
+  // and signing back in as Paul recovers Paul's draft with its exact original mutationId and baseVersion!
+  let heldDraftMutation:
+    { mutationId: string; baseVersion: string } | undefined;
+  let releaseHeldCommand!: () => void;
+  let markHeldCommandStarted!: () => void;
+  const heldCommandStarted = new Promise<void>((r) => {
+    markHeldCommandStarted = r;
+  });
+  const heldCommandGate = new Promise<void>((r) => {
+    releaseHeldCommand = r;
+  });
+  let holdFirstDraftCommand = true;
+  const recoveredDraftCommits: { mutationId: string; baseVersion: string }[] =
+    [];
+  await pA.route("**/api/v1/workspaces/*/commands", async (route) => {
+    const body = JSON.parse(route.request().postData() ?? "{}") as {
+      mutationId: string;
+      baseVersion: string;
+    };
+    if (holdFirstDraftCommand) {
+      holdFirstDraftCommand = false;
+      heldDraftMutation = {
+        mutationId: body.mutationId,
+        baseVersion: body.baseVersion,
+      };
+      markHeldCommandStarted();
+      await heldCommandGate;
+      await route.abort("failed");
+      return;
+    }
+    recoveredDraftCommits.push({
+      mutationId: body.mutationId,
+      baseVersion: body.baseVersion,
+    });
+    await route.continue();
+  });
+
+  await click(pA, "Paul private queued draft before modal 401");
+  await pA.locator("textarea").fill("Paul secret unsaved queued draft");
+  await heldCommandStarted;
+  assert.ok(heldDraftMutation?.mutationId);
+
+  // Open Account & security while the draft command is still unsaved in Paul's IndexedDB queue!
+  await click(pA, "Account");
+  await accountDialog.getByText(/Active sessions \(\d+\)/).waitFor();
+
+  // Simulate cookie switching to another account -> Reload sessions receives 403 wrong_account first!
+  await pA.route("**/api/v1/sessions", async (route) => {
+    await route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "wrong_account" }),
+    });
+  });
+  await pA.route("**/api/v1/api-keys", async (route) => {
+    await route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "wrong_account" }),
+    });
+  });
+  await accountDialog
+    .getByRole("button", { name: "Reload sessions", exact: true })
+    .click();
+  await accountDialog
+    .getByRole("button", { name: "Reload page", exact: true })
+    .waitFor();
+
+  // Dismiss via Escape -> Paul's workspace disappears IMMEDIATELY (zero network/focus required)!
+  await pA.keyboard.press("Escape");
+  await pA.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+  assert.equal(
+    await pA.getByText("Paul secret unsaved queued draft").count(),
+    0,
+  );
+  releaseHeldCommand();
+  await pA.unroute("**/api/v1/sessions");
+  await pA.unroute("**/api/v1/api-keys");
+
+  // Sign in as a DIFFERENT account (`editor`, who is a member of the same workspace!) -> NEVER sees Paul's queued draft!
+  await pA.getByLabel("Username").fill("editor");
+  await pA.getByLabel("Password").fill(password);
+  await click(pA, "Sign in");
+  await load(pA);
+  await pA
+    .getByText("Paul private queued draft before modal 401")
+    .first()
+    .waitFor();
+  assert.equal(
+    await pA.getByText("Paul secret unsaved queued draft").count(),
+    0,
+    "different account signing into the shared workspace must never see Paul's queued IndexedDB draft",
+  );
+  assert.equal(recoveredDraftCommits.length, 0);
+
+  // Sign out of `editor` and sign back into `paul` -> Paul's queued draft recovers with its exact original mutationId and baseVersion!
+  await click(pA, "Sign out");
+  await pA.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+  await pA.getByLabel("Username").fill("paul");
+  await pA.getByLabel("Password").fill(password);
+  await click(pA, "Sign in");
+  await load(pA);
+  await pA.getByText("Paul secret unsaved queued draft").first().waitFor();
+  await pA.getByText("Synced").waitFor();
+  assert.deepEqual(recoveredDraftCommits, [heldDraftMutation]);
+  await pA.unrouteAll({ behavior: "ignoreErrors" });
+
+  // --- PART 2 (Finding 2): Pending unrelated key operation immediately clears an independently peer-revoked or expired displayed token on inventory reload ---
+  const cookieHeaderA = async () =>
+    (await ctxA.cookies(origin)).map((c) => `${c.name}=${c.value}`).join("; ");
+
+  await click(pA, "API keys");
+  await keyDialog.getByText("No active API keys.").waitFor();
+
+  // Create Key A (target of pending rotation) and dismiss its banner
+  await keyDialog.getByLabel("Key name").fill("Pending Rotation Key A");
+  await keyDialog.getByLabel("Current password").fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await keyDialog.getByLabel("API key for Pending Rotation Key A").waitFor();
+  pA.once("dialog", (d) => void d.accept());
+  await keyDialog.getByRole("button", { name: "Done", exact: true }).click();
+
+  // Create Key B, leaving Key B's plaintext token and Copy key button visible!
+  await keyDialog.getByLabel("Key name").fill("Displayed Revoked Key B");
+  await keyDialog.getByLabel("Current password").fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await keyDialog.getByLabel("API key for Displayed Revoked Key B").waitFor();
+  assert.equal(await keyDialog.locator("input.key-secret").count(), 1);
+  assert.equal(
+    await keyDialog
+      .getByRole("button", { name: "Copy key", exact: true })
+      .count(),
+    1,
+  );
+
+  // Start rotating Key A: admit rotation A as `pending` in PostgreSQL api_key_operations (while pre-lock scrypt is in flight)
+  // as Browser A times out AND initial GET /api-keys fails (503)!
+  let pendingRotAOpId = "";
+  pA.once("dialog", (d) => void d.accept());
+  const rowKeyA = keyDialog
+    .locator(".key-row")
+    .filter({ hasText: "Pending Rotation Key A" });
+  await rowKeyA.getByRole("button", { name: "Rotate", exact: true }).click();
+  await rowKeyA
+    .getByLabel("Confirm password to rotate Pending Rotation Key A")
+    .fill(password);
+
+  let failFirstInventory = true;
+  await pA.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    const parsed = JSON.parse(route.request().postData() ?? "{}") as {
+      operationId: string;
+    };
+    pendingRotAOpId = parsed.operationId;
+    const targetId = route
+      .request()
+      .url()
+      .split("/api-keys/")[1]!
+      .split("/")[0]!;
+    await db.query(
+      `INSERT INTO api_key_operations(
+         account_id, operation_id, execution_id, kind, status, target_key_id, recorded_at, expires_at
+       ) VALUES ($1, $2, $3, 'rotate', 'pending', $4, clock_timestamp(), clock_timestamp() + interval '5 minutes')`,
+      [paul.actor, pendingRotAOpId, randomUUID(), targetId],
+    );
+    await route.abort("timedout");
+  });
+  await pA.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "GET" && failFirstInventory) {
+      failFirstInventory = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await rowKeyA
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await keyDialog
+    .getByText(
+      /The rotation response was interrupted and active keys couldn’t be reloaded/i,
+    )
+    .waitFor();
+
+  // While inventory refresh failed and unrelated rotation A is pending, Key B's uncopied token is still preserved
+  assert.equal(await keyDialog.locator("input.key-secret").count(), 1);
+
+  // Browser B revokes Key B while rotation A is STILL `pending` in PostgreSQL!
+  await click(pB, "API keys");
+  const rowBOnPeer = keyDialogB
+    .locator(".key-row")
+    .filter({ hasText: "Displayed Revoked Key B" });
+  await rowBOnPeer.waitFor();
+  pB.once("dialog", (d) => void d.accept());
+  await rowBOnPeer.getByRole("button", { name: "Revoke", exact: true }).click();
+  await rowBOnPeer.waitFor({ state: "hidden" });
+  await keyDialogB.getByRole("button", { name: "Close", exact: true }).click();
+  await keyDialogB.waitFor({ state: "hidden" });
+
+  // Browser A clicks Reload keys while rotation A is STILL pending -> inventory reports Key B revoked,
+  // so Key B's plaintext token and Copy key button MUST disappear IMMEDIATELY!
+  await pA.unrouteAll({ behavior: "ignoreErrors" });
+  await keyDialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await keyDialog
+    .getByText(
+      /The previous key-rotation request is still finishing on the server/i,
+    )
+    .waitFor();
+  assert.equal(
+    await keyDialog.locator("input.key-secret").count(),
+    0,
+    "revoked key B's plaintext token disappears immediately even while unrelated rotation A remains pending",
+  );
+  assert.equal(
+    await keyDialog
+      .getByRole("button", { name: "Copy key", exact: true })
+      .count(),
+    0,
+  );
+
+  // Expire rotation A's lease so Reload keys tombstones it as `cancelled` and unblocks the next step
+  await db.query(
+    "UPDATE api_key_operations SET expires_at = clock_timestamp() - interval '1 second' WHERE account_id = $1 AND operation_id = $2",
+    [paul.actor, pendingRotAOpId],
+  );
+  await keyDialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await keyDialog.getByText("Active keys (1)").waitFor();
+
+  // Also verify an independently EXPIRED displayed key C disappears immediately on Reload keys while an unrelated operation is pending!
+  await keyDialog.getByLabel("Key name").fill("Displayed Expired Key C");
+  await keyDialog.getByLabel("Current password").fill(password);
+  await keyDialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await keyDialog.getByLabel("API key for Displayed Expired Key C").waitFor();
+  const keyCId = ((await paul.call("/api-keys")) as ApiKeySummary[]).find(
+    (k) => k.name === "Displayed Expired Key C",
+  )!.id;
+
+  let lockRotA2: Awaited<ReturnType<typeof holdAccountShareLock>> | undefined;
+  let serverRotA2Promise!: Promise<Response>;
+  try {
+    pA.once("dialog", (d) => void d.accept());
+    const replRowA = keyDialog
+      .locator(".key-row")
+      .filter({ hasText: "Pending Rotation Key A" })
+      .first();
+    await replRowA.getByRole("button", { name: "Rotate", exact: true }).click();
+    await replRowA
+      .getByLabel("Confirm password to rotate Pending Rotation Key A")
+      .fill(password);
+
+    await pA.route("**/api/v1/api-keys/*/rotate", async (route) => {
+      lockRotA2 = await holdAccountShareLock(paul.actor);
+      const cookie = await cookieHeaderA();
+      serverRotA2Promise = fetch(route.request().url(), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CMS": "1",
+          "X-Expected-Account-Id": paul.actor,
+          cookie,
+        },
+        body: route.request().postData() ?? "{}",
+      });
+      await lockRotA2.waitForBlocked();
+      // Expire Key C BEFORE the interrupted rotation's automatic Reload keys inventory check runs!
+      await db.query(
+        "UPDATE api_keys SET expires_at = now() - interval '1 minute' WHERE id = $1",
+        [keyCId],
+      );
+      await route.abort("timedout");
+    });
+
+    await replRowA
+      .getByRole("button", { name: "Confirm rotate", exact: true })
+      .click();
+    await keyDialog
+      .getByText(
+        /The previous key-rotation request is still finishing on the server/i,
+      )
+      .waitFor();
+    assert.equal(
+      await keyDialog.locator("input.key-secret").count(),
+      0,
+      "expired key C's plaintext token disappears immediately when inventory reload runs alongside an unrelated pending operation",
+    );
+    assert.equal(
+      await keyDialog
+        .getByRole("button", { name: "Copy key", exact: true })
+        .count(),
+      0,
+    );
+
+    await lockRotA2!.release();
+    assert.equal((await serverRotA2Promise).status, 201);
+  } finally {
+    await lockRotA2?.release();
+  }
+  await pA.unrouteAll({ behavior: "ignoreErrors" });
+
+  let discardPrompts = 0;
+  pA.on("dialog", (d) => {
+    discardPrompts++;
+    void d.accept();
+  });
+  await keyDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await keyDialog.waitFor({ state: "hidden" });
+  assert.equal(discardPrompts, 0);
 });

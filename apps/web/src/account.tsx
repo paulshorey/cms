@@ -65,6 +65,7 @@ export function AccountModal({
   me,
   externalAuthLoss,
   close,
+  onAuthLoss,
   onSessionExpired,
   onSessionRotationStart,
   onSessionRotationEnd,
@@ -72,6 +73,7 @@ export function AccountModal({
   me: Identity;
   externalAuthLoss?: ExternalAuthLoss;
   close: () => void;
+  onAuthLoss?: (reason: ExternalAuthLoss) => void;
   onSessionExpired?: () => void;
   onSessionRotationStart?: () => void;
   onSessionRotationEnd?: (rotated: boolean) => void;
@@ -91,14 +93,24 @@ export function AccountModal({
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const authGenRef = useRef(0);
+  const mountedRef = useRef(true);
   const authLost = sessionLost || accountChanged;
   const authLostRef = useRef(false);
   authLostRef.current = authLost;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sessionList.invalidateRefreshes();
+    };
+  }, []);
 
   function handleAccountAuthFailure(
     err: HttpError,
     updateError = true,
     customMessage?: string,
+    notifyParent = true,
   ) {
     authGenRef.current += 1;
     authLostRef.current = true;
@@ -110,6 +122,8 @@ export function AccountModal({
     setConfirmPassword("");
     setRevokeApiKeys(false);
     setStatus("");
+    const reason: ExternalAuthLoss =
+      err.code === "wrong_account" ? "wrong_account" : "session_lost";
     setSessionLost(err.status === 401);
     setAccountChanged(err.code === "wrong_account");
     if (updateError) {
@@ -120,11 +134,13 @@ export function AccountModal({
             : accountError(err)),
       );
     }
+    if (notifyParent) onAuthLoss?.(reason);
   }
 
   async function refresh(
     clearError = true,
   ): Promise<"ok" | "auth_failed" | "failed" | "stale"> {
+    if (!mountedRef.current) return "stale";
     if (authLostRef.current) return "auth_failed";
     const authGen = authGenRef.current;
     const ticket = sessionList.beginRefresh();
@@ -132,6 +148,7 @@ export function AccountModal({
     void request<ApiKeySummary[]>("/api-keys", me.accountId)
       .then((keys) => {
         if (
+          mountedRef.current &&
           ticket.isCurrent() &&
           authGen === authGenRef.current &&
           !authLostRef.current
@@ -141,6 +158,7 @@ export function AccountModal({
       })
       .catch((err) => {
         if (
+          !mountedRef.current ||
           !ticket.isCurrent() ||
           authGen !== authGenRef.current ||
           authLostRef.current
@@ -155,6 +173,7 @@ export function AccountModal({
 
     try {
       const loaded = await request<SessionSummary[]>("/sessions", me.accountId);
+      if (!mountedRef.current) return "stale";
       if (authGen !== authGenRef.current || authLostRef.current) {
         return "auth_failed";
       }
@@ -164,6 +183,7 @@ export function AccountModal({
       if (clearError) setError("");
       return "ok";
     } catch (err) {
+      if (!mountedRef.current) return "stale";
       if (authGen !== authGenRef.current || authLostRef.current) {
         return "auth_failed";
       }
@@ -206,7 +226,7 @@ export function AccountModal({
       externalAuthLoss === "wrong_account"
         ? new HttpError(403, "wrong_account")
         : new HttpError(401, "unauthenticated");
-    handleAccountAuthFailure(syntheticErr, !error);
+    handleAccountAuthFailure(syntheticErr, !error, undefined, false);
   }, [externalAuthLoss]);
 
   async function handleAccountFailure(

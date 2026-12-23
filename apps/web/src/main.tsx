@@ -45,32 +45,47 @@ function Workspace({
   const [showApiKeys, setShowApiKeys] = useState(false);
   const [showAccount, setShowAccount] = useState(false);
   const [externalAuthLoss, setExternalAuthLoss] = useState<ExternalAuthLoss>();
-  const securityModalOpenRef = useRef(false);
-  securityModalOpenRef.current = showApiKeys || showAccount;
+  const openModalsRef = useRef({ apiKeys: false, account: false });
+  openModalsRef.current = { apiKeys: showApiKeys, account: showAccount };
   const deferredSignOutRef = useRef(false);
+  const authHandlerRef = useRef<
+    (next?: Identity, authReason?: ExternalAuthLoss) => void
+  >(() => {});
   const [sync] = useState(
     () =>
       new Sync(
         me.accountId,
         space,
         draw,
-        (next, authReason) => {
-          if (next) {
-            deferredSignOutRef.current = false;
-            setExternalAuthLoss(undefined);
-            update(next);
-            return;
-          }
-          if (securityModalOpenRef.current) {
-            deferredSignOutRef.current = true;
-            setExternalAuthLoss(authReason ?? "session_lost");
-            return;
-          }
-          update();
-        },
+        (next, authReason) => authHandlerRef.current(next, authReason),
         mode === "preview",
       ),
   );
+  const finishAuthLoss = () => {
+    deferredSignOutRef.current = false;
+    sync.stop();
+    update();
+  };
+  const reportAuthLoss = (reason: ExternalAuthLoss) => {
+    sync.stop();
+    setTransfer(undefined);
+    draw();
+    if (openModalsRef.current.apiKeys || openModalsRef.current.account) {
+      deferredSignOutRef.current = true;
+      setExternalAuthLoss(reason);
+      return;
+    }
+    finishAuthLoss();
+  };
+  authHandlerRef.current = (next, authReason) => {
+    if (next) {
+      deferredSignOutRef.current = false;
+      setExternalAuthLoss(undefined);
+      update(next);
+      return;
+    }
+    reportAuthLoss(authReason ?? "session_lost");
+  };
   const [notice, setNotice] = useState("");
   const [transfer, setTransfer] = useState<Intent | undefined>(() =>
     resume(me.accountId),
@@ -255,18 +270,19 @@ function Workspace({
           me={me}
           activeWorkspaceId={space.id}
           externalAuthLoss={externalAuthLoss}
+          onAuthLoss={reportAuthLoss}
           close={() => {
+            openModalsRef.current.apiKeys = false;
             setShowApiKeys(false);
-            if (deferredSignOutRef.current) {
-              deferredSignOutRef.current = false;
-              sync.stop();
-              update();
+            if (deferredSignOutRef.current && !openModalsRef.current.account) {
+              finishAuthLoss();
             }
           }}
           onSessionExpired={() => {
-            deferredSignOutRef.current = false;
-            sync.stop();
-            update();
+            openModalsRef.current = { apiKeys: false, account: false };
+            setShowApiKeys(false);
+            setShowAccount(false);
+            finishAuthLoss();
           }}
         />
       )}
@@ -274,18 +290,19 @@ function Workspace({
         <AccountModal
           me={me}
           externalAuthLoss={externalAuthLoss}
+          onAuthLoss={reportAuthLoss}
           close={() => {
+            openModalsRef.current.account = false;
             setShowAccount(false);
-            if (deferredSignOutRef.current) {
-              deferredSignOutRef.current = false;
-              sync.stop();
-              update();
+            if (deferredSignOutRef.current && !openModalsRef.current.apiKeys) {
+              finishAuthLoss();
             }
           }}
           onSessionExpired={() => {
-            deferredSignOutRef.current = false;
-            sync.stop();
-            update();
+            openModalsRef.current = { apiKeys: false, account: false };
+            setShowApiKeys(false);
+            setShowAccount(false);
+            finishAuthLoss();
           }}
           onSessionRotationStart={() => sync.beginSessionRotation()}
           onSessionRotationEnd={(rotated) => sync.endSessionRotation(rotated)}
@@ -297,7 +314,7 @@ function Workspace({
         <select
           aria-label="Workspace"
           value={space.id}
-          disabled={sync.failed}
+          disabled={sync.failed || Boolean(externalAuthLoss)}
           onChange={(e) => void go(e.target.value)}
         >
           {me.workspaces.map((s) => (
@@ -308,7 +325,7 @@ function Workspace({
         </select>
         {!sync.preview && (
           <button
-            disabled={!sync.online || sync.failed}
+            disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
             onClick={async () => {
               const name = prompt("Workspace name")?.trim();
               if (!name) return;
@@ -329,7 +346,7 @@ function Workspace({
             <button
               key={target}
               aria-pressed={mode === target}
-              disabled={sync.failed}
+              disabled={sync.failed || Boolean(externalAuthLoss)}
               onClick={() => {
                 if (target === mode) return;
                 const selected =
@@ -357,27 +374,32 @@ function Workspace({
         </small>
         {me.transfers !== false && (
           <button
-            disabled={!sync.online || sync.failed}
+            disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
             onClick={() => setTransfer({ mode: "backup", workspace: space.id })}
           >
             Backup &amp; restore
           </button>
         )}
         <button
-          disabled={!sync.online || sync.failed}
+          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
           onClick={() => setShowApiKeys(true)}
         >
           API keys
         </button>
         <button
-          disabled={!sync.online || sync.failed}
+          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
           onClick={() => setShowAccount(true)}
         >
           Account
         </button>
-        <button onClick={() => void sync.sync(true)}>Sync</button>
         <button
-          disabled={!sync.online || sync.failed}
+          disabled={Boolean(externalAuthLoss)}
+          onClick={() => void sync.sync(true)}
+        >
+          Sync
+        </button>
+        <button
+          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
           onClick={() => void logout()}
         >
           Sign out

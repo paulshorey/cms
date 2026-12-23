@@ -183,12 +183,14 @@ export function ApiKeysModal({
   activeWorkspaceId,
   externalAuthLoss,
   close,
+  onAuthLoss,
   onSessionExpired,
 }: {
   me: Identity;
   activeWorkspaceId: string;
   externalAuthLoss?: ExternalAuthLoss;
   close: () => void;
+  onAuthLoss?: (reason: ExternalAuthLoss) => void;
   onSessionExpired?: () => void;
 }) {
   const keyList = useVerifiedList<ApiKeySummary>();
@@ -278,7 +280,25 @@ export function ApiKeysModal({
     setCopyError(false);
   }
 
-  function handleSessionAuthFailure(err: HttpError, updateError = true) {
+  function applyBannerState(nextBanner: {
+    created: CreatedKey | undefined;
+    pendingVerify: boolean;
+  }) {
+    if (!nextBanner.created) {
+      clearCreatedBanner();
+      return;
+    }
+    createdRef.current = nextBanner.created;
+    createdPendingVerifyRef.current = nextBanner.pendingVerify;
+    setCreated(nextBanner.created);
+    setCreatedPendingVerify(nextBanner.pendingVerify);
+  }
+
+  function handleSessionAuthFailure(
+    err: HttpError,
+    updateError = true,
+    notifyParent = true,
+  ) {
     authGenRef.current += 1;
     authLostRef.current = true;
     keyList.invalidateRefreshes();
@@ -294,9 +314,12 @@ export function ApiKeysModal({
     setPendingScopeReview(false);
     createDraftGenRef.current += 1;
     nameDraftGenRef.current += 1;
+    const reason: ExternalAuthLoss =
+      err.code === "wrong_account" ? "wrong_account" : "session_lost";
     setSessionLost(err.status === 401);
     setAccountChanged(err.code === "wrong_account");
     if (updateError) setError(keyError(err));
+    if (notifyParent) onAuthLoss?.(reason);
   }
 
   function confirmDiscardUncopiedToken(
@@ -434,6 +457,16 @@ export function ApiKeysModal({
         return "auth_failed";
       }
       if (!ticket.fail()) return "stale";
+      if (
+        op &&
+        createdRef.current &&
+        (op.kind === "revoke_all" ||
+          op.targetKeyId === createdRef.current.key.id)
+      ) {
+        createdPendingVerifyRef.current = true;
+        setCreatedPendingVerify(true);
+      }
+      if (op) markKeysUnverified();
       if (clearError) {
         setError(
           "Couldn’t load API keys. Check your connection and try again.",
@@ -480,17 +513,15 @@ export function ApiKeysModal({
       op &&
       (opStatus?.status === "pending" || opStatus?.status === "unknown")
     ) {
-      const nextBanner = reconcileOperationBanner(
-        op,
-        opStatus.status,
-        loaded,
-        createdRef.current,
-        createdPendingVerifyRef.current,
+      applyBannerState(
+        reconcileOperationBanner(
+          op,
+          opStatus.status,
+          loaded,
+          createdRef.current,
+          createdPendingVerifyRef.current,
+        ),
       );
-      createdRef.current = nextBanner.created;
-      createdPendingVerifyRef.current = nextBanner.pendingVerify;
-      setCreated(nextBanner.created);
-      setCreatedPendingVerify(nextBanner.pendingVerify);
       setRotatingId((prev) =>
         prev && loaded.some((k) => k.id === prev && !k.revokedAt)
           ? prev
@@ -503,21 +534,15 @@ export function ApiKeysModal({
 
     if (op && opStatus?.status === "committed") {
       clearUnresolvedOpIfMatches(op.operationId);
-      const nextBanner = reconcileOperationBanner(
-        op,
-        "committed",
-        loaded,
-        createdRef.current,
-        createdPendingVerifyRef.current,
+      applyBannerState(
+        reconcileOperationBanner(
+          op,
+          "committed",
+          loaded,
+          createdRef.current,
+          createdPendingVerifyRef.current,
+        ),
       );
-      if (!nextBanner.created) {
-        clearCreatedBanner();
-      } else {
-        createdRef.current = nextBanner.created;
-        createdPendingVerifyRef.current = false;
-        setCreated(nextBanner.created);
-        setCreatedPendingVerify(false);
-      }
       if (op.kind === "create") {
         if (
           op.nameGen !== undefined &&
@@ -557,17 +582,15 @@ export function ApiKeysModal({
       clearUnresolvedOpIfMatches(op.operationId);
       setRecoveryNotice("");
     }
-    const nextBanner = reconcileOperationBanner(
-      op,
-      "cancelled",
-      loaded,
-      createdRef.current,
-      createdPendingVerifyRef.current,
+    applyBannerState(
+      reconcileOperationBanner(
+        op,
+        "cancelled",
+        loaded,
+        createdRef.current,
+        createdPendingVerifyRef.current,
+      ),
     );
-    createdRef.current = nextBanner.created;
-    createdPendingVerifyRef.current = nextBanner.pendingVerify;
-    setCreated(nextBanner.created);
-    setCreatedPendingVerify(nextBanner.pendingVerify);
     setRotatingId((prev) =>
       prev && loaded.some((k) => k.id === prev && !k.revokedAt)
         ? prev
@@ -654,7 +677,7 @@ export function ApiKeysModal({
       externalAuthLoss === "wrong_account"
         ? new HttpError(403, "wrong_account")
         : new HttpError(401, "unauthenticated");
-    handleSessionAuthFailure(syntheticErr, !error);
+    handleSessionAuthFailure(syntheticErr, !error, false);
   }, [externalAuthLoss]);
 
   useEffect(() => {
