@@ -39,6 +39,7 @@ export type ApiKeyScope = z.infer<typeof apiKeyScopeSchema>;
 export type ApiKeyOperationKind = "create" | "rotate" | "revoke" | "revoke_all";
 export type ApiKeyOperationStatus =
   | { status: "unknown" }
+  | { status: "cancelled" }
   | {
       status: "pending";
       kind: ApiKeyOperationKind;

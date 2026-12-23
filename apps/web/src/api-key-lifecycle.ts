@@ -18,6 +18,7 @@ export type PersistedKeyOperation = {
   workspaceIds?: string[];
   rootItemId?: string | null;
   expiresInDays?: string;
+  recordedAt?: number;
 };
 
 export type UnresolvedKeyOperation = PersistedKeyOperation & {
@@ -33,6 +34,7 @@ const VALID_KINDS = new Set<ApiKeyOperationKind>([
   "revoke",
   "revoke_all",
 ]);
+export const API_KEY_OP_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 const memoryPendingOps = new Map<string, PersistedKeyOperation>();
 
@@ -57,6 +59,7 @@ function toPersistedOperation(
     ...(op.expiresInDays !== undefined
       ? { expiresInDays: op.expiresInDays }
       : {}),
+    recordedAt: op.recordedAt ?? Date.now(),
   };
 }
 
@@ -101,6 +104,15 @@ export function loadPersistedKeyOperation(
         typeof parsed.kind === "string" &&
         VALID_KINDS.has(parsed.kind as ApiKeyOperationKind)
       ) {
+        const recordedAt =
+          typeof parsed.recordedAt === "number" ? parsed.recordedAt : undefined;
+        if (
+          recordedAt !== undefined &&
+          Date.now() - recordedAt > API_KEY_OP_RETENTION_MS
+        ) {
+          clearPersistedKeyOperation(accountId);
+          return undefined;
+        }
         const clean: PersistedKeyOperation = {
           operationId: parsed.operationId,
           kind: parsed.kind as ApiKeyOperationKind,
@@ -127,6 +139,7 @@ export function loadPersistedKeyOperation(
           ...(typeof parsed.expiresInDays === "string"
             ? { expiresInDays: parsed.expiresInDays }
             : {}),
+          ...(recordedAt !== undefined ? { recordedAt } : {}),
         };
         memoryPendingOps.set(accountId, clean);
         return clean;
@@ -189,7 +202,7 @@ export function postIssueAuthLossMessage(
 
 export function reconcileOperationBanner(
   op: UnresolvedKeyOperation | undefined,
-  resolution: "pending" | "committed" | "unknown",
+  resolution: "pending" | "committed" | "cancelled" | "unknown",
   loaded: ApiKeySummary[],
   current: CreatedKey | undefined,
   currentlyPendingVerify: boolean,
@@ -197,7 +210,7 @@ export function reconcileOperationBanner(
   if (!current) {
     return { created: undefined, pendingVerify: false };
   }
-  if (op && resolution === "pending") {
+  if (op && (resolution === "pending" || resolution === "unknown")) {
     const affectsCurrent =
       op.kind === "revoke_all" || op.targetKeyId === current.key.id;
     return {

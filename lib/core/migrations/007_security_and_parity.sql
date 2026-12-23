@@ -24,7 +24,7 @@ CREATE TABLE api_key_operations (
  operation_id uuid NOT NULL,
  execution_id uuid NOT NULL,
  kind text NOT NULL CHECK (kind IN ('create', 'rotate', 'revoke', 'revoke_all')),
- status text NOT NULL CHECK (status IN ('pending', 'committed')),
+ status text NOT NULL CHECK (status IN ('pending', 'committed', 'cancelled')),
  target_key_id uuid,
  created_key_id uuid,
  revoked_count integer NOT NULL DEFAULT 0 CHECK (revoked_count >= 0),

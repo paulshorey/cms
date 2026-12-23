@@ -46,6 +46,7 @@ import {
   mutate,
   mutateBatch,
   provision,
+  reconcileApiKeyOperation,
   requireThat,
   reserveLoginAttempt,
   reservePasswordReset,
@@ -1154,6 +1155,27 @@ export function application({
     const operationId = uuid.parse(req.params.operationId);
     res.json(
       await getApiKeyOperationStatus(pool, res.locals.actor, operationId),
+    );
+  });
+
+  api.post("/api-keys/operations/:operationId", async (req, res) => {
+    requireSession(res);
+    const operationId = uuid.parse(req.params.operationId);
+    const { kind, targetKeyId } = z
+      .strictObject({
+        kind: z.enum(["create", "rotate", "revoke", "revoke_all"]),
+        targetKeyId: uuid.nullable().optional(),
+      })
+      .parse(req.body ?? {});
+    const guard = sessionGuardFor(req, res);
+    res.json(
+      await reconcileApiKeyOperation(pool, {
+        accountId: res.locals.actor,
+        operationId,
+        kind,
+        targetKeyId: targetKeyId ?? null,
+        sessionGuard: guard,
+      }),
     );
   });
 

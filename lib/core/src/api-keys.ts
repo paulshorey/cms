@@ -151,7 +151,7 @@ export async function beginApiKeyOperation(
       const existing = (
         await db.query<{
           kind: ApiKeyOperationKind;
-          status: "pending" | "committed";
+          status: "pending" | "committed" | "cancelled";
           targetKeyId: string | null;
           createdKeyId: string | null;
           revokedCount: number;
@@ -190,6 +190,9 @@ export async function beginApiKeyOperation(
           [input.accountId, input.operationId, executionId, ttlMs],
         );
         return { alreadyCommitted: false, executionId };
+      }
+      if (existing.status === "cancelled") {
+        throw new Fault(409, "operation_cancelled");
       }
       if (existing.status === "pending") {
         throw new Fault(409, "operation_in_progress");
@@ -244,7 +247,7 @@ export async function getApiKeyOperationStatus(
   const row = (
     await pool.query<{
       kind: ApiKeyOperationKind;
-      status: "pending" | "committed";
+      status: "pending" | "committed" | "cancelled";
       targetKeyId: string | null;
       createdKeyId: string | null;
       revokedCount: number;
@@ -261,6 +264,7 @@ export async function getApiKeyOperationStatus(
     )
   ).rows[0];
   if (!row) return { status: "unknown" };
+  if (row.status === "cancelled") return { status: "cancelled" };
   if (row.status === "pending") {
     return {
       status: "pending",
@@ -275,6 +279,119 @@ export async function getApiKeyOperationStatus(
     createdKeyId: row.createdKeyId,
     revokedCount: row.revokedCount,
   };
+}
+
+export async function reconcileApiKeyOperation(
+  pool: pg.Pool,
+  input: {
+    accountId: string;
+    operationId: string;
+    kind: ApiKeyOperationKind;
+    targetKeyId?: string | null;
+    sessionGuard?: ApiKeySessionGuard;
+  },
+): Promise<ApiKeyOperationStatus> {
+  return transaction(pool, async (db) => {
+    if (input.sessionGuard) {
+      await assertLiveWriteCredential(
+        db,
+        input.accountId,
+        undefined,
+        { mode: "session", ...input.sessionGuard },
+        false,
+      );
+    }
+    await db.query(
+      `DELETE FROM api_key_operations
+       WHERE account_id = $1
+         AND expires_at <= clock_timestamp()`,
+      [input.accountId],
+    );
+    for (let pass = 0; pass < 3; pass++) {
+      const inserted = await db.query(
+        `INSERT INTO api_key_operations(
+           account_id, operation_id, execution_id, kind, status, target_key_id, recorded_at, expires_at
+         )
+         VALUES (
+           $1, $2, $3, $4, 'cancelled', $5, clock_timestamp(),
+           clock_timestamp() + ${API_KEY_OP_RETENTION_SQL}
+         )
+         ON CONFLICT (account_id, operation_id) DO NOTHING`,
+        [
+          input.accountId,
+          input.operationId,
+          randomUUID(),
+          input.kind,
+          input.targetKeyId ?? null,
+        ],
+      );
+      if ((inserted.rowCount ?? 0) > 0) {
+        return { status: "cancelled" };
+      }
+
+      const existing = (
+        await db.query<{
+          kind: ApiKeyOperationKind;
+          status: "pending" | "committed" | "cancelled";
+          targetKeyId: string | null;
+          createdKeyId: string | null;
+          revokedCount: number;
+          expired: boolean;
+        }>(
+          `SELECT kind, status,
+             target_key_id AS "targetKeyId",
+             created_key_id AS "createdKeyId",
+             revoked_count AS "revokedCount",
+             (expires_at <= clock_timestamp()) AS expired
+           FROM api_key_operations
+           WHERE account_id = $1 AND operation_id = $2
+           FOR UPDATE`,
+          [input.accountId, input.operationId],
+        )
+      ).rows[0];
+      if (!existing) {
+        continue;
+      }
+      requireThat(
+        existing.kind === input.kind &&
+          (existing.targetKeyId ?? null) === (input.targetKeyId ?? null),
+        409,
+        "operation_reused",
+      );
+      if (existing.expired) {
+        await db.query(
+          `UPDATE api_key_operations
+           SET execution_id = $3,
+               status = 'cancelled',
+               created_key_id = NULL,
+               revoked_count = 0,
+               recorded_at = clock_timestamp(),
+               expires_at = clock_timestamp() + ${API_KEY_OP_RETENTION_SQL}
+           WHERE account_id = $1 AND operation_id = $2`,
+          [input.accountId, input.operationId, randomUUID()],
+        );
+        return { status: "cancelled" };
+      }
+      if (existing.status === "cancelled") {
+        return { status: "cancelled" };
+      }
+      if (existing.status === "pending") {
+        return {
+          status: "pending",
+          kind: existing.kind,
+          targetKeyId: existing.targetKeyId,
+        };
+      }
+      return {
+        status: "committed",
+        kind: existing.kind,
+        targetKeyId: existing.targetKeyId,
+        createdKeyId: existing.createdKeyId,
+        revokedCount: existing.revokedCount,
+      };
+    }
+    return { status: "cancelled" };
+  });
 }
 
 function validateFutureExpiry(expiresAt: string | null) {

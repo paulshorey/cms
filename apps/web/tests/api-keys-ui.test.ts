@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { chromium, type Page } from "playwright";
+import type { ApiKeySummary } from "@cms/core/model";
 import { fixture } from "./fixture.ts";
 import type { SmsConfig } from "../server/sms.ts";
 
@@ -5160,7 +5161,7 @@ test("interrupted key rotation and creation blocked on PostgreSQL locks preserve
   ).filter((k) => k.name === "Aged Lease UI Key");
   assert.equal(agedMatches.length, 1);
   assert.deepEqual(await paul.call(`/api-keys/operations/${expiredOpId}`), {
-    status: "unknown",
+    status: "cancelled",
   });
 });
 
@@ -5721,4 +5722,526 @@ test("background Sync authentication loss immediately invalidates open API-key p
     "Unsaved edit preserved across failed rotation sign-out",
   );
   assert.equal(afterFailedRotReauth.version, "4");
+});
+
+test("pre-admission interrupted key creations and rotations tombstone unadmitted operationIds across reloads and modal close/reopen so delayed originals reject with 409 operation_cancelled, and secondary operation-status lookups immediately lock down on 401 and wrong_account", async (t) => {
+  const { origin, client, password } = await fixture(t);
+  const paul = await client("paul");
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  const signIn = async () => {
+    await p.setViewportSize({ width: 390, height: 840 });
+    await p.goto(origin + "/login");
+    await p.getByLabel("Username").fill("paul");
+    await p.getByLabel("Password").fill(password);
+    await click(p, "Sign in");
+    await load(p);
+  };
+  const browserCookieHeader = async () =>
+    (await context.cookies(origin))
+      .map((c) => `${c.name}=${c.value}`)
+      .join("; ");
+
+  await signIn();
+  await click(p, "API keys");
+  const dialog = p.getByRole("dialog", { name: "API keys" });
+  await dialog.getByText("No active API keys.").waitFor();
+
+  // --- PART 1A: Pre-admission interrupted key creation -> GET status is `unknown` prior to reconciliation,
+  // reconciliation tombstones operationId A as `cancelled`, modal closes and reopens, user retries (B) while original A finally reaches server -> exact 1 key! ---
+  let delayedCreateUrl = "";
+  let delayedCreateBody = "";
+  let delayedCreateCookie = "";
+  let preAdmissionOpA = "";
+  let holdPreAdmissionCreate1 = true;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (holdPreAdmissionCreate1 && route.request().method() === "POST") {
+      holdPreAdmissionCreate1 = false;
+      delayedCreateUrl = route.request().url();
+      delayedCreateBody = route.request().postData() ?? "{}";
+      delayedCreateCookie = await browserCookieHeader();
+      preAdmissionOpA =
+        (JSON.parse(delayedCreateBody) as { operationId?: string })
+          .operationId ?? "";
+      // Confirm the server has NOT admitted preAdmissionOpA yet (`status: "unknown"`)!
+      assert.deepEqual(
+        await paul.call(`/api-keys/operations/${preAdmissionOpA}`),
+        { status: "unknown" },
+      );
+      await route.abort("timedout");
+      return;
+    }
+    await route.continue();
+  });
+
+  await dialog.getByLabel("Key name").fill("Pre-Admission Delayed Key");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /The key-creation response was interrupted, so Active keys were reloaded/i,
+    )
+    .waitFor();
+  assert.ok(preAdmissionOpA);
+  // Server-side reconciliation tombstoned preAdmissionOpA as `cancelled`!
+  assert.deepEqual(await paul.call(`/api-keys/operations/${preAdmissionOpA}`), {
+    status: "cancelled",
+  });
+
+  // Close and reopen modal, then retry while delayed original pre-admission Request A simultaneously arrives at the server!
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  await click(p, "API keys");
+  await dialog.getByText("No active API keys.").waitFor();
+  await dialog.getByLabel("Key name").fill("Pre-Admission Delayed Key");
+  await dialog.getByLabel("Current password").fill(password);
+
+  const [delayedOriginalRes] = await Promise.all([
+    fetch(delayedCreateUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": paul.actor,
+        cookie: delayedCreateCookie,
+      },
+      body: delayedCreateBody,
+    }),
+    dialog.getByRole("button", { name: "Create API key", exact: true }).click(),
+  ]);
+  assert.equal(delayedOriginalRes.status, 409);
+  assert.equal(
+    ((await delayedOriginalRes.json()) as { code: string }).code,
+    "operation_cancelled",
+  );
+  const keyATokenInput = dialog.getByLabel(
+    "API key for Pre-Admission Delayed Key",
+  );
+  await keyATokenInput.waitFor();
+  const keyAToken = await keyATokenInput.inputValue();
+  await dialog.getByText("Active keys (1)").waitFor();
+  assert.equal(
+    ((await paul.call("/api-keys")) as { name: string }[]).filter(
+      (k) => k.name === "Pre-Admission Delayed Key",
+    ).length,
+    1,
+  );
+
+  // --- PART 1B: Pre-admission interrupted creation when initial reconciliation ALSO fails (503), followed by modal close & reopen ->
+  // persisted operationId survives close/reopen, tombstones on reopen, and prevents delayed pre-admission duplicate! ---
+  let delayedCreate2Url = "";
+  let delayedCreate2Body = "";
+  let delayedCreate2Cookie = "";
+  let preAdmissionOpA2 = "";
+  let holdPreAdmissionCreate2 = true;
+  let failFirstReconcile2 = true;
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (holdPreAdmissionCreate2 && route.request().method() === "POST") {
+      holdPreAdmissionCreate2 = false;
+      delayedCreate2Url = route.request().url();
+      delayedCreate2Body = route.request().postData() ?? "{}";
+      delayedCreate2Cookie = await browserCookieHeader();
+      preAdmissionOpA2 =
+        (JSON.parse(delayedCreate2Body) as { operationId?: string })
+          .operationId ?? "";
+      await route.abort("timedout");
+      return;
+    }
+    await route.continue();
+  });
+  await p.route("**/api/v1/api-keys/operations/*", async (route) => {
+    if (failFirstReconcile2) {
+      failFirstReconcile2 = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await dialog.getByLabel("Key name").fill("Reopen Protected Key");
+  await dialog.getByLabel("Current password").fill(password);
+  p.once("dialog", (d) => void d.accept());
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /The key-creation response was interrupted and active keys couldn’t be reloaded/i,
+    )
+    .waitFor();
+  // Before modal reopen, server still knows nothing about preAdmissionOpA2 (`unknown`)!
+  assert.deepEqual(
+    await paul.call(`/api-keys/operations/${preAdmissionOpA2}`),
+    { status: "unknown" },
+  );
+
+  // Close modal (accepting uncopied keyAToken discard prompt) and reopen -> reopen reconciles & tombstones preAdmissionOpA2!
+  p.once("dialog", (d) => void d.accept());
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  await click(p, "API keys");
+  await dialog.getByText("Active keys (1)").waitFor();
+  assert.deepEqual(
+    await paul.call(`/api-keys/operations/${preAdmissionOpA2}`),
+    { status: "cancelled" },
+  );
+
+  // Retry in reopened modal while delayed original Request A2 arrives at server -> exact 1 "Reopen Protected Key"!
+  await dialog.getByLabel("Key name").fill("Reopen Protected Key");
+  await dialog.getByLabel("Current password").fill(password);
+  const [delayedOriginal2Res] = await Promise.all([
+    fetch(delayedCreate2Url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CMS": "1",
+        "X-Expected-Account-Id": paul.actor,
+        cookie: delayedCreate2Cookie,
+      },
+      body: delayedCreate2Body,
+    }),
+    dialog.getByRole("button", { name: "Create API key", exact: true }).click(),
+  ]);
+  assert.equal(delayedOriginal2Res.status, 409);
+  assert.equal(
+    ((await delayedOriginal2Res.json()) as { code: string }).code,
+    "operation_cancelled",
+  );
+  const reopenTokenInput = dialog.getByLabel(
+    "API key for Reopen Protected Key",
+  );
+  await reopenTokenInput.waitFor();
+  const reopenToken = await reopenTokenInput.inputValue();
+  await dialog.getByText("Active keys (2)").waitFor();
+  assert.equal(
+    ((await paul.call("/api-keys")) as { name: string }[]).filter(
+      (k) => k.name === "Reopen Protected Key",
+    ).length,
+    1,
+  );
+
+  // --- PART 1C: Pre-admission interrupted rotation tombstones operationId BEFORE restoring uncopied token so delayed rotation cannot revoke it ---
+  let delayedRotUrl = "";
+  let delayedRotBody = "";
+  let delayedRotCookie = "";
+  let holdPreAdmissionRotate = true;
+  await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    if (holdPreAdmissionRotate) {
+      holdPreAdmissionRotate = false;
+      delayedRotUrl = route.request().url();
+      delayedRotBody = route.request().postData() ?? "{}";
+      delayedRotCookie = await browserCookieHeader();
+      await route.abort("timedout");
+      return;
+    }
+    await route.continue();
+  });
+
+  const reopenRow = dialog
+    .locator(".key-row")
+    .filter({ hasText: "Reopen Protected Key" });
+  await reopenRow.getByRole("button", { name: "Rotate", exact: true }).click();
+  await reopenRow
+    .getByLabel("Confirm password to rotate Reopen Protected Key")
+    .fill(password);
+  await reopenRow
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog
+    .getByText(
+      /The rotation response was interrupted, so Active keys were reloaded/i,
+    )
+    .waitFor();
+  // Restored uncopied token is visible AND protected because delayed rotation was tombstoned!
+  assert.equal(await reopenTokenInput.inputValue(), reopenToken);
+
+  const delayedRotRes = await fetch(delayedRotUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CMS": "1",
+      "X-Expected-Account-Id": paul.actor,
+      cookie: delayedRotCookie,
+    },
+    body: delayedRotBody,
+  });
+  assert.equal(delayedRotRes.status, 409);
+  assert.equal(
+    ((await delayedRotRes.json()) as { code: string }).code,
+    "operation_cancelled",
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${reopenToken}` },
+      })
+    ).status,
+    200,
+    "restored uncopied token must remain active after delayed pre-admission rotation is rejected",
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${keyAToken}` },
+      })
+    ).status,
+    200,
+  );
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  // --- PART 2 (R2): Secondary operation-status lookup (`targetAlreadyChanged`) immediately locks down on 401 and wrong_account ---
+  for (const authMode of ["401", "wrong_account"] as const) {
+    await p.reload();
+    await load(p);
+    await click(p, "API keys");
+    await dialog.getByText(/Active keys \(\d+\)/).waitFor();
+
+    // Mint a visible uncopied token on Key A (`Visible Unrelated Token ${authMode}`)
+    const visibleName = `Visible Unrelated ${authMode}`;
+    await dialog.getByLabel("Key name").fill(visibleName);
+    await dialog.getByLabel("Current password").fill(password);
+    await dialog
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialog.getByLabel(`API key for ${visibleName}`).waitFor();
+    assert.equal(await dialog.locator("input.key-secret").count(), 1);
+
+    // Revoke Key B ("Pre-Admission Delayed Key" on 401 pass, or create & target another key on wrong_account pass) with an interrupted response,
+    // where 1st status lookup returns `pending`, GET /api-keys returns target already revoked (triggering 2nd status lookup!),
+    // an earlier delayed GET /api-keys response is held in flight, and the 2nd status lookup returns 401 / wrong_account!
+    const targetName =
+      authMode === "401" ? "Pre-Admission Delayed Key" : "Reopen Protected Key";
+    const allBefore = (await paul.call("/api-keys")) as ApiKeySummary[];
+    const targetKey = allBefore.find((k) => k.name === targetName)!;
+    assert.ok(targetKey);
+
+    // Start an earlier delayed GET /api-keys reload before triggering the revoke interruption!
+    let releaseStaleList!: () => void;
+    let markStaleListHeld!: () => void;
+    const staleListHeld = new Promise<void>((r) => {
+      markStaleListHeld = r;
+    });
+    const staleListGate = new Promise<void>((r) => {
+      releaseStaleList = r;
+    });
+    let holdFirstGetList = true;
+    await p.route("**/api/v1/api-keys", async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.continue();
+        return;
+      }
+      if (holdFirstGetList) {
+        holdFirstGetList = false;
+        const resp = await route.fetch();
+        markStaleListHeld();
+        await staleListGate;
+        await route.fulfill({ response: resp });
+        return;
+      }
+      // Return targetKey as already revoked so `targetAlreadyChanged` triggers the 2nd operation-status lookup!
+      const resp = await route.fetch();
+      const items = (await resp.json()) as ApiKeySummary[];
+      const patched = items.map((item) =>
+        item.id === targetKey.id
+          ? { ...item, revokedAt: new Date().toISOString() }
+          : item,
+      );
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(patched),
+      });
+    });
+
+    await dialog
+      .getByRole("button", { name: "Reload keys", exact: true })
+      .click();
+    await staleListHeld;
+
+    let opLookupCount = 0;
+    await p.route("**/api/v1/api-keys/operations/*", async (route) => {
+      opLookupCount++;
+      if (opLookupCount === 1) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            status: "pending",
+            kind: "revoke",
+            targetKeyId: targetKey.id,
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: authMode === "401" ? 401 : 403,
+        contentType: "application/json",
+        body: JSON.stringify({
+          code: authMode === "401" ? "unauthenticated" : "wrong_account",
+        }),
+      });
+    });
+    await p.route("**/api/v1/api-keys/*\\?operationId=*", async (route) => {
+      if (route.request().method() === "DELETE") {
+        await route.abort("timedout");
+        return;
+      }
+      await route.continue();
+    });
+
+    const targetRow = dialog
+      .locator(".key-row")
+      .filter({ hasText: targetName });
+    p.once("dialog", (d) => void d.accept());
+    await targetRow
+      .getByRole("button", { name: "Revoke", exact: true })
+      .click();
+
+    if (authMode === "401") {
+      await dialog
+        .getByText(/Sign in again/i)
+        .first()
+        .waitFor();
+      await dialog
+        .getByRole("button", { name: "Sign in again", exact: true })
+        .waitFor();
+    } else {
+      await dialog
+        .getByRole("button", { name: "Reload page", exact: true })
+        .waitFor();
+    }
+    assert.equal(opLookupCount, 2);
+    assert.equal(await dialog.locator("input.key-secret").count(), 0);
+    assert.equal(
+      await dialog
+        .getByRole("button", { name: "Copy key", exact: true })
+        .count(),
+      0,
+    );
+    assert.equal(
+      await dialog
+        .getByRole("button", { name: "Create API key", exact: true })
+        .count(),
+      0,
+    );
+
+    // Release the delayed earlier GET /api-keys response -> neither token nor controls may reappear!
+    releaseStaleList();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(await dialog.locator("input.key-secret").count(), 0);
+    assert.equal(
+      await dialog
+        .getByRole("button", { name: "Create API key", exact: true })
+        .count(),
+      0,
+    );
+    await p.unrouteAll({ behavior: "ignoreErrors" });
+  }
+
+  // Also exercise secondary lookup auth failure with a SUSPENDED same-key token (`createdPendingVerify === true`) -> zero discard prompt on close!
+  await p.reload();
+  await load(p);
+  await click(p, "API keys");
+  await dialog.getByText(/Active keys \(\d+\)/).waitFor();
+
+  await dialog.getByLabel("Key name").fill("Suspended Secondary Lookup Key");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog
+    .getByLabel("API key for Suspended Secondary Lookup Key")
+    .waitFor();
+  const suspKey = ((await paul.call("/api-keys")) as ApiKeySummary[]).find(
+    (k) => k.name === "Suspended Secondary Lookup Key",
+  )!;
+
+  let secondSameKeyLookups = 0;
+  await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    await route.abort("timedout");
+  });
+  await p.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    const resp = await route.fetch();
+    const items = (await resp.json()) as ApiKeySummary[];
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(
+        items.map((item) =>
+          item.id === suspKey.id
+            ? { ...item, revokedAt: new Date().toISOString() }
+            : item,
+        ),
+      ),
+    });
+  });
+  await p.route("**/api/v1/api-keys/operations/*", async (route) => {
+    secondSameKeyLookups++;
+    if (secondSameKeyLookups === 1) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          status: "pending",
+          kind: "rotate",
+          targetKeyId: suspKey.id,
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 401,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "unauthenticated" }),
+    });
+  });
+
+  const suspRow = dialog
+    .locator(".key-row")
+    .filter({ hasText: "Suspended Secondary Lookup Key" });
+  await suspRow.getByRole("button", { name: "Rotate", exact: true }).click();
+  await suspRow
+    .getByLabel("Confirm password to rotate Suspended Secondary Lookup Key")
+    .fill(password);
+  await suspRow
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialog
+    .getByRole("button", { name: "Sign in again", exact: true })
+    .waitFor();
+  assert.equal(secondSameKeyLookups, 2);
+  assert.equal(await dialog.locator("input.key-secret").count(), 0);
+
+  let discardPrompts = 0;
+  p.on("dialog", (d) => {
+    discardPrompts++;
+    void d.accept();
+  });
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(discardPrompts, 0);
 });
