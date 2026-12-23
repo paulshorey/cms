@@ -1270,6 +1270,11 @@ test("Account & security modal keeps session management usable across delayed lo
     0,
   );
 
+  // Even if background Sync retries or receives focus/online events while Account & security is open,
+  // the modal stays mounted so its recovery guidance and Sign in again action are never torn down mid-review!
+  await p1.evaluate(() => window.dispatchEvent(new Event("online")));
+  await new Promise((r) => setTimeout(r, 150));
+
   // Reauthenticate on p1, verify unsaved local edit syncs, and verify next Account load shows authoritative Active sessions (2)!
   blockCommandsOnP1 = false;
   await p1.unroute("**/api/v1/workspaces/*/commands");

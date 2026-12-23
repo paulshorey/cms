@@ -41,15 +41,36 @@ function Workspace({
     : location.pathname.endsWith("/text")
       ? "text"
       : "item";
+  const [showApiKeys, setShowApiKeys] = useState(false);
+  const [showAccount, setShowAccount] = useState(false);
+  const securityModalOpenRef = useRef(false);
+  securityModalOpenRef.current = showApiKeys || showAccount;
+  const deferredSignOutRef = useRef(false);
   const [sync] = useState(
-    () => new Sync(me.accountId, space, draw, update, mode === "preview"),
+    () =>
+      new Sync(
+        me.accountId,
+        space,
+        draw,
+        (next) => {
+          if (next) {
+            deferredSignOutRef.current = false;
+            update(next);
+            return;
+          }
+          if (securityModalOpenRef.current) {
+            deferredSignOutRef.current = true;
+            return;
+          }
+          update();
+        },
+        mode === "preview",
+      ),
   );
   const [notice, setNotice] = useState("");
   const [transfer, setTransfer] = useState<Intent | undefined>(() =>
     resume(me.accountId),
   );
-  const [showApiKeys, setShowApiKeys] = useState(false);
-  const [showAccount, setShowAccount] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const navigation = React.useRef(0);
   useEffect(() => {
@@ -229,8 +250,16 @@ function Workspace({
         <ApiKeysModal
           me={me}
           activeWorkspaceId={space.id}
-          close={() => setShowApiKeys(false)}
+          close={() => {
+            setShowApiKeys(false);
+            if (deferredSignOutRef.current) {
+              deferredSignOutRef.current = false;
+              sync.stop();
+              update();
+            }
+          }}
           onSessionExpired={() => {
+            deferredSignOutRef.current = false;
             sync.stop();
             update();
           }}
@@ -239,8 +268,16 @@ function Workspace({
       {showAccount && (
         <AccountModal
           me={me}
-          close={() => setShowAccount(false)}
+          close={() => {
+            setShowAccount(false);
+            if (deferredSignOutRef.current) {
+              deferredSignOutRef.current = false;
+              sync.stop();
+              update();
+            }
+          }}
           onSessionExpired={() => {
+            deferredSignOutRef.current = false;
             sync.stop();
             update();
           }}
