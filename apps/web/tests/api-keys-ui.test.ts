@@ -4700,3 +4700,306 @@ test("delayed key-creation responses preserve newer subtree drafts and backgroun
   assert.equal(finalItemRow.version, "3");
   assert.equal(finalItemRow.receipts, 1);
 });
+
+test("interrupted key rotation and creation blocked on PostgreSQL locks preserve uncertainty when GET /api-keys returns pre-operation state, keep original tokens suspended across failed reloads, and resolve exact-once without duplicates after commit", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+
+  async function holdDbLock(sql: string, params: unknown[]) {
+    const locker = await db.connect();
+    await locker.query("BEGIN");
+    await locker.query(sql, params);
+    const holderPid = (
+      await locker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+    ).rows[0].pid;
+
+    async function waitForBlocked() {
+      for (let i = 0; i < 150; i++) {
+        const waiting = await db.query<{ n: number }>(
+          `SELECT count(*)::int AS n
+           FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> $1
+             AND wait_event_type = 'Lock'`,
+          [holderPid],
+        );
+        if ((waiting.rows[0]?.n ?? 0) >= 1) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error("Timed out waiting for key mutation to block on DB lock");
+    }
+
+    let released = false;
+    async function release() {
+      if (released) return;
+      released = true;
+      try {
+        await locker.query("COMMIT");
+      } finally {
+        locker.release();
+      }
+    }
+    return { waitForBlocked, release };
+  }
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const p = await context.newPage();
+  const errors: string[] = [];
+  p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin + "/login");
+  await p.getByLabel("Username").fill("paul");
+  await p.getByLabel("Password").fill(password);
+  await click(p, "Sign in");
+  await load(p);
+
+  const browserCookieHeader = async () =>
+    (await context.cookies(origin))
+      .map((c) => `${c.name}=${c.value}`)
+      .join("; ");
+
+  await click(p, "API keys");
+  const dialog = p.getByRole("dialog", { name: "API keys" });
+  await dialog.getByText("No active API keys.").waitFor();
+
+  // --- PART 1: Uncopied key rotation blocked on PostgreSQL `api_keys FOR SHARE` lock ---
+  await dialog.getByLabel("Key name").fill("Lock-Blocked Uncopied Key");
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  const tokenInput = dialog.getByLabel("API key for Lock-Blocked Uncopied Key");
+  await tokenInput.waitFor();
+  const originalToken = await tokenInput.inputValue();
+  const createdKeyId = ((await paul.call("/api-keys")) as { id: string }[])[0]
+    .id;
+
+  // Stage 1: Hold `api_keys FOR SHARE` on createdKeyId; admit rotation on server (blocking on FOR NO KEY UPDATE), then drop browser response!
+  const keyShareLock = await holdDbLock(
+    "SELECT id FROM api_keys WHERE id = $1 FOR SHARE",
+    [createdKeyId],
+  );
+  let serverRotatePromise!: Promise<Response>;
+  try {
+    let dropFirstRotate = true;
+    await p.route("**/api/v1/api-keys/*/rotate", async (route) => {
+      if (dropFirstRotate) {
+        dropFirstRotate = false;
+        const cookie = await browserCookieHeader();
+        serverRotatePromise = fetch(route.request().url(), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CMS": "1",
+            "X-Expected-Account-Id": paul.actor,
+            cookie,
+          },
+          body: route.request().postData() ?? "{}",
+        });
+        await keyShareLock.waitForBlocked();
+        await route.abort("timedout");
+        return;
+      }
+      await route.continue();
+    });
+
+    await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+    await dialog
+      .getByLabel("Confirm password to rotate Lock-Blocked Uncopied Key")
+      .fill(password);
+    await dialog
+      .getByRole("button", { name: "Confirm rotate", exact: true })
+      .click();
+
+    // Stages 2 & 3: Browser lost response; first automatic GET /api-keys succeeded with old active state,
+    // while GET /api-keys/operations/:id reported `pending` -> uncertainty preserved & originalToken stays suspended!
+    await dialog
+      .getByText(
+        /The previous key-rotation request is still finishing on the server/i,
+      )
+      .waitFor();
+    assert.equal(
+      await dialog.locator("input.key-secret").count(),
+      0,
+      "original uncopied token must NOT be republished while rotation is still pending on the server",
+    );
+
+    // Retrying Rotate while original request is still pending reuses operationId -> 409 operation_in_progress, zero second rotation!
+    await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+    await dialog
+      .getByLabel("Confirm password to rotate Lock-Blocked Uncopied Key")
+      .fill(password);
+    await dialog
+      .getByRole("button", { name: "Confirm rotate", exact: true })
+      .click();
+    await dialog
+      .getByText(
+        /The previous key-rotation request is still finishing on the server/i,
+      )
+      .waitFor();
+    assert.equal(await dialog.locator("input.key-secret").count(), 0);
+
+    // Stage 4: Manual verification (`Reload keys`) fails with 503 -> warning remains and original token stays suspended!
+    let failManualReload = true;
+    await p.route("**/api/v1/api-keys", async (route) => {
+      if (failManualReload && route.request().method() === "GET") {
+        failManualReload = false;
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await dialog
+      .getByRole("button", { name: "Reload keys", exact: true })
+      .click();
+    await dialog
+      .getByText(/Couldn’t load API keys\. Check your connection/i)
+      .waitFor();
+    assert.equal(await dialog.locator("input.key-secret").count(), 0);
+
+    // Stage 5: Release PostgreSQL lock -> original server rotation commits (revoking originalToken); no stale plaintext is republished!
+    await keyShareLock.release();
+    const serverRotRes = await serverRotatePromise;
+    assert.equal(serverRotRes.status, 201);
+    assert.equal(
+      (
+        await fetch(`${origin}/api/v1/me`, {
+          headers: { Authorization: `Bearer ${originalToken}` },
+        })
+      ).status,
+      401,
+    );
+    assert.equal(await dialog.locator("input.key-secret").count(), 0);
+  } finally {
+    await keyShareLock.release();
+  }
+
+  // Stage 6: Subsequent manual verification (`Reload keys`) succeeds -> identifies committed replacement & recovery action!
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+  await dialog
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialog
+    .getByTestId("operation-recovery-notice")
+    .filter({
+      hasText:
+        /Replacement API key "Lock-Blocked Uncopied Key" \(cms_k1_[0-9a-f]{8}…\) is now active and the previous key was revoked/,
+    })
+    .waitFor();
+  assert.equal(await dialog.locator("input.key-secret").count(), 0);
+  await dialog.getByText("Active keys (1)").waitFor();
+  await dialog.getByText("Revoked or expired keys (1)").waitFor();
+
+  // Stage 7: User rotates the active replacement once to obtain a fresh usable token (no unintended extra active keys)!
+  await dialog.getByRole("button", { name: "Rotate", exact: true }).click();
+  await dialog
+    .getByLabel("Confirm password to rotate Lock-Blocked Uncopied Key")
+    .fill(password);
+  await dialog
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  const recoveredToken = await tokenInput.inputValue();
+  assert.notEqual(recoveredToken, originalToken);
+  p.once("dialog", (d) => void d.accept());
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+
+  // --- PART 2: Key creation blocked on PostgreSQL `accounts FOR SHARE` lock (e.g. an in-flight session write) prevents duplicate creation across retries ---
+  const acctShareLock = await holdDbLock(
+    "SELECT id FROM accounts WHERE id = $1 FOR SHARE",
+    [paul.actor],
+  );
+  let serverCreatePromise!: Promise<Response>;
+  try {
+    let dropFirstCreate = true;
+    await p.route("**/api/v1/api-keys", async (route) => {
+      if (dropFirstCreate && route.request().method() === "POST") {
+        dropFirstCreate = false;
+        const cookie = await browserCookieHeader();
+        serverCreatePromise = fetch(route.request().url(), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CMS": "1",
+            "X-Expected-Account-Id": paul.actor,
+            cookie,
+          },
+          body: route.request().postData() ?? "{}",
+        });
+        await acctShareLock.waitForBlocked();
+        await route.abort("timedout");
+        return;
+      }
+      await route.continue();
+    });
+
+    await dialog.getByLabel("Key name").fill("Lock-Blocked Created Key");
+    await dialog.getByLabel("Current password").fill(password);
+    await dialog
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+
+    // First inventory GET succeeds with old count (1) while operation is still pending -> warns against duplicate creation!
+    await dialog
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor();
+
+    // Retrying Create API key while still pending reuses operationId -> 409 operation_in_progress, zero duplicate!
+    await dialog.getByLabel("Current password").fill(password);
+    await dialog
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialog
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor();
+
+    // Release account share lock so original create commits!
+    await acctShareLock.release();
+    const serverCreateRes = await serverCreatePromise;
+    assert.equal(serverCreateRes.status, 201);
+  } finally {
+    await acctShareLock.release();
+  }
+  await p.unrouteAll({ behavior: "ignoreErrors" });
+
+  // User retries Create API key BEFORE clicking Reload keys -> reuses operationId, hits 409 operation_already_committed,
+  // refreshes inventory, clears Key name, identifies the single committed key, and creates ZERO duplicates!
+  await dialog.getByLabel("Current password").fill(password);
+  await dialog
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialog
+    .getByTestId("operation-recovery-notice")
+    .filter({
+      hasText:
+        /API key "Lock-Blocked Created Key" \(cms_k1_[0-9a-f]{8}…\) finished creating on the server/,
+    })
+    .waitFor();
+  assert.equal(await dialog.getByLabel("Key name").inputValue(), "");
+  await dialog.getByText("Active keys (2)").waitFor();
+  const createdMatches = (
+    (await paul.call("/api-keys")) as {
+      name: string;
+      revokedAt: string | null;
+    }[]
+  ).filter((k) => k.name === "Lock-Blocked Created Key");
+  assert.equal(
+    createdMatches.length,
+    1,
+    "retrying an interrupted creation must never mint a duplicate API key",
+  );
+});

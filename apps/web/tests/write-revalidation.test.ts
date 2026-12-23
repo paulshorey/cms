@@ -2537,3 +2537,380 @@ test("authenticateApiKey re-verifies credential liveness after blocking on last_
   assert.doesNotMatch(expiredBody, /CONFIDENTIAL-/);
   assert.deepEqual(JSON.parse(expiredBody), { code: "invalid_token" });
 });
+
+test("createApiKey and rotateApiKey lock governing workspace_members and subtree ancestor items FOR SHARE without blocking on workspaces locks, serializing cleanly with membership downgrades, removals, and ancestor archiving in both orderings", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const editor = await client("editor");
+
+  const spaceA = randomUUID(),
+    spaceB = randomUUID(),
+    branchId = randomUUID(),
+    childBranchId = randomUUID();
+  await paul.call("/workspaces", { id: spaceA, name: "Grant Lock Alpha" });
+  await paul.call("/workspaces", { id: spaceB, name: "Grant Lock Beta" });
+  await paul.call(`/workspaces/${spaceA}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: branchId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Serialized Subtree Ancestor" },
+  });
+  await paul.call(`/workspaces/${spaceA}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: childBranchId,
+    baseVersion: "0",
+    data: { parentId: branchId, body: "Serialized Subtree Root" },
+  });
+  await paul.call(
+    `/workspaces/${spaceA}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  await paul.call(
+    `/workspaces/${spaceB}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+
+  const multiKey = (await editor.call(
+    "/api-keys",
+    {
+      name: "Serialized Multi Key",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [spaceA, spaceB],
+      currentPassword: password,
+    },
+    201,
+  )) as { key: { id: string }; token: string };
+  const subtreeKey = (await editor.call(
+    "/api-keys",
+    {
+      name: "Serialized Subtree Key",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [spaceA],
+      rootItemId: childBranchId,
+      currentPassword: password,
+    },
+    201,
+  )) as { key: { id: string }; token: string };
+
+  async function countAccountKeys() {
+    return (
+      await db.query<{ total: number; active: number }>(
+        `SELECT count(*)::int AS total,
+           count(*) FILTER (WHERE revoked_at IS NULL)::int AS active
+         FROM api_keys WHERE account_id = $1`,
+        [editor.actor],
+      )
+    ).rows[0];
+  }
+
+  async function holdRowLock(sql: string, params: unknown[]) {
+    const locker = await db.connect();
+    await locker.query("BEGIN");
+    await locker.query(sql, params);
+    const holderPid = (
+      await locker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+    ).rows[0].pid;
+
+    async function waitForBlocked(expected = 1) {
+      for (let i = 0; i < 150; i++) {
+        const waiting = await db.query<{ n: number }>(
+          `SELECT count(*)::int AS n
+           FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> $1
+             AND wait_event_type = 'Lock'`,
+          [holderPid],
+        );
+        if ((waiting.rows[0]?.n ?? 0) >= expected) return;
+        await wait(15);
+      }
+      throw new Error("Timed out waiting for blocked PostgreSQL lock waiter");
+    }
+
+    let released = false;
+    async function release(beforeCommit?: (c: pg.PoolClient) => Promise<void>) {
+      if (released) return;
+      released = true;
+      try {
+        if (beforeCommit) await beforeCommit(locker);
+        await locker.query("COMMIT");
+      } finally {
+        locker.release();
+      }
+    }
+    return { waitForBlocked, release };
+  }
+
+  const initialCounts = await countAccountKeys();
+  assert.deepEqual(initialCounts, { total: 2, active: 2 });
+
+  // --- 1a. Scope change wins serialization: uncommitted editor-to-viewer downgrade on spaceB while multi-workspace rotation & creation wait on workspace_members FOR SHARE ---
+  const memberLock1 = await holdRowLock(
+    "UPDATE workspace_members SET role = 'viewer' WHERE workspace_id = $1 AND account_id = $2",
+    [spaceB, editor.actor],
+  );
+  let rotDowngrade!: { status: number; code?: string };
+  let createDowngrade!: { status: number; code?: string };
+  try {
+    const pRot = editor
+      .call(
+        `/api-keys/${multiKey.key.id}/rotate`,
+        { currentPassword: password },
+        409,
+      )
+      .then((b) => ({ status: 409, code: b.code }));
+    const pCreate = editor
+      .call(
+        "/api-keys",
+        {
+          name: "Blocked Multi Create 1",
+          scope: "write",
+          allWorkspaces: false,
+          workspaceIds: [spaceB, spaceA],
+          currentPassword: password,
+        },
+        403,
+      )
+      .then((b) => ({ status: 403, code: b.code }));
+    await memberLock1.waitForBlocked(2);
+    await memberLock1.release();
+    [rotDowngrade, createDowngrade] = await Promise.all([pRot, pCreate]);
+  } finally {
+    await memberLock1.release();
+  }
+  assert.equal(rotDowngrade.code, "scope_unavailable");
+  assert.equal(createDowngrade.code, "forbidden");
+  assert.deepEqual(await countAccountKeys(), initialCounts);
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/workspaces/${spaceA}/snapshot`, {
+        headers: { Authorization: `Bearer ${multiKey.token}` },
+      })
+    ).status,
+    200,
+  );
+
+  // --- 1b. Restore editor on spaceB, then test uncommitted membership removal winning serialization! ---
+  await paul.call(
+    `/workspaces/${spaceB}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  const memberLock2 = await holdRowLock(
+    "DELETE FROM workspace_members WHERE workspace_id = $1 AND account_id = $2",
+    [spaceB, editor.actor],
+  );
+  try {
+    const pRot = editor.call(
+      `/api-keys/${multiKey.key.id}/rotate`,
+      { currentPassword: password },
+      409,
+    );
+    const pCreate = editor.call(
+      "/api-keys",
+      {
+        name: "Blocked Multi Create 2",
+        scope: "write",
+        allWorkspaces: false,
+        workspaceIds: [spaceA, spaceB],
+        currentPassword: password,
+      },
+      404,
+    );
+    await memberLock2.waitForBlocked(2);
+    await memberLock2.release();
+    const [rotRem, createRem] = await Promise.all([pRot, pCreate]);
+    assert.equal(rotRem.code, "scope_unavailable");
+    assert.equal(createRem.code, "unavailable");
+  } finally {
+    await memberLock2.release();
+  }
+  assert.deepEqual(await countAccountKeys(), initialCounts);
+
+  // --- 1c. Restore editor on spaceB, then test uncommitted ANCESTOR archival winning serialization on spaceA! ---
+  await paul.call(
+    `/workspaces/${spaceB}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  const itemLock3 = await holdRowLock(
+    "UPDATE items SET archived = true, version = version + 1 WHERE workspace_id = $1 AND id = $2",
+    [spaceA, branchId],
+  );
+  try {
+    const pRot = editor.call(
+      `/api-keys/${subtreeKey.key.id}/rotate`,
+      { currentPassword: password },
+      409,
+    );
+    const pCreate = editor.call(
+      "/api-keys",
+      {
+        name: "Blocked Subtree Create",
+        scope: "write",
+        allWorkspaces: false,
+        workspaceIds: [spaceA],
+        rootItemId: childBranchId,
+        currentPassword: password,
+      },
+      404,
+    );
+    await itemLock3.waitForBlocked(2);
+    await itemLock3.release();
+    const [rotArch, createArch] = await Promise.all([pRot, pCreate]);
+    assert.equal(rotArch.code, "scope_unavailable");
+    assert.equal(createArch.code, "unavailable");
+  } finally {
+    await itemLock3.release();
+  }
+  assert.deepEqual(await countAccountKeys(), initialCounts);
+
+  // Unarchive ancestor branchId -> retry subtree rotation succeeds ONCE with exact 1 active replacement!
+  await paul.call(`/workspaces/${spaceA}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: branchId,
+    baseVersion: "2",
+    data: { archived: false },
+  });
+  const rotatedSubtree = (await editor.call(
+    `/api-keys/${subtreeKey.key.id}/rotate`,
+    { currentPassword: password },
+    201,
+  )) as { key: { id: string }; token: string };
+  assert.deepEqual(await countAccountKeys(), { total: 3, active: 2 });
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/workspaces/${spaceA}/snapshot`, {
+        headers: { Authorization: `Bearer ${rotatedSubtree.token}` },
+      })
+    ).status,
+    200,
+  );
+
+  // --- 2. Key rotation wins serialization (both multi-workspace membership AND subtree ancestor items):
+  // Pause rotateApiKey at SET CONSTRAINTS ALL IMMEDIATE after insertVerifiedApiKey has locked
+  // workspace_members FOR SHARE and items ancestor chain FOR SHARE; concurrent owner membership downgrade
+  // and concurrent ancestor setArchived (even while holding workspaces FOR NO KEY UPDATE!) wait cleanly
+  // behind rotateApiKey's FOR SHARE locks without deadlocking, rotation commits against the live grant,
+  // and the queued downgrade / archival commit immediately afterward! ---
+  const gateLockId = 88442211;
+  await db.query(`
+    CREATE OR REPLACE FUNCTION test_pause_api_key_commit() RETURNS trigger AS $$
+    BEGIN
+      PERFORM pg_advisory_xact_lock(${gateLockId});
+      RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql;
+    CREATE CONSTRAINT TRIGGER test_api_key_commit_gate
+      AFTER INSERT ON api_keys
+      DEFERRABLE INITIALLY DEFERRED
+      FOR EACH ROW EXECUTE FUNCTION test_pause_api_key_commit();
+  `);
+  try {
+    // 2a. Multi-workspace rotation holds workspace_members(spaceB, editor) FOR SHARE while owner downgrades editor -> viewer
+    const gate1 = await holdRowLock("SELECT pg_advisory_xact_lock($1)", [
+      gateLockId,
+    ]);
+    let rotatedMulti!: { key: { id: string }; token: string };
+    try {
+      const pRotateWins = editor.call(
+        `/api-keys/${multiKey.key.id}/rotate`,
+        { currentPassword: password },
+        201,
+      ) as Promise<{ key: { id: string }; token: string }>;
+      await gate1.waitForBlocked(1);
+
+      let downgradeFinished = false;
+      const pDowngradeAfter = paul
+        .call(
+          `/workspaces/${spaceB}/members/${editor.actor}`,
+          { role: "viewer" },
+          200,
+          "PUT",
+        )
+        .then((res) => {
+          downgradeFinished = true;
+          return res;
+        });
+      await gate1.waitForBlocked(2);
+      assert.equal(downgradeFinished, false);
+
+      await gate1.release();
+      [rotatedMulti] = await Promise.all([pRotateWins, pDowngradeAfter]);
+    } finally {
+      await gate1.release();
+    }
+    assert.deepEqual(await countAccountKeys(), { total: 4, active: 2 });
+    assert.equal(
+      (
+        await fetch(`${origin}/api/v1/workspaces/${spaceB}/archived`, {
+          headers: { Authorization: `Bearer ${rotatedMulti.token}` },
+        })
+      ).status,
+      403,
+    );
+
+    // 2b. Subtree rotation holds items(spaceA, branchId) ancestor FOR SHARE while owner archives ancestor branchId
+    const gate2 = await holdRowLock("SELECT pg_advisory_xact_lock($1)", [
+      gateLockId,
+    ]);
+    let rotatedSubtree2!: { key: { id: string }; token: string };
+    try {
+      const pSubtreeRotateWins = editor.call(
+        `/api-keys/${rotatedSubtree.key.id}/rotate`,
+        { currentPassword: password },
+        201,
+      ) as Promise<{ key: { id: string }; token: string }>;
+      await gate2.waitForBlocked(1);
+
+      let archiveFinished = false;
+      const pArchiveAfter = paul
+        .call(`/workspaces/${spaceA}/commands`, {
+          op: "setArchived",
+          mutationId: randomUUID(),
+          itemId: branchId,
+          baseVersion: "3",
+          data: { archived: true },
+        })
+        .then((res) => {
+          archiveFinished = true;
+          return res;
+        });
+      await gate2.waitForBlocked(2);
+      assert.equal(archiveFinished, false);
+
+      await gate2.release();
+      [rotatedSubtree2] = await Promise.all([
+        pSubtreeRotateWins,
+        pArchiveAfter,
+      ]);
+    } finally {
+      await gate2.release();
+    }
+    assert.deepEqual(await countAccountKeys(), { total: 5, active: 2 });
+    assert.equal(
+      (
+        await fetch(`${origin}/api/v1/workspaces/${spaceA}/snapshot`, {
+          headers: { Authorization: `Bearer ${rotatedSubtree2.token}` },
+        })
+      ).status,
+      404,
+    );
+  } finally {
+    await db.query(`
+      DROP TRIGGER IF EXISTS test_api_key_commit_gate ON api_keys;
+      DROP FUNCTION IF EXISTS test_pause_api_key_commit();
+    `);
+  }
+});

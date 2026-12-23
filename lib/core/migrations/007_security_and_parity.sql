@@ -16,8 +16,21 @@ CREATE INDEX ON login_attempts (attempted_at);
 ALTER TABLE api_keys
  ADD COLUMN root_item_id uuid REFERENCES items(id) ON DELETE RESTRICT,
  ADD COLUMN last_used_ip text CHECK (last_used_ip IS NULL OR length(last_used_ip) <= 128),
- ADD CONSTRAINT api_keys_root_requires_single_scope CHECK (root_item_id IS NULL OR NOT all_workspaces);
+ ADD CONSTRAINT api_keys_root_disallows_all_workspaces CHECK (root_item_id IS NULL OR NOT all_workspaces);
 CREATE INDEX ON api_keys (root_item_id) WHERE root_item_id IS NOT NULL;
+
+CREATE TABLE api_key_operations (
+ account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+ operation_id uuid NOT NULL,
+ kind text NOT NULL CHECK (kind IN ('create', 'rotate', 'revoke', 'revoke_all')),
+ status text NOT NULL CHECK (status IN ('pending', 'committed')),
+ target_key_id uuid,
+ created_key_id uuid,
+ revoked_count integer NOT NULL DEFAULT 0 CHECK (revoked_count >= 0),
+ recorded_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (account_id, operation_id)
+);
+CREATE INDEX ON api_key_operations (account_id, recorded_at DESC);
 
 CREATE OR REPLACE FUNCTION item_lacks_content(subject uuid) RETURNS boolean LANGUAGE sql AS $$
  SELECT EXISTS (

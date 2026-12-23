@@ -618,7 +618,11 @@ export async function touchAccountSession(
              END
            )::json,
            expire = to_timestamp($7)
-       WHERE sid = $1 AND sess->>'accountId' = $2`,
+       WHERE sid = (
+         SELECT sid FROM session
+         WHERE sid = $1 AND sess->>'accountId' = $2
+         FOR NO KEY UPDATE SKIP LOCKED
+       )`,
       [
         input.sid,
         input.accountId,

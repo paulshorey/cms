@@ -1,10 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import type pg from "pg";
-import { access, Fault, requireThat, transaction, type DB } from "./db.ts";
+import { Fault, requireThat, transaction, type DB } from "./db.ts";
 import { assertLiveAccountSession, revokeActiveKeysInTx } from "./auth.ts";
 import { active, fileColumns } from "./read.ts";
 import {
   label,
+  type ApiKeyOperationKind,
+  type ApiKeyOperationStatus,
   type ApiKeyScope,
   type ApiKeySummary,
   type FileInfo,
@@ -46,13 +48,263 @@ export type CreateApiKeyInput = {
   workspaceIds?: string[];
   rootItemId?: string | null;
   expiresAt?: string | null;
+  operationId?: string;
 };
+
+const API_KEY_OP_PENDING_TTL_SQL = "interval '5 minutes'";
+const API_KEY_OP_RETENTION_SQL = "interval '24 hours'";
+
+async function commitApiKeyOperationInTx(
+  db: DB,
+  input: {
+    accountId: string;
+    operationId: string;
+    kind: ApiKeyOperationKind;
+    targetKeyId?: string | null;
+    createdKeyId?: string | null;
+    revokedCount?: number;
+  },
+) {
+  await db.query(
+    `INSERT INTO api_key_operations(
+       account_id, operation_id, kind, status, target_key_id, created_key_id, revoked_count, recorded_at
+     )
+     VALUES ($1, $2, $3, 'committed', $4, $5, $6, clock_timestamp())
+     ON CONFLICT (account_id, operation_id) DO UPDATE
+     SET status = 'committed',
+         target_key_id = EXCLUDED.target_key_id,
+         created_key_id = EXCLUDED.created_key_id,
+         revoked_count = EXCLUDED.revoked_count,
+         recorded_at = clock_timestamp()`,
+    [
+      input.accountId,
+      input.operationId,
+      input.kind,
+      input.targetKeyId ?? null,
+      input.createdKeyId ?? null,
+      input.revokedCount ?? 0,
+    ],
+  );
+}
+
+export async function beginApiKeyOperation(
+  pool: pg.Pool,
+  input: {
+    accountId: string;
+    operationId: string;
+    kind: ApiKeyOperationKind;
+    targetKeyId?: string | null;
+  },
+): Promise<
+  | { alreadyCommitted: false }
+  | { alreadyCommitted: true; kind: "revoke"; revoked: boolean }
+  | { alreadyCommitted: true; kind: "revoke_all"; revokedCount: number }
+> {
+  return transaction(pool, async (db) => {
+    await db.query(
+      `DELETE FROM api_key_operations
+       WHERE account_id = $1
+         AND ((status = 'pending' AND recorded_at <= clock_timestamp() - ${API_KEY_OP_PENDING_TTL_SQL})
+           OR recorded_at <= clock_timestamp() - ${API_KEY_OP_RETENTION_SQL})`,
+      [input.accountId],
+    );
+    const existing = (
+      await db.query<{
+        kind: ApiKeyOperationKind;
+        status: "pending" | "committed";
+        targetKeyId: string | null;
+        createdKeyId: string | null;
+        revokedCount: number;
+      }>(
+        `SELECT kind, status,
+           target_key_id AS "targetKeyId",
+           created_key_id AS "createdKeyId",
+           revoked_count AS "revokedCount"
+         FROM api_key_operations
+         WHERE account_id = $1 AND operation_id = $2
+         FOR UPDATE`,
+        [input.accountId, input.operationId],
+      )
+    ).rows[0];
+    if (existing) {
+      requireThat(
+        existing.kind === input.kind &&
+          (existing.targetKeyId ?? null) === (input.targetKeyId ?? null),
+        409,
+        "operation_reused",
+      );
+      if (existing.status === "pending") {
+        throw new Fault(409, "operation_in_progress");
+      }
+      if (input.kind === "revoke") {
+        return {
+          alreadyCommitted: true,
+          kind: "revoke",
+          revoked: existing.revokedCount > 0,
+        };
+      }
+      if (input.kind === "revoke_all") {
+        return {
+          alreadyCommitted: true,
+          kind: "revoke_all",
+          revokedCount: existing.revokedCount,
+        };
+      }
+      throw new Fault(409, "operation_already_committed", {
+        kind: existing.kind,
+        targetKeyId: existing.targetKeyId,
+        createdKeyId: existing.createdKeyId,
+      });
+    }
+    await db.query(
+      `INSERT INTO api_key_operations(account_id, operation_id, kind, status, target_key_id, recorded_at)
+       VALUES ($1, $2, $3, 'pending', $4, clock_timestamp())`,
+      [
+        input.accountId,
+        input.operationId,
+        input.kind,
+        input.targetKeyId ?? null,
+      ],
+    );
+    return { alreadyCommitted: false };
+  });
+}
+
+export async function abortApiKeyOperation(
+  pool: pg.Pool,
+  accountId: string,
+  operationId?: string,
+) {
+  if (!operationId) return;
+  await pool
+    .query(
+      `DELETE FROM api_key_operations
+       WHERE account_id = $1 AND operation_id = $2 AND status = 'pending'`,
+      [accountId, operationId],
+    )
+    .catch(() => {});
+}
+
+export async function getApiKeyOperationStatus(
+  pool: pg.Pool,
+  accountId: string,
+  operationId: string,
+): Promise<ApiKeyOperationStatus> {
+  const row = (
+    await pool.query<{
+      kind: ApiKeyOperationKind;
+      status: "pending" | "committed";
+      targetKeyId: string | null;
+      createdKeyId: string | null;
+      revokedCount: number;
+    }>(
+      `SELECT kind, status,
+         target_key_id AS "targetKeyId",
+         created_key_id AS "createdKeyId",
+         revoked_count AS "revokedCount"
+       FROM api_key_operations
+       WHERE account_id = $1
+         AND operation_id = $2
+         AND (status = 'committed' OR recorded_at > clock_timestamp() - ${API_KEY_OP_PENDING_TTL_SQL})`,
+      [accountId, operationId],
+    )
+  ).rows[0];
+  if (!row) return { status: "unknown" };
+  if (row.status === "pending") {
+    return {
+      status: "pending",
+      kind: row.kind,
+      targetKeyId: row.targetKeyId,
+    };
+  }
+  return {
+    status: "committed",
+    kind: row.kind,
+    targetKeyId: row.targetKeyId,
+    createdKeyId: row.createdKeyId,
+    revokedCount: row.revokedCount,
+  };
+}
 
 function validateFutureExpiry(expiresAt: string | null) {
   if (expiresAt !== null) {
     const ms = Date.parse(expiresAt);
     requireThat(!Number.isNaN(ms) && ms > Date.now(), 422, "invalid_expiry");
   }
+}
+
+async function lockVerifiedWorkspaceAccess(
+  db: DB,
+  actor: string,
+  workspaceId: string,
+  need: "viewer" | "editor",
+): Promise<{ id: string; name: string }> {
+  // Read immutable ownership without taking a row lock on workspaces (so
+  // emergency key rotation never stalls behind long-running workspace writes),
+  // then lock the governing workspace_members row FOR SHARE for non-owners so
+  // concurrent membership downgrades or removals serialize cleanly.
+  const ws = (
+    await db.query<{ id: string; name: string; isOwner: boolean }>(
+      `SELECT id, name, (owner_id = $1) AS "isOwner"
+       FROM workspaces
+       WHERE id = $2`,
+      [actor, workspaceId],
+    )
+  ).rows[0];
+  requireThat(ws);
+  if (ws.isOwner) {
+    return { id: ws.id, name: ws.name };
+  }
+  const member = (
+    await db.query<{ role: "viewer" | "editor" }>(
+      `SELECT role
+       FROM workspace_members
+       WHERE workspace_id = $1 AND account_id = $2
+       FOR SHARE`,
+      [workspaceId, actor],
+    )
+  ).rows[0];
+  requireThat(member);
+  requireThat(need === "viewer" || member.role === need, 403, "forbidden");
+  return { id: ws.id, name: ws.name };
+}
+
+async function lockVerifiedSubtreeRoot(
+  db: DB,
+  workspaceId: string,
+  rootItemId: string,
+): Promise<string> {
+  // Walk upward locking each ancestor item FOR SHARE before reading its
+  // committed parent_id and archive flag so concurrent archiving or reparenting
+  // of rootItemId or any ancestor serializes without locking the workspace row.
+  let cur: string | null = rootItemId;
+  const seen = new Set<string>();
+  while (cur !== null) {
+    requireThat(!seen.has(cur), 422, "cycle");
+    seen.add(cur);
+    const ancestor: { parentId: string | null; archived: boolean } | undefined =
+      (
+        await db.query<{ parentId: string | null; archived: boolean }>(
+          `SELECT parent_id AS "parentId", archived
+         FROM items
+         WHERE workspace_id = $1 AND id = $2
+         FOR SHARE`,
+          [workspaceId, cur],
+        )
+      ).rows[0];
+    requireThat(ancestor && !ancestor.archived);
+    cur = ancestor.parentId;
+  }
+  const rootItem = await active(db, workspaceId, rootItemId);
+  const files = (
+    await db.query<FileInfo>(
+      `SELECT ${fileColumns} FROM attachments a
+       WHERE workspace_id=$1 AND item_id=$2 AND removed_at IS NULL
+       ORDER BY a.import_order NULLS LAST,a.created_at,a.id LIMIT 1`,
+      [workspaceId, rootItemId],
+    )
+  ).rows;
+  return label(rootItem, files);
 }
 
 async function insertVerifiedApiKey(
@@ -79,16 +331,17 @@ async function insertVerifiedApiKey(
   ).rows[0].n;
   requireThat(activeCount < MAX_ACTIVE_API_KEYS, 422, "api_key_limit");
 
-  const workspaces: { id: string; name: string }[] = [];
-  for (const workspaceId of spec.workspaceIds) {
-    const space = await access(
-      db,
-      accountId,
+  const needRole = spec.scope === "write" ? "editor" : "viewer";
+  const verifiedByWorkspace = new Map<string, { id: string; name: string }>();
+  for (const workspaceId of [...spec.workspaceIds].sort()) {
+    verifiedByWorkspace.set(
       workspaceId,
-      spec.scope === "write" ? "editor" : "viewer",
+      await lockVerifiedWorkspaceAccess(db, accountId, workspaceId, needRole),
     );
-    workspaces.push({ id: space.id, name: space.name });
   }
+  const workspaces = spec.workspaceIds.map((workspaceId) =>
+    verifiedByWorkspace.get(workspaceId)!,
+  );
 
   let rootItemLabel: string | null = null;
   if (spec.rootItemId !== null) {
@@ -97,16 +350,11 @@ async function insertVerifiedApiKey(
       422,
       "invalid_root_scope",
     );
-    const rootItem = await active(db, spec.workspaceIds[0], spec.rootItemId);
-    const files = (
-      await db.query<FileInfo>(
-        `SELECT ${fileColumns} FROM attachments a
-         WHERE workspace_id=$1 AND item_id=$2 AND removed_at IS NULL
-         ORDER BY a.import_order NULLS LAST,a.created_at,a.id LIMIT 1`,
-        [spec.workspaceIds[0], spec.rootItemId],
-      )
-    ).rows;
-    rootItemLabel = label(rootItem, files);
+    rootItemLabel = await lockVerifiedSubtreeRoot(
+      db,
+      spec.workspaceIds[0],
+      spec.rootItemId,
+    );
   }
 
   const row = (
@@ -347,8 +595,8 @@ export async function createApiKey(
 
   const { keyPrefix, token, tokenHash } = generateToken(rootItemId !== null);
   const key = await transaction(pool, (db) =>
-    withVerifiedAccount(db, accountId, sessionGuard, () =>
-      insertVerifiedApiKey(db, accountId, {
+    withVerifiedAccount(db, accountId, sessionGuard, async () => {
+      const summary = await insertVerifiedApiKey(db, accountId, {
         name,
         scope: input.scope,
         allWorkspaces: input.allWorkspaces,
@@ -357,8 +605,17 @@ export async function createApiKey(
         expiresAt,
         keyPrefix,
         tokenHash,
-      }),
-    ),
+      });
+      if (input.operationId) {
+        await commitApiKeyOperationInTx(db, {
+          accountId,
+          operationId: input.operationId,
+          kind: "create",
+          createdKeyId: summary.id,
+        });
+      }
+      return summary;
+    }),
   );
 
   return { key, token };
@@ -375,6 +632,7 @@ export async function rotateApiKey(
     expectedAllWorkspaces?: boolean;
     expectedWorkspaceIds?: string[];
     expectedRootItemId?: string | null;
+    operationId?: string;
   } = {},
 ): Promise<{ key: ApiKeySummary; token: string; revokedKeyId: string }> {
   if (options.expiresAt !== undefined) validateFutureExpiry(options.expiresAt);
@@ -480,6 +738,16 @@ export async function rotateApiKey(
           throw new Fault(409, "scope_unavailable");
         }
         throw err;
+      }
+      if (options.operationId) {
+        await commitApiKeyOperationInTx(db, {
+          accountId,
+          operationId: options.operationId,
+          kind: "rotate",
+          targetKeyId: keyId,
+          createdKeyId: summary.id,
+          revokedCount: 1,
+        });
       }
       return { key: summary, token: nextToken };
     }),
@@ -616,6 +884,7 @@ export async function revokeApiKey(
   accountId: string,
   keyId: string,
   sessionGuard?: ApiKeySessionGuard,
+  operationId?: string,
 ) {
   return transaction(pool, (db) =>
     withVerifiedAccount(db, accountId, sessionGuard, async () => {
@@ -626,13 +895,23 @@ export async function revokeApiKey(
         )
       ).rows[0];
       requireThat(existing);
+      let revoked = false;
       if (!existing.revoked_at) {
         await db.query("UPDATE api_keys SET revoked_at=now() WHERE id=$1", [
           keyId,
         ]);
-        return { revoked: true };
+        revoked = true;
       }
-      return { revoked: false };
+      if (operationId) {
+        await commitApiKeyOperationInTx(db, {
+          accountId,
+          operationId,
+          kind: "revoke",
+          targetKeyId: keyId,
+          revokedCount: revoked ? 1 : 0,
+        });
+      }
+      return { revoked };
     }),
   );
 }
@@ -641,10 +920,19 @@ export async function revokeAllApiKeys(
   pool: pg.Pool,
   accountId: string,
   sessionGuard?: ApiKeySessionGuard,
+  operationId?: string,
 ) {
   return transaction(pool, (db) =>
     withVerifiedAccount(db, accountId, sessionGuard, async () => {
       const revokedCount = await revokeActiveKeysInTx(db, accountId);
+      if (operationId) {
+        await commitApiKeyOperationInTx(db, {
+          accountId,
+          operationId,
+          kind: "revoke_all",
+          revokedCount,
+        });
+      }
       return { revokedCount };
     }),
   );

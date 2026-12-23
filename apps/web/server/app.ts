@@ -24,7 +24,9 @@ import {
   assertInSubtree,
   assertLiveWriteCredential,
   assertReceiptInSubtree,
+  abortApiKeyOperation,
   authenticateApiKey,
+  beginApiKeyOperation,
   changeAccountPassword,
   completeLoginAttempt,
   computeCappedSessionExpireMs,
@@ -34,6 +36,7 @@ import {
   Fault,
   fileForDownload,
   findAccountByIdForLogin,
+  getApiKeyOperationStatus,
   history,
   isCurrentCredentialVersion,
   isSessionLifetimeExpired,
@@ -194,6 +197,7 @@ const knownApiSegments = new Set([
   "request",
   "complete",
   "api-keys",
+  "operations",
   "revoke-all",
   "rotate",
   "workspaces",
@@ -314,7 +318,11 @@ export function application({
                to_timestamp($1)
              )
            )
-           WHERE sid = $2`,
+           WHERE sid = (
+             SELECT sid FROM "session"
+             WHERE sid = $2
+             FOR NO KEY UPDATE SKIP LOCKED
+           )`,
           [expires, sid, sessionMaxAgeMs],
         )
         .then(
@@ -1141,6 +1149,14 @@ export function application({
     res.json(await listApiKeys(pool, res.locals.actor));
   });
 
+  api.get("/api-keys/operations/:operationId", async (req, res) => {
+    requireSession(res);
+    const operationId = uuid.parse(req.params.operationId);
+    res.json(
+      await getApiKeyOperationStatus(pool, res.locals.actor, operationId),
+    );
+  });
+
   api.post("/api-keys", async (req, res) => {
     requireSession(res);
     const {
@@ -1151,6 +1167,7 @@ export function application({
       rootItemId,
       expiresInDays,
       currentPassword,
+      operationId,
     } = z
       .strictObject({
         name: z.string(),
@@ -1160,48 +1177,84 @@ export function application({
         rootItemId: uuid.nullable().optional(),
         expiresInDays: z.number().int().min(1).max(3650).nullable().optional(),
         currentPassword: z.string().max(1024),
+        operationId: uuid.optional(),
       })
       .parse(req.body);
     const parsedName = apiKeyNameSchema.safeParse(keyName);
     requireThat(parsedName.success, 422, "invalid_name");
-    const guard = sessionGuardFor(req, res);
-    await verifyCurrentSessionPassword(
-      req,
-      res,
-      res.locals.actor,
-      guard,
-      currentPassword,
-    );
-    const expiresAt = expiresInDays
-      ? new Date(Date.now() + expiresInDays * 86400000).toISOString()
-      : null;
-    const created = await createApiKey(
-      pool,
-      res.locals.actor,
-      {
-        name: parsedName.data,
-        scope,
-        allWorkspaces,
-        workspaceIds,
-        rootItemId: rootItemId ?? null,
-        expiresAt,
-      },
-      guard,
-    );
-    res.status(201).json(created);
+    if (operationId) {
+      await beginApiKeyOperation(pool, {
+        accountId: res.locals.actor,
+        operationId,
+        kind: "create",
+      });
+    }
+    try {
+      const guard = sessionGuardFor(req, res);
+      await verifyCurrentSessionPassword(
+        req,
+        res,
+        res.locals.actor,
+        guard,
+        currentPassword,
+      );
+      const expiresAt = expiresInDays
+        ? new Date(Date.now() + expiresInDays * 86400000).toISOString()
+        : null;
+      const created = await createApiKey(
+        pool,
+        res.locals.actor,
+        {
+          name: parsedName.data,
+          scope,
+          allWorkspaces,
+          workspaceIds,
+          rootItemId: rootItemId ?? null,
+          expiresAt,
+          operationId,
+        },
+        guard,
+      );
+      res.status(201).json(created);
+    } catch (err) {
+      await abortApiKeyOperation(pool, res.locals.actor, operationId);
+      throw err;
+    }
   });
 
   api.post("/api-keys/revoke-all", async (req, res) => {
     requireSession(res);
-    const guard = sessionGuardFor(req, res);
-    res.json({
-      ok: true,
-      ...(await revokeAllApiKeys(pool, res.locals.actor, guard)),
-    });
+    const { operationId } = z
+      .strictObject({ operationId: uuid.optional() })
+      .parse(req.body ?? {});
+    if (operationId) {
+      const started = await beginApiKeyOperation(pool, {
+        accountId: res.locals.actor,
+        operationId,
+        kind: "revoke_all",
+      });
+      if (started.alreadyCommitted && started.kind === "revoke_all") {
+        res.json({ ok: true, revokedCount: started.revokedCount });
+        return;
+      }
+    }
+    try {
+      const guard = sessionGuardFor(req, res);
+      res.json({
+        ok: true,
+        ...(await revokeAllApiKeys(pool, res.locals.actor, guard, operationId)),
+      });
+    } catch (err) {
+      await abortApiKeyOperation(pool, res.locals.actor, operationId);
+      throw err;
+    }
   });
 
   api.post("/api-keys/:keyId/rotate", async (req, res) => {
     requireSession(res);
+    const parsedKeyId = uuid.safeParse(req.params.keyId);
+    requireThat(parsedKeyId.success);
+    const targetKeyId = parsedKeyId.data;
     const {
       currentPassword,
       expiresInDays,
@@ -1209,6 +1262,7 @@ export function application({
       expectedAllWorkspaces,
       expectedWorkspaceIds,
       expectedRootItemId,
+      operationId,
     } = z
       .strictObject({
         currentPassword: z.string().max(1024),
@@ -1217,50 +1271,85 @@ export function application({
         expectedAllWorkspaces: z.boolean().optional(),
         expectedWorkspaceIds: z.array(uuid).max(100).optional(),
         expectedRootItemId: uuid.nullable().optional(),
+        operationId: uuid.optional(),
       })
       .parse(req.body);
-    const guard = sessionGuardFor(req, res);
-    await verifyCurrentSessionPassword(
-      req,
-      res,
-      res.locals.actor,
-      guard,
-      currentPassword,
-    );
-    const expiresAt =
-      expiresInDays === undefined
-        ? undefined
-        : expiresInDays === null
-          ? null
-          : new Date(Date.now() + expiresInDays * 86400000).toISOString();
-    const rotated = await rotateApiKey(
-      pool,
-      res.locals.actor,
-      String(req.params.keyId),
-      {
+    if (operationId) {
+      await beginApiKeyOperation(pool, {
+        accountId: res.locals.actor,
+        operationId,
+        kind: "rotate",
+        targetKeyId,
+      });
+    }
+    try {
+      const guard = sessionGuardFor(req, res);
+      await verifyCurrentSessionPassword(
+        req,
+        res,
+        res.locals.actor,
+        guard,
+        currentPassword,
+      );
+      const expiresAt =
+        expiresInDays === undefined
+          ? undefined
+          : expiresInDays === null
+            ? null
+            : new Date(Date.now() + expiresInDays * 86400000).toISOString();
+      const rotated = await rotateApiKey(pool, res.locals.actor, targetKeyId, {
         expiresAt,
         sessionGuard: guard,
         expectedScope,
         expectedAllWorkspaces,
         expectedWorkspaceIds,
         expectedRootItemId,
-      },
-    );
-    res.status(201).json(rotated);
+        operationId,
+      });
+      res.status(201).json(rotated);
+    } catch (err) {
+      await abortApiKeyOperation(pool, res.locals.actor, operationId);
+      throw err;
+    }
   });
 
   api.delete("/api-keys/:keyId", async (req, res) => {
     requireSession(res);
-    const guard = sessionGuardFor(req, res);
-    res.json({
-      ok: true,
-      ...(await revokeApiKey(
-        pool,
-        res.locals.actor,
-        String(req.params.keyId),
-        guard,
-      )),
-    });
+    const parsedKeyId = uuid.safeParse(req.params.keyId);
+    requireThat(parsedKeyId.success);
+    const targetKeyId = parsedKeyId.data;
+    const operationId =
+      typeof req.query.operationId === "string"
+        ? uuid.parse(req.query.operationId)
+        : undefined;
+    if (operationId) {
+      const started = await beginApiKeyOperation(pool, {
+        accountId: res.locals.actor,
+        operationId,
+        kind: "revoke",
+        targetKeyId,
+      });
+      if (started.alreadyCommitted && started.kind === "revoke") {
+        res.json({ ok: true, revoked: started.revoked });
+        return;
+      }
+    }
+    try {
+      const guard = sessionGuardFor(req, res);
+      res.json({
+        ok: true,
+        ...(await revokeApiKey(
+          pool,
+          res.locals.actor,
+          targetKeyId,
+          guard,
+          operationId,
+        )),
+      });
+    } catch (err) {
+      await abortApiKeyOperation(pool, res.locals.actor, operationId);
+      throw err;
+    }
   });
 
   api.post("/workspaces", async (req, res) => {

@@ -36,6 +36,21 @@ export const apiKeyNameSchema = z
   );
 export const apiKeyScopeSchema = z.enum(["read", "write"]);
 export type ApiKeyScope = z.infer<typeof apiKeyScopeSchema>;
+export type ApiKeyOperationKind = "create" | "rotate" | "revoke" | "revoke_all";
+export type ApiKeyOperationStatus =
+  | { status: "unknown" }
+  | {
+      status: "pending";
+      kind: ApiKeyOperationKind;
+      targetKeyId: string | null;
+    }
+  | {
+      status: "committed";
+      kind: ApiKeyOperationKind;
+      targetKeyId: string | null;
+      createdKeyId: string | null;
+      revokedCount: number;
+    };
 export type ApiKeySummary = {
   id: string;
   name: string;
