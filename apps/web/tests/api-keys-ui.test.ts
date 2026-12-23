@@ -1633,7 +1633,10 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
       /All active API keys were revoked, but the key list couldn’t be reloaded/i,
     )
     .waitFor();
-  await dialog.getByText("Active keys (0)").waitFor();
+  await dialog
+    .getByText(/Active API keys couldn’t be verified\. Use Reload keys/i)
+    .waitFor();
+  assert.equal(await dialog.getByText("No active API keys.").count(), 0);
   await p.unroute("**/api/v1/api-keys");
   await dialog
     .getByRole("button", { name: "Reload keys", exact: true })
@@ -7512,4 +7515,463 @@ test("modal-detected authentication loss immediately stops Sync and unmounts the
   await keyDialog.getByRole("button", { name: "Close", exact: true }).click();
   await keyDialog.waitFor({ state: "hidden" });
   assert.equal(discardPrompts, 0);
+});
+
+test("confirmed authentication loss forgets offline user/last identity immediately even if the tab closes without modal dismissal while preserving newer tab identities and queued edits, and replayed revoke-all receipts never mark newer peer-issued keys revoked on failed reload", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+  const editor = await client("editor");
+  const privateNoteId = randomUUID();
+  const editorNoteId = randomUUID();
+  await paul.call(`${paul.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: privateNoteId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Paul private offline-cached note" },
+  });
+  await editor.call(`${editor.path}/commands`, {
+    op: "create",
+    mutationId: randomUUID(),
+    itemId: editorNoteId,
+    baseVersion: "0",
+    data: { parentId: null, body: "Editor newer remembered workspace note" },
+  });
+
+  const browser = await chromium.launch();
+  const ctxA = await browser.newContext();
+  const ctxPeer = await browser.newContext();
+  ctxA.setDefaultTimeout(10000);
+  ctxPeer.setDefaultTimeout(10000);
+  const errors: string[] = [];
+  ctxA.on("page", (pg) => {
+    pg.on("pageerror", (e) => errors.push("A:" + e.name + ": " + e.message));
+  });
+  ctxPeer.on("page", (pg) => {
+    pg.on("pageerror", (e) => errors.push("Peer:" + e.name + ": " + e.message));
+  });
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  const signInTab = async (ctx: typeof ctxA, user: string) => {
+    await ctx.clearCookies();
+    const pg = await ctx.newPage();
+    await pg.setViewportSize({ width: 390, height: 840 });
+    await pg.goto(origin + "/login");
+    await pg.getByLabel("Username").fill(user);
+    await pg.getByLabel("Password").fill(password);
+    await click(pg, "Sign in");
+    await load(pg);
+    return pg;
+  };
+
+  // --- PART 1 (Finding 1): Confirmed auth loss across Account modal, API keys modal, AND background Sync
+  // immediately forgets `user/last` even when the tab closes WITHOUT dismissing the modal! ---
+  for (const detector of [
+    "account_modal",
+    "api_keys_modal",
+    "background_sync",
+  ] as const) {
+    const tab = await signInTab(ctxA, "paul");
+    await tab.getByText("Paul private offline-cached note").first().waitFor();
+
+    // If testing draft recovery on the final detector pass, enqueue an unsaved edit before auth loss!
+    let heldQueuedDraft:
+      { mutationId: string; baseVersion: string } | undefined;
+    let releaseHeldDraft401: (() => void) | undefined;
+    if (detector === "background_sync") {
+      const draft401Gate = new Promise<void>((r) => {
+        releaseHeldDraft401 = r;
+      });
+      let holdDraft = true;
+      await tab.route("**/api/v1/workspaces/*/commands", async (route) => {
+        if (holdDraft) {
+          holdDraft = false;
+          const body = JSON.parse(route.request().postData() ?? "{}") as {
+            mutationId: string;
+            baseVersion: string;
+          };
+          heldQueuedDraft = {
+            mutationId: body.mutationId,
+            baseVersion: body.baseVersion,
+          };
+          await draft401Gate;
+          await route.fulfill({
+            status: 401,
+            contentType: "application/json",
+            body: JSON.stringify({ code: "unauthenticated" }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+      await click(tab, "Paul private offline-cached note");
+      await tab
+        .locator("textarea")
+        .fill("Paul draft preserved across undismissed tab close");
+      for (let i = 0; i < 100 && !heldQueuedDraft; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.ok(heldQueuedDraft?.mutationId);
+    }
+
+    if (detector === "account_modal") {
+      await click(tab, "Account");
+      const acc = tab.getByRole("dialog", { name: "Account & security" });
+      await acc.getByText(/Active sessions \(\d+\)/).waitFor();
+      await tab.route("**/api/v1/sessions", async (route) => {
+        await route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unauthenticated" }),
+        });
+      });
+      await acc
+        .getByRole("button", { name: "Reload sessions", exact: true })
+        .click();
+      await acc
+        .getByRole("button", { name: "Sign in again", exact: true })
+        .waitFor();
+    } else if (detector === "api_keys_modal") {
+      await click(tab, "API keys");
+      const kd = tab.getByRole("dialog", { name: "API keys" });
+      await kd.getByText("No active API keys.").waitFor();
+      await tab.route("**/api/v1/api-keys", async (route) => {
+        await route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unauthenticated" }),
+        });
+      });
+      await kd
+        .getByRole("button", { name: "Reload keys", exact: true })
+        .click();
+      await kd
+        .getByRole("button", { name: "Sign in again", exact: true })
+        .waitFor();
+    } else {
+      await click(tab, "API keys");
+      const kd = tab.getByRole("dialog", { name: "API keys" });
+      await kd.getByText("No active API keys.").waitFor();
+      await tab.route("**/api/v1/me", async (route) => {
+        await route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unauthenticated" }),
+        });
+      });
+      releaseHeldDraft401?.();
+      await kd
+        .getByRole("button", { name: "Sign in again", exact: true })
+        .waitFor();
+    }
+
+    // Give IndexedDB `remember(undefined, paul.actor)` microtask a moment to commit, then close the tab WITHOUT dismissing the modal!
+    await tab.evaluate(() => new Promise((r) => setTimeout(r, 30)));
+    await tab.close();
+
+    // 1. Reopen a tab and simulate offline startup (`navigator.onLine === false` + aborted `/me`) ->
+    // MUST NOT restore Paul's private workspace!
+    const offlineTab = await ctxA.newPage();
+    await offlineTab.setViewportSize({ width: 390, height: 840 });
+    await offlineTab.addInitScript(
+      `Object.defineProperty(Navigator.prototype, "onLine", { configurable: true, get() { return false; } });`,
+    );
+    await offlineTab.route("**/api/v1/me", async (route) => {
+      await route.abort("internetdisconnected");
+    });
+    await offlineTab.goto(origin);
+    await offlineTab
+      .getByRole("button", { name: "Sign in", exact: true })
+      .waitFor();
+    assert.equal(
+      await offlineTab.getByText("Paul private offline-cached note").count(),
+      0,
+      `offline reopen after ${detector} auth loss must not restore forgotten offline identity`,
+    );
+    await offlineTab.close();
+
+    // 2. Separately reopen online while `/me` is unavailable (HTTP 503) -> MUST NOT restore Paul's private workspace!
+    const unavailableTab = await ctxA.newPage();
+    await unavailableTab.setViewportSize({ width: 390, height: 840 });
+    await unavailableTab.route("**/api/v1/me", async (route) => {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+    });
+    await unavailableTab.goto(origin);
+    await unavailableTab
+      .getByRole("button", { name: "Sign in", exact: true })
+      .waitFor();
+    assert.equal(
+      await unavailableTab
+        .getByText("Paul private offline-cached note")
+        .count(),
+      0,
+      `503 /me reopen after ${detector} auth loss must not restore forgotten offline identity`,
+    );
+    await unavailableTab.close();
+
+    // On the final pass, sign back into Paul and verify Paul's queued draft recovers with original mutationId and baseVersion!
+    if (detector === "background_sync") {
+      const recoveryTab = await ctxA.newPage();
+      await recoveryTab.setViewportSize({ width: 390, height: 840 });
+      const recoveredMutations: { mutationId: string; baseVersion: string }[] =
+        [];
+      await recoveryTab.route(
+        "**/api/v1/workspaces/*/commands",
+        async (route) => {
+          const body = JSON.parse(route.request().postData() ?? "{}") as {
+            mutationId: string;
+            baseVersion: string;
+          };
+          recoveredMutations.push({
+            mutationId: body.mutationId,
+            baseVersion: body.baseVersion,
+          });
+          await route.continue();
+        },
+      );
+      await ctxA.clearCookies();
+      await recoveryTab.goto(origin + "/login");
+      await recoveryTab.getByLabel("Username").fill("paul");
+      await recoveryTab.getByLabel("Password").fill(password);
+      await click(recoveryTab, "Sign in");
+      await load(recoveryTab);
+      await recoveryTab
+        .getByText("Paul draft preserved across undismissed tab close")
+        .first()
+        .waitFor();
+      await recoveryTab.getByText("Synced").waitFor();
+      assert.deepEqual(recoveredMutations, [heldQueuedDraft]);
+      await recoveryTab.close();
+    }
+  }
+
+  // 1b. Newer identity remembered by another tab (`editor`) survives stale tab (`paul`) authentication-loss handling!
+  const stalePaulTab = await signInTab(ctxA, "paul");
+  await click(stalePaulTab, "Account");
+  const staleAcc = stalePaulTab.getByRole("dialog", {
+    name: "Account & security",
+  });
+  await staleAcc.getByText(/Active sessions \(\d+\)/).waitFor();
+
+  // Another tab in the same browser context signs in as `editor` (with BroadcastChannel muted so stalePaulTab discovers the switch via HTTP 403 wrong_account), updating IndexedDB `user/last` to `editor`!
+  await ctxA.clearCookies();
+  const newerEditorTab = await ctxA.newPage();
+  await newerEditorTab.setViewportSize({ width: 390, height: 840 });
+  await newerEditorTab.addInitScript(
+    `BroadcastChannel.prototype.postMessage = function () {};`,
+  );
+  await newerEditorTab.goto(origin + "/login");
+  await newerEditorTab.getByLabel("Username").fill("editor");
+  await newerEditorTab.getByLabel("Password").fill(password);
+  await click(newerEditorTab, "Sign in");
+  await load(newerEditorTab);
+  await newerEditorTab
+    .getByText("Editor newer remembered workspace note")
+    .first()
+    .waitFor();
+  await newerEditorTab.close();
+
+  // Stale Paul tab now hits wrong_account (because cookie belongs to `editor`) -> calls remember(undefined, paul.actor),
+  // which MUST NOT erase `editor`'s newer `user/last` identity!
+  await staleAcc
+    .getByRole("button", { name: "Reload sessions", exact: true })
+    .click();
+  await staleAcc
+    .getByRole("button", { name: "Reload page", exact: true })
+    .waitFor();
+  await stalePaulTab.evaluate(() => new Promise((r) => setTimeout(r, 30)));
+  await stalePaulTab.close();
+
+  // Reopen with `/me` unavailable (503) -> `editor`'s newer offline identity IS preserved and restored (never Paul's)!
+  const editorOfflineCheck = await ctxA.newPage();
+  await editorOfflineCheck.setViewportSize({ width: 390, height: 840 });
+  await editorOfflineCheck.route("**/api/v1/me", async (route) => {
+    await route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "unavailable" }),
+    });
+  });
+  await editorOfflineCheck.goto(origin);
+  await editorOfflineCheck
+    .getByText("Editor newer remembered workspace note")
+    .first()
+    .waitFor();
+  assert.equal(
+    await editorOfflineCheck
+      .getByText("Paul draft preserved across undismissed tab close")
+      .count(),
+    0,
+  );
+  await editorOfflineCheck.close();
+
+  // --- PART 2 (Finding 2): Replayed revoke-all receipt after a second session issues a newer key + failed post-retry reload ---
+  const pPaul = await signInTab(ctxA, "paul");
+  const pPeer = await signInTab(ctxPeer, "paul");
+  const keyDialogA = pPaul.getByRole("dialog", { name: "API keys" });
+  const keyDialogPeer = pPeer.getByRole("dialog", { name: "API keys" });
+
+  await click(pPaul, "API keys");
+  await keyDialogA.getByText("No active API keys.").waitFor();
+  await keyDialogA.getByLabel("Key name").fill("Pre-Revoke-All Key 1");
+  await keyDialogA.getByLabel("Current password").fill(password);
+  await keyDialogA
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await keyDialogA.getByLabel("API key for Pre-Revoke-All Key 1").waitFor();
+  pPaul.once("dialog", (d) => void d.accept());
+  await keyDialogA.getByRole("button", { name: "Done", exact: true }).click();
+
+  // Step 1 & 2: First revoke-all is interrupted while pending on the server; initial reconciliation sees `pending`
+  let revokeAllOpId = "";
+  let revokeAllExecId = "";
+  let revokeAllAttempt = 0;
+  let postRetryInventoryFail = false;
+  await pPaul.route("**/api/v1/api-keys/revoke-all", async (route) => {
+    revokeAllAttempt++;
+    const parsed = JSON.parse(route.request().postData() ?? "{}") as {
+      operationId: string;
+    };
+    if (revokeAllAttempt === 1) {
+      revokeAllOpId = parsed.operationId;
+      revokeAllExecId = randomUUID();
+      await db.query(
+        `INSERT INTO api_key_operations(
+           account_id, operation_id, execution_id, kind, status, recorded_at, expires_at
+         ) VALUES ($1, $2, $3, 'revoke_all', 'pending', clock_timestamp(), clock_timestamp() + interval '5 minutes')`,
+        [paul.actor, revokeAllOpId, revokeAllExecId],
+      );
+      await route.abort("timedout");
+      return;
+    }
+    // Attempt 2 replays the SAME operationId against the real server!
+    assert.equal(parsed.operationId, revokeAllOpId);
+    postRetryInventoryFail = true;
+    const resp = await route.fetch();
+    assert.equal(resp.status(), 200);
+    await route.fulfill({ response: resp });
+  });
+
+  let interleaveCommitAndNewKey = false;
+  let newerPeerToken = "";
+  await pPaul.route("**/api/v1/api-keys/operations/*", async (route) => {
+    if (interleaveCommitAndNewKey) {
+      interleaveCommitAndNewKey = false;
+      // 1. Initial status lookup runs BEFORE the pending revoke-all commits!
+      const pendingResp = await route.fetch();
+      assert.equal(pendingResp.status(), 200);
+      // 2. Now the original revoke-all commits in PostgreSQL (revoking Key 1), AND Peer session creates Key 2 afterward!
+      await db.query(
+        `UPDATE api_keys SET revoked_at = clock_timestamp() WHERE account_id = $1 AND revoked_at IS NULL`,
+        [paul.actor],
+      );
+      await db.query(
+        `UPDATE api_key_operations
+         SET status = 'committed', revoked_count = 1, recorded_at = clock_timestamp(), expires_at = clock_timestamp() + interval '24 hours'
+         WHERE account_id = $1 AND operation_id = $2 AND execution_id = $3`,
+        [paul.actor, revokeAllOpId, revokeAllExecId],
+      );
+      await click(pPeer, "API keys");
+      await keyDialogPeer.getByText("No active API keys.").waitFor();
+      await keyDialogPeer
+        .getByLabel("Key name")
+        .fill("Post-Revoke-All Newer Key 2");
+      await keyDialogPeer.getByLabel("Current password").fill(password);
+      await keyDialogPeer
+        .getByRole("button", { name: "Create API key", exact: true })
+        .click();
+      newerPeerToken = await keyDialogPeer
+        .getByLabel("API key for Post-Revoke-All Newer Key 2")
+        .inputValue();
+      assert.match(newerPeerToken, /^cms_k1_/);
+
+      // Fulfill status lookup with the pre-commit `pending` response so GET /api-keys loads Key 2 while op stays unresolved!
+      await route.fulfill({ response: pendingResp });
+      return;
+    }
+    await route.continue();
+  });
+  await pPaul.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "GET" && postRetryInventoryFail) {
+      postRetryInventoryFail = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  pPaul.once("dialog", (d) => void d.accept());
+  await keyDialogA
+    .getByRole("button", { name: "Revoke all API keys", exact: true })
+    .click();
+  await keyDialogA
+    .getByText(
+      /The previous revoke-all request is still finishing on the server/i,
+    )
+    .waitFor();
+
+  // Step 3 & 4: Reload keys interleaves initial status `pending` -> server commit + Peer Key 2 creation -> GET /api-keys loads Key 2!
+  interleaveCommitAndNewKey = true;
+  await keyDialogA
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await keyDialogA
+    .locator(".key-row")
+    .filter({ hasText: "Post-Revoke-All Newer Key 2" })
+    .waitFor();
+
+  // Step 5: User retries Revoke all API keys (replaying original operationId!) AND post-retry GET /api-keys fails (503)!
+  pPaul.once("dialog", (d) => void d.accept());
+  await keyDialogA
+    .getByRole("button", { name: "Revoke all API keys", exact: true })
+    .click();
+  await keyDialogA
+    .getByText(
+      /All active API keys were revoked, but the key list couldn’t be reloaded/i,
+    )
+    .waitFor();
+
+  // Step 6a: Newer Key 2 is STILL live and usable on the server!
+  const meWithNewerKey = await fetch(`${origin}/api/v1/me`, {
+    headers: { Authorization: `Bearer ${newerPeerToken}` },
+  });
+  assert.equal(meWithNewerKey.status, 200);
+
+  // Step 6b: Browser A MUST show unverified state — NEVER "No active API keys." or "Active keys (0)", and NEVER list Key 2 under Revoked!
+  await keyDialogA
+    .getByText(/Active API keys couldn’t be verified\. Use Reload keys/i)
+    .waitFor();
+  assert.equal(await keyDialogA.getByText("No active API keys.").count(), 0);
+  assert.equal(await keyDialogA.getByText("Active keys (0)").count(), 0);
+  assert.equal(
+    await keyDialogA.getByText(/Revoked or expired keys/).count(),
+    0,
+  );
+
+  // Step 7: Subsequent Reload keys recovers the authoritative inventory showing Key 2 active and Key 1 revoked!
+  await pPaul.unrouteAll({ behavior: "ignoreErrors" });
+  await keyDialogA
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await keyDialogA.getByText("Active keys (1)").waitFor();
+  await keyDialogA
+    .locator(".key-row")
+    .filter({ hasText: "Post-Revoke-All Newer Key 2" })
+    .getByRole("button", { name: "Revoke", exact: true })
+    .waitFor();
+  await keyDialogA.getByText("Revoked or expired keys (1)").click();
+  const revokedRowsText = await keyDialogA.locator("details").textContent();
+  assert.match(revokedRowsText ?? "", /Pre-Revoke-All Key 1/);
+  assert.doesNotMatch(revokedRowsText ?? "", /Post-Revoke-All Newer Key 2/);
 });

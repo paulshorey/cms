@@ -1413,20 +1413,25 @@ export function ApiKeysModal({
         return;
       }
       clearCreatedBanner();
-      setRotatingId(undefined);
-      setRotatePassword("");
-      const nowIso = new Date().toISOString();
-      keyList.setItems((prev) =>
-        prev?.map((k) => (isKeyActive(k) ? { ...k, revokedAt: nowIso } : k)),
-      );
+      // A revoke-all acknowledgement proves only that the operationId committed
+      // at its original execution time (which may precede credentials created
+      // in another browser when retrying an unresolved operationId). Invalidate
+      // the displayed inventory instead of synthesizing local revokedAt values
+      // so only an authoritative GET /api-keys read establishes current active keys.
+      markKeysUnverified();
       const refreshOutcome = await refresh(false);
       if (refreshOutcome === "auth_failed") {
         setError(
           "All active API keys were revoked, but your session ended or changed accounts before the key list could be reloaded. Sign back in to confirm.",
         );
-      } else if (refreshOutcome === "failed") {
+      } else if (refreshOutcome !== "ok") {
+        markKeysUnverified();
         setError(
           "All active API keys were revoked, but the key list couldn’t be reloaded. Click Reload keys once your connection returns to confirm.",
+        );
+      } else if (wasRetryingUnresolved) {
+        setRecoveryNotice(
+          "The previous revoke-all request completed on the server. Review Active keys below to confirm whether any newer credentials remain active.",
         );
       }
     } catch (e) {

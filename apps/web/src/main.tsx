@@ -68,6 +68,12 @@ function Workspace({
   };
   const reportAuthLoss = (reason: ExternalAuthLoss) => {
     sync.stop();
+    // Forget this account's offline `user/last` identity immediately once
+    // authentication loss is confirmed (leaving any newer identity saved by
+    // another tab intact and preserving account-scoped IndexedDB snapshots and
+    // queued edits for legitimate re-authentication), even if the tab closes
+    // before the recovery modal is dismissed.
+    void remember(undefined, me.accountId).catch(() => {});
     setTransfer(undefined);
     draw();
     if (openModalsRef.current.apiKeys || openModalsRef.current.account) {
