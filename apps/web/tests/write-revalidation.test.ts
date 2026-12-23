@@ -3183,4 +3183,28 @@ test("API key operations admit concurrent initial operationIds without 500 error
     activeReplacements.map((r) => r.id),
     [r2Body.key.id],
   );
+
+  // --- 4. Envelope-level 2 MiB JSON request limit on POST W/commands/batch returns 413 too_large without partial writes ---
+  const beforeSnap = await paul.call(`${paul.path}/snapshot`);
+  const largeChunk = "x".repeat(240_000);
+  const oversizedBatchRes = await fetch(
+    `${origin}/api/v1/workspaces/${paul.w}/commands/batch`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        batchId: randomUUID(),
+        commands: Array.from({ length: 10 }, () => ({
+          op: "create",
+          mutationId: randomUUID(),
+          itemId: randomUUID(),
+          baseVersion: "0",
+          data: { parentId: null, body: largeChunk },
+        })),
+      }),
+    },
+  );
+  assert.equal(oversizedBatchRes.status, 413);
+  assert.deepEqual(await oversizedBatchRes.json(), { code: "too_large" });
+  assert.deepEqual(await paul.call(`${paul.path}/snapshot`), beforeSnap);
 });

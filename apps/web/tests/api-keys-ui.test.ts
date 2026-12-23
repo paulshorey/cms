@@ -6245,3 +6245,648 @@ test("pre-admission interrupted key creations and rotations tombstone unadmitted
   await dialog.waitFor({ state: "hidden" });
   assert.equal(discardPrompts, 0);
 });
+
+test("delayed and unmounted operation-status reconciliations cannot erase a newer operation's recovery record, and cross-browser post-commit revocations or expirations display truthful lifecycle recovery guidance", async (t) => {
+  const { origin, db, client, password } = await fixture(t);
+  const paul = await client("paul");
+
+  async function holdAccountShareLock() {
+    const locker = await db.connect();
+    await locker.query("BEGIN");
+    await locker.query("SELECT id FROM accounts WHERE id = $1 FOR SHARE", [
+      paul.actor,
+    ]);
+    const holderPid = (
+      await locker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+    ).rows[0].pid;
+
+    async function waitForBlocked() {
+      for (let i = 0; i < 150; i++) {
+        const waiting = await db.query<{ n: number }>(
+          `SELECT count(*)::int AS n
+           FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> $1
+             AND wait_event_type = 'Lock'`,
+          [holderPid],
+        );
+        if ((waiting.rows[0]?.n ?? 0) >= 1) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error("Timed out waiting for blocked key mutation");
+    }
+
+    let released = false;
+    async function release() {
+      if (released) return;
+      released = true;
+      try {
+        await locker.query("COMMIT");
+      } finally {
+        locker.release();
+      }
+    }
+    return { waitForBlocked, release };
+  }
+
+  const browser = await chromium.launch();
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  ctxA.setDefaultTimeout(10000);
+  ctxB.setDefaultTimeout(10000);
+  const pA = await ctxA.newPage();
+  const pB = await ctxB.newPage();
+  const errors: string[] = [];
+  pA.on("pageerror", (e) => errors.push("A:" + e.name + ": " + e.message));
+  pB.on("pageerror", (e) => errors.push("B:" + e.name + ": " + e.message));
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+
+  for (const page of [pA, pB]) {
+    await page.setViewportSize({ width: 390, height: 840 });
+    await page.goto(origin + "/login");
+    await page.getByLabel("Username").fill("paul");
+    await page.getByLabel("Password").fill(password);
+    await click(page, "Sign in");
+    await load(page);
+  }
+  const cookieHeaderA = async () =>
+    (await ctxA.cookies(origin)).map((c) => `${c.name}=${c.value}`).join("; ");
+
+  const dialogA = pA.getByRole("dialog", { name: "API keys" });
+  const dialogB = pB.getByRole("dialog", { name: "API keys" });
+  await click(pA, "API keys");
+  await dialogA.getByText("No active API keys.").waitFor();
+
+  // --- PART 1A (R1 mounted): Delayed reconciliation response for operation A arrives AFTER operation A was cleared via retry and newer operation B started ---
+  let opAId = "";
+  let opBId = "";
+  let releaseDelayedReconcileA!: () => void;
+  let markDelayedReconcileAReady!: () => void;
+  const delayedReconcileAReady = new Promise<void>((r) => {
+    markDelayedReconcileAReady = r;
+  });
+  const delayedReconcileAGate = new Promise<void>((r) => {
+    releaseDelayedReconcileA = r;
+  });
+
+  let createStep1 = 0;
+  let serverPromiseB!: Promise<Response>;
+  let lockB: Awaited<ReturnType<typeof holdAccountShareLock>> | undefined;
+  try {
+    await pA.route("**/api/v1/api-keys", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      createStep1++;
+      const parsed = JSON.parse(route.request().postData() ?? "{}") as {
+        operationId?: string;
+      };
+      if (createStep1 === 1) {
+        // 1. Creation A times out pre-admission!
+        opAId = parsed.operationId ?? "";
+        await route.abort("timedout");
+        return;
+      }
+      if (createStep1 === 2) {
+        // 3. Retry of A hits 409 operation_cancelled (because server already processed Reload keys's reconcile)!
+        assert.equal(parsed.operationId, opAId);
+        await route.continue();
+        return;
+      }
+      if (createStep1 === 3) {
+        // 4. New creation B starts (admitted on server, blocked on lockB, browser times out)!
+        opBId = parsed.operationId ?? "";
+        assert.notEqual(opBId, opAId);
+        lockB = await holdAccountShareLock();
+        const cookie = await cookieHeaderA();
+        serverPromiseB = fetch(route.request().url(), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CMS": "1",
+            "X-Expected-Account-Id": paul.actor,
+            cookie,
+          },
+          body: route.request().postData() ?? "{}",
+        });
+        await lockB.waitForBlocked();
+        await route.abort("timedout");
+        return;
+      }
+      await route.continue();
+    });
+
+    let reconcileStep1 = 0;
+    await pA.route("**/api/v1/api-keys/operations/*", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      reconcileStep1++;
+      if (reconcileStep1 === 1) {
+        // Initial reconciliation after A's timeout fails (503), leaving A unresolved!
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      if (reconcileStep1 === 2) {
+        // 2. Manual Reload keys reconciles A as `cancelled` on the server, but response is delayed in transit!
+        const resp = await route.fetch();
+        assert.equal(resp.status(), 200);
+        markDelayedReconcileAReady();
+        await delayedReconcileAGate;
+        await route.fulfill({ response: resp });
+        return;
+      }
+      await route.continue();
+    });
+
+    await dialogA.getByLabel("Key name").fill("Stale Race Key A");
+    await dialogA.getByLabel("Current password").fill(password);
+    await dialogA
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialogA
+      .getByText(
+        /The key-creation response was interrupted and active keys couldn’t be reloaded/i,
+      )
+      .waitFor();
+
+    // User clicks Reload keys -> server cancels A, HTTP response held!
+    await dialogA
+      .getByRole("button", { name: "Reload keys", exact: true })
+      .click();
+    await delayedReconcileAReady;
+
+    // User retries A -> receives 409 operation_cancelled, clearing A!
+    await dialogA.getByLabel("Current password").fill(password);
+    await dialogA
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialogA
+      .getByText(/That interrupted API key request was cancelled/i)
+      .waitFor();
+
+    // User submits new creation B ("Protected Key B"), which blocks on lockB and times out in browser!
+    await dialogA.getByLabel("Key name").fill("Protected Key B");
+    await dialogA.getByLabel("Current password").fill(password);
+    await dialogA
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialogA
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor();
+
+    // 5. Release delayed reconciliation response for A -> MUST NOT clear B or B's persisted sessionStorage record!
+    releaseDelayedReconcileA();
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Close and reopen modal -> B's pending protection survives!
+    await pA.unrouteAll({ behavior: "ignoreErrors" });
+    await dialogA.getByRole("button", { name: "Close", exact: true }).click();
+    await dialogA.waitFor({ state: "hidden" });
+    await click(pA, "API keys");
+    await dialogA
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor();
+    assert.equal(
+      await dialogA.getByLabel("Key name").inputValue(),
+      "Protected Key B",
+    );
+
+    // Retrying B while lockB is still held reuses B's operationId -> 409 operation_in_progress (zero duplicate)!
+    await dialogA.getByLabel("Current password").fill(password);
+    await dialogA
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialogA
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor();
+
+    await lockB!.release();
+    assert.equal((await serverPromiseB).status, 201);
+  } finally {
+    await lockB?.release();
+  }
+
+  await dialogA
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialogA
+    .getByTestId("operation-recovery-notice")
+    .filter({
+      hasText:
+        /API key "Protected Key B" \(cms_k1_[0-9a-f]{8}…\) finished creating/,
+    })
+    .waitFor();
+  assert.equal(
+    ((await paul.call("/api-keys")) as ApiKeySummary[]).filter(
+      (k) => k.name === "Protected Key B",
+    ).length,
+    1,
+  );
+
+  // --- PART 1B (R1 unmounted): Old modal instance unmounts while its status request for A2 is still outstanding;
+  // releasing A2's response after reopening and starting B2 cannot touch B2's persisted record! ---
+  let opA2Id = "";
+  let opB2Id = "";
+  let releaseUnmountedA2!: () => void;
+  let markUnmountedA2Held!: () => void;
+  const unmountedA2Held = new Promise<void>((r) => {
+    markUnmountedA2Held = r;
+  });
+  const unmountedA2Gate = new Promise<void>((r) => {
+    releaseUnmountedA2 = r;
+  });
+  let serverPromiseB2!: Promise<Response>;
+  let lockB2: Awaited<ReturnType<typeof holdAccountShareLock>> | undefined;
+  try {
+    let createStep2 = 0;
+    await pA.route("**/api/v1/api-keys", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      createStep2++;
+      const parsed = JSON.parse(route.request().postData() ?? "{}") as {
+        operationId?: string;
+      };
+      if (createStep2 === 1) {
+        opA2Id = parsed.operationId ?? "";
+        await route.abort("timedout");
+        return;
+      }
+      if (createStep2 === 2) {
+        opB2Id = parsed.operationId ?? "";
+        assert.notEqual(opB2Id, opA2Id);
+        lockB2 = await holdAccountShareLock();
+        const cookie = await cookieHeaderA();
+        serverPromiseB2 = fetch(route.request().url(), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CMS": "1",
+            "X-Expected-Account-Id": paul.actor,
+            cookie,
+          },
+          body: route.request().postData() ?? "{}",
+        });
+        await lockB2.waitForBlocked();
+        await route.abort("timedout");
+        return;
+      }
+      await route.continue();
+    });
+
+    let reconcileStep2 = 0;
+    await pA.route("**/api/v1/api-keys/operations/*", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      reconcileStep2++;
+      if (reconcileStep2 === 1) {
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      if (reconcileStep2 === 2) {
+        // Hold this status response while the user closes (unmounts!) this modal instance!
+        const resp = await route.fetch();
+        markUnmountedA2Held();
+        await unmountedA2Gate;
+        await route.fulfill({ response: resp });
+        return;
+      }
+      await route.continue();
+    });
+
+    await dialogA.getByLabel("Key name").fill("Unmounted Stale A2");
+    await dialogA.getByLabel("Current password").fill(password);
+    await dialogA
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialogA
+      .getByText(
+        /The key-creation response was interrupted and active keys couldn’t be reloaded/i,
+      )
+      .waitFor();
+
+    // Start Reload keys (reconcileStep2 === 2) and immediately close (unmount) the modal while it is in flight!
+    await dialogA
+      .getByRole("button", { name: "Reload keys", exact: true })
+      .click();
+    await unmountedA2Held;
+    await dialogA.getByRole("button", { name: "Close", exact: true }).click();
+    await dialogA.waitFor({ state: "hidden" });
+
+    // Reopen a fresh modal instance: A2 was already cancelled on server, retry clears A2, then start B2!
+    await click(pA, "API keys");
+    await dialogA.getByText("Active keys (1)").waitFor();
+    await dialogA.getByLabel("Key name").fill("Unmounted Protected B2");
+    await dialogA.getByLabel("Current password").fill(password);
+    await dialogA
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialogA
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor();
+
+    // Release the unmounted old modal's delayed A2 response -> MUST NOT clear B2!
+    releaseUnmountedA2();
+    await new Promise((r) => setTimeout(r, 120));
+
+    await pA.unrouteAll({ behavior: "ignoreErrors" });
+    await dialogA.getByRole("button", { name: "Close", exact: true }).click();
+    await dialogA.waitFor({ state: "hidden" });
+    await click(pA, "API keys");
+    await dialogA
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor();
+    assert.equal(
+      await dialogA.getByLabel("Key name").inputValue(),
+      "Unmounted Protected B2",
+    );
+
+    // Retrying B2 reuses B2's operationId -> 409 operation_in_progress, then releasing lockB2 commits exact 1 key!
+    await dialogA.getByLabel("Current password").fill(password);
+    await dialogA
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialogA
+      .getByText(
+        /The previous key-creation request is still finishing on the server/i,
+      )
+      .waitFor();
+
+    await lockB2!.release();
+    assert.equal((await serverPromiseB2).status, 201);
+  } finally {
+    await lockB2?.release();
+  }
+
+  await dialogA
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await dialogA
+    .getByTestId("operation-recovery-notice")
+    .filter({
+      hasText:
+        /API key "Unmounted Protected B2" \(cms_k1_[0-9a-f]{8}…\) finished creating/,
+    })
+    .waitFor();
+  assert.equal(
+    ((await paul.call("/api-keys")) as ApiKeySummary[]).filter(
+      (k) => k.name === "Unmounted Protected B2",
+    ).length,
+    1,
+  );
+
+  // --- PART 2 (R2): Cross-browser revocation (and expiration) of committed interrupted creation & rotation credentials ---
+  // 2a. Interrupted creation committed on server, revoked from Browser B, then recovered on Browser A (immediate + modal reopen)
+  for (const mode of ["immediate", "reopen"] as const) {
+    const keyName = `Peer Revoked Create ${mode}`;
+    let failInitialLookup = true;
+    await pA.route("**/api/v1/api-keys", async (route) => {
+      if (route.request().method() === "POST") {
+        const resp = await route.fetch();
+        assert.equal(resp.status(), 201);
+        await route.abort("timedout");
+        return;
+      }
+      await route.continue();
+    });
+    await pA.route("**/api/v1/api-keys/operations/*", async (route) => {
+      if (failInitialLookup) {
+        failInitialLookup = false;
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await dialogA.getByLabel("Key name").fill(keyName);
+    await dialogA.getByLabel("Current password").fill(password);
+    await dialogA
+      .getByRole("button", { name: "Create API key", exact: true })
+      .click();
+    await dialogA
+      .getByText(
+        /The key-creation response was interrupted and active keys couldn’t be reloaded/i,
+      )
+      .waitFor();
+    await pA.unrouteAll({ behavior: "ignoreErrors" });
+
+    // Browser B sees the newly created key and revokes it!
+    await click(pB, "API keys");
+    const rowOnB = dialogB.locator(".key-row").filter({ hasText: keyName });
+    await rowOnB.waitFor();
+    pB.once("dialog", (d) => void d.accept());
+    await rowOnB.getByRole("button", { name: "Revoke", exact: true }).click();
+    await rowOnB.waitFor({ state: "hidden" });
+    await dialogB.getByRole("button", { name: "Close", exact: true }).click();
+    await dialogB.waitFor({ state: "hidden" });
+
+    if (mode === "immediate") {
+      await dialogA
+        .getByRole("button", { name: "Reload keys", exact: true })
+        .click();
+    } else {
+      await dialogA.getByRole("button", { name: "Close", exact: true }).click();
+      await dialogA.waitFor({ state: "hidden" });
+      await click(pA, "API keys");
+    }
+
+    const noticeText = await dialogA
+      .getByTestId("operation-recovery-notice")
+      .textContent();
+    assert.match(
+      noticeText ?? "",
+      new RegExp(
+        `API key "${keyName}" \\(cms_k1_[0-9a-f]{8}…\\) finished creating on the server and has since been revoked`,
+      ),
+    );
+    assert.doesNotMatch(noticeText ?? "", /click Rotate/i);
+  }
+
+  // 2b. Interrupted rotation committed on server, replacement revoked from Browser B, then recovered on Browser A (immediate + modal reopen)
+  for (const mode of ["immediate", "reopen"] as const) {
+    const targetName =
+      mode === "immediate" ? "Protected Key B" : "Unmounted Protected B2";
+    let failInitialLookup = true;
+    await pA.route("**/api/v1/api-keys/*/rotate", async (route) => {
+      const resp = await route.fetch();
+      assert.equal(resp.status(), 201);
+      await route.abort("timedout");
+    });
+    await pA.route("**/api/v1/api-keys/operations/*", async (route) => {
+      if (failInitialLookup) {
+        failInitialLookup = false;
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable" }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    const rowOnA = dialogA.locator(".key-row").filter({ hasText: targetName });
+    await rowOnA.getByRole("button", { name: "Rotate", exact: true }).click();
+    await rowOnA
+      .getByLabel(`Confirm password to rotate ${targetName}`)
+      .fill(password);
+    await rowOnA
+      .getByRole("button", { name: "Confirm rotate", exact: true })
+      .click();
+    await dialogA
+      .getByText(
+        /The rotation response was interrupted and active keys couldn’t be reloaded/i,
+      )
+      .waitFor();
+    await pA.unrouteAll({ behavior: "ignoreErrors" });
+
+    // Browser B revokes the newly issued replacement key!
+    await click(pB, "API keys");
+    const replOnB = dialogB
+      .locator(".key-row")
+      .filter({ hasText: targetName })
+      .first();
+    await replOnB.getByRole("button", { name: "Revoke", exact: true }).click({
+      trial: true,
+    });
+    pB.once("dialog", (d) => void d.accept());
+    await replOnB.getByRole("button", { name: "Revoke", exact: true }).click();
+    if (mode === "immediate") {
+      await dialogB.getByText("Active keys (1)").waitFor();
+    } else {
+      await dialogB.getByText("No active API keys.").waitFor();
+    }
+    await dialogB.getByRole("button", { name: "Close", exact: true }).click();
+    await dialogB.waitFor({ state: "hidden" });
+
+    if (mode === "immediate") {
+      await dialogA
+        .getByRole("button", { name: "Reload keys", exact: true })
+        .click();
+    } else {
+      await dialogA.getByRole("button", { name: "Close", exact: true }).click();
+      await dialogA.waitFor({ state: "hidden" });
+      await click(pA, "API keys");
+    }
+
+    const rotNotice = await dialogA
+      .getByTestId("operation-recovery-notice")
+      .textContent();
+    assert.match(
+      rotNotice ?? "",
+      new RegExp(
+        `The interrupted key rotation committed on the server \\(revoking the previous key\\), and replacement API key "${targetName}" \\(cms_k1_[0-9a-f]{8}…\\) has since been revoked`,
+      ),
+    );
+    assert.doesNotMatch(rotNotice ?? "", /is now active/i);
+    assert.doesNotMatch(rotNotice ?? "", /click Rotate/i);
+  }
+
+  // Verify zero Rotate buttons appear on revoked rows under Revoked or expired keys!
+  await dialogA.getByText(/Revoked or expired keys \(\d+\)/).click();
+  assert.equal(
+    await dialogA.getByRole("button", { name: "Rotate", exact: true }).count(),
+    0,
+  );
+
+  // 2c. Interrupted rotation whose replacement expired without being revoked directs user to Revoked or expired keys -> Rotate!
+  await dialogA.getByLabel("Key name").fill("Expired Replacement Key");
+  await dialogA.getByLabel("Current password").fill(password);
+  await dialogA
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await dialogA.getByLabel("API key for Expired Replacement Key").waitFor();
+  pA.once("dialog", (d) => void d.accept());
+  await dialogA.getByRole("button", { name: "Done", exact: true }).click();
+
+  let createdReplId = "";
+  let failExpLookup = true;
+  await pA.route("**/api/v1/api-keys/*/rotate", async (route) => {
+    const resp = await route.fetch();
+    assert.equal(resp.status(), 201);
+    const body = (await resp.json()) as { key: { id: string } };
+    createdReplId = body.key.id;
+    await route.abort("timedout");
+  });
+  await pA.route("**/api/v1/api-keys/operations/*", async (route) => {
+    if (failExpLookup) {
+      failExpLookup = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  const expRow = dialogA
+    .locator(".key-row")
+    .filter({ hasText: "Expired Replacement Key" });
+  await expRow.getByRole("button", { name: "Rotate", exact: true }).click();
+  await expRow
+    .getByLabel("Confirm password to rotate Expired Replacement Key")
+    .fill(password);
+  await expRow
+    .getByRole("button", { name: "Confirm rotate", exact: true })
+    .click();
+  await dialogA
+    .getByText(
+      /The rotation response was interrupted and active keys couldn’t be reloaded/i,
+    )
+    .waitFor();
+  await pA.unrouteAll({ behavior: "ignoreErrors" });
+
+  await db.query(
+    "UPDATE api_keys SET expires_at = now() - interval '1 minute' WHERE id = $1",
+    [createdReplId],
+  );
+  await dialogA
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  const expNotice = await dialogA
+    .getByTestId("operation-recovery-notice")
+    .textContent();
+  assert.match(
+    expNotice ?? "",
+    /replacement API key "Expired Replacement Key" \(cms_k1_[0-9a-f]{8}…\) has since expired\. Expand Revoked or expired keys below and click Rotate/,
+  );
+  await dialogA.getByText(/Revoked or expired keys \(\d+\)/).click();
+  assert.equal(
+    await dialogA.getByRole("button", { name: "Rotate", exact: true }).count(),
+    1,
+    "the single expired-unrevoked replacement row exposes Rotate for reactivation",
+  );
+});

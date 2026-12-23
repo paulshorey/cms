@@ -234,12 +234,21 @@ export function ApiKeysModal({
   unresolvedOpRef.current = unresolvedOp;
   const subtreeGenRef = useRef(0);
   const authGenRef = useRef(0);
+  const mountedRef = useRef(true);
   const createDraftGenRef = useRef(0);
   const nameDraftGenRef = useRef(0);
   const copied = Boolean(created && copiedKeyId === created.key.id);
   const authLost = sessionLost || accountChanged;
   const authLostRef = useRef(false);
   authLostRef.current = authLost;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      keyList.invalidateRefreshes();
+    };
+  }, []);
 
   function setUnresolvedOp(
     next: UnresolvedKeyOperation | undefined,
@@ -250,6 +259,14 @@ export function ApiKeysModal({
     if (!syncStorage) return;
     if (next) persistKeyOperation(me.accountId, next);
     else clearPersistedKeyOperation(me.accountId);
+  }
+
+  function clearUnresolvedOpIfMatches(expectedOperationId: string) {
+    clearPersistedKeyOperation(me.accountId, expectedOperationId);
+    if (unresolvedOpRef.current?.operationId === expectedOperationId) {
+      unresolvedOpRef.current = undefined;
+      if (mountedRef.current) setUnresolvedOpState(undefined);
+    }
   }
 
   function clearCreatedBanner() {
@@ -321,10 +338,12 @@ export function ApiKeysModal({
   async function reconcileServerOperation(
     op: UnresolvedKeyOperation,
     authGen: number,
+    ticket: ReturnType<typeof keyList.beginRefresh>,
     clearError: boolean,
     fallbackOnNetworkError?: ApiKeyOperationStatus,
   ): Promise<
     | { outcome: "ok"; status: ApiKeyOperationStatus }
+    | { outcome: "stale" }
     | { outcome: "auth_failed" }
     | { outcome: "failed" }
   > {
@@ -337,11 +356,14 @@ export function ApiKeysModal({
           targetKeyId: op.targetKeyId ?? null,
         },
       );
+      if (!mountedRef.current) return { outcome: "stale" };
       if (authGen !== authGenRef.current || authLostRef.current) {
         return { outcome: "auth_failed" };
       }
+      if (!ticket.isCurrent()) return { outcome: "stale" };
       return { outcome: "ok", status };
     } catch (opErr) {
+      if (!mountedRef.current) return { outcome: "stale" };
       if (authGen !== authGenRef.current || authLostRef.current) {
         return { outcome: "auth_failed" };
       }
@@ -349,6 +371,7 @@ export function ApiKeysModal({
         handleSessionAuthFailure(opErr, clearError);
         return { outcome: "auth_failed" };
       }
+      if (!ticket.isCurrent()) return { outcome: "stale" };
       if (fallbackOnNetworkError !== undefined) {
         return { outcome: "ok", status: fallbackOnNetworkError };
       }
@@ -359,18 +382,26 @@ export function ApiKeysModal({
   async function refresh(
     clearError = true,
   ): Promise<"ok" | "pending" | "auth_failed" | "failed" | "stale"> {
+    if (!mountedRef.current) return "stale";
     if (authLostRef.current) return "auth_failed";
     const authGen = authGenRef.current;
+    // Claim the refresh generation BEFORE the initial operation-status request
+    // so any mutation start, superseding refresh, auth transition, or modal
+    // unmount immediately invalidates this entire reconciliation sequence.
+    const ticket = keyList.beginRefresh();
     const op = unresolvedOpRef.current;
     let opStatus: ApiKeyOperationStatus | undefined;
     if (op) {
       const firstLookup = await reconcileServerOperation(
         op,
         authGen,
+        ticket,
         clearError,
       );
+      if (firstLookup.outcome === "stale") return "stale";
       if (firstLookup.outcome === "auth_failed") return "auth_failed";
       if (firstLookup.outcome === "failed") {
+        ticket.fail();
         if (
           createdRef.current &&
           (op.kind === "revoke_all" ||
@@ -390,29 +421,31 @@ export function ApiKeysModal({
       opStatus = firstLookup.status;
     }
 
-    const res = await keyList.runRefresh(() =>
-      request<ApiKeySummary[]>("/api-keys", me.accountId),
-    );
+    let loaded: ApiKeySummary[];
+    try {
+      loaded = await request<ApiKeySummary[]>("/api-keys", me.accountId);
+    } catch (listErr) {
+      if (!mountedRef.current) return "stale";
+      if (authGen !== authGenRef.current || authLostRef.current) {
+        return "auth_failed";
+      }
+      if (isSessionAuthFailure(listErr)) {
+        handleSessionAuthFailure(listErr, clearError);
+        return "auth_failed";
+      }
+      if (!ticket.fail()) return "stale";
+      if (clearError) {
+        setError(
+          "Couldn’t load API keys. Check your connection and try again.",
+        );
+      }
+      return "failed";
+    }
+    if (!mountedRef.current) return "stale";
     if (authGen !== authGenRef.current || authLostRef.current) {
       return "auth_failed";
     }
-    if (!res.ok) {
-      if (!res.stale) {
-        if (isSessionAuthFailure(res.error)) {
-          handleSessionAuthFailure(res.error, clearError);
-          return "auth_failed";
-        }
-        if (clearError) {
-          setError(
-            "Couldn’t load API keys. Check your connection and try again.",
-          );
-        }
-      }
-      return res.stale ? "stale" : "failed";
-    }
-    const loaded = res.items;
-    setSessionLost(false);
-    setAccountChanged(false);
+    if (!ticket.isCurrent()) return "stale";
 
     if (op && opStatus?.status === "pending") {
       const targetAlreadyChanged =
@@ -425,15 +458,23 @@ export function ApiKeysModal({
         const secondLookup = await reconcileServerOperation(
           op,
           authGen,
+          ticket,
           clearError,
           opStatus,
         );
+        if (secondLookup.outcome === "stale") return "stale";
         if (secondLookup.outcome === "auth_failed") return "auth_failed";
         if (secondLookup.outcome === "ok") {
           opStatus = secondLookup.status;
         }
       }
     }
+
+    if (!mountedRef.current || !ticket.succeed(loaded)) {
+      return "stale";
+    }
+    setSessionLost(false);
+    setAccountChanged(false);
 
     if (
       op &&
@@ -461,7 +502,7 @@ export function ApiKeysModal({
     }
 
     if (op && opStatus?.status === "committed") {
-      setUnresolvedOp(undefined);
+      clearUnresolvedOpIfMatches(op.operationId);
       const nextBanner = reconcileOperationBanner(
         op,
         "committed",
@@ -513,7 +554,7 @@ export function ApiKeysModal({
     if (op) {
       // Authoritatively tombstoned (`status === "cancelled"`) on the server:
       // delayed pre-admission or expired-lease copies of `op` can no longer commit.
-      setUnresolvedOp(undefined);
+      clearUnresolvedOpIfMatches(op.operationId);
       setRecoveryNotice("");
     }
     const nextBanner = reconcileOperationBanner(
@@ -863,7 +904,7 @@ export function ApiKeysModal({
         currentPassword: submittedPassword,
         operationId,
       });
-      setUnresolvedOp(undefined);
+      clearUnresolvedOpIfMatches(operationId);
       if (authGen !== authGenRef.current || authLostRef.current) {
         clearCreatedBanner();
         markKeysUnverified();
@@ -910,6 +951,8 @@ export function ApiKeysModal({
         );
       }
     } catch (e) {
+      const confirmedCancelled =
+        e instanceof HttpError && e.code === "operation_cancelled";
       if (authGen !== authGenRef.current || authLostRef.current) {
         if (
           isDefinitePreCommitReject(
@@ -917,9 +960,9 @@ export function ApiKeysModal({
             "operation_in_progress",
             "operation_already_committed",
           ) &&
-          !wasRetryingUnresolved
+          (!wasRetryingUnresolved || confirmedCancelled)
         ) {
-          clearPersistedKeyOperation(me.accountId);
+          clearPersistedKeyOperation(me.accountId, operationId);
         }
         clearCreatedBanner();
         markKeysUnverified();
@@ -930,8 +973,6 @@ export function ApiKeysModal({
         }
         return;
       }
-      const confirmedCancelled =
-        e instanceof HttpError && e.code === "operation_cancelled";
       if (
         isDefinitePreCommitReject(
           e,
@@ -940,7 +981,7 @@ export function ApiKeysModal({
         )
       ) {
         if (!wasRetryingUnresolved || confirmedCancelled) {
-          setUnresolvedOp(undefined);
+          clearUnresolvedOpIfMatches(operationId);
         }
         await handleDefiniteKeyReject(e);
       } else {
@@ -1030,7 +1071,7 @@ export function ApiKeysModal({
           operationId,
         },
       );
-      setUnresolvedOp(undefined);
+      clearUnresolvedOpIfMatches(operationId);
       if (authGen !== authGenRef.current || authLostRef.current) {
         clearCreatedBanner();
         markKeysUnverified();
@@ -1086,7 +1127,7 @@ export function ApiKeysModal({
           definitePreCommitReject &&
           (!wasRetryingUnresolved || confirmedCancelled)
         ) {
-          clearPersistedKeyOperation(me.accountId);
+          clearPersistedKeyOperation(me.accountId, operationId);
         }
         clearCreatedBanner();
         markKeysUnverified();
@@ -1107,7 +1148,7 @@ export function ApiKeysModal({
       }
       if (definitePreCommitReject) {
         if (!wasRetryingUnresolved || confirmedCancelled) {
-          setUnresolvedOp(undefined);
+          clearUnresolvedOpIfMatches(operationId);
         }
         if (scopeOrTargetUnavailable) {
           setRotatingId((prev) => (prev === key.id ? undefined : prev));
@@ -1125,7 +1166,7 @@ export function ApiKeysModal({
           ) {
             setUnresolvedOp(opMeta);
           } else {
-            setUnresolvedOp(undefined);
+            clearUnresolvedOpIfMatches(operationId);
           }
           const nowIso = new Date().toISOString();
           keyList.setItems((prev) =>
@@ -1208,7 +1249,7 @@ export function ApiKeysModal({
         undefined,
         "DELETE",
       );
-      setUnresolvedOp(undefined);
+      clearUnresolvedOpIfMatches(operationId);
       if (authGen !== authGenRef.current || authLostRef.current) {
         clearCreatedBanner();
         markKeysUnverified();
@@ -1247,7 +1288,15 @@ export function ApiKeysModal({
         "unavailable",
         "operation_in_progress",
       );
+      const confirmedCancelled =
+        e instanceof HttpError && e.code === "operation_cancelled";
       if (authGen !== authGenRef.current || authLostRef.current) {
+        if (
+          definitePreCommitReject &&
+          (!wasRetryingUnresolved || confirmedCancelled)
+        ) {
+          clearPersistedKeyOperation(me.accountId, operationId);
+        }
         clearCreatedBanner();
         markKeysUnverified();
         if (!definitePreCommitReject) {
@@ -1263,16 +1312,14 @@ export function ApiKeysModal({
         createdPendingVerifyRef.current = true;
         setCreatedPendingVerify(true);
       }
-      const confirmedCancelled =
-        e instanceof HttpError && e.code === "operation_cancelled";
       if (definitePreCommitReject) {
         if (!wasRetryingUnresolved || confirmedCancelled) {
-          setUnresolvedOp(undefined);
+          clearUnresolvedOpIfMatches(operationId);
         }
         await handleDefiniteKeyReject(e);
       } else {
         if (confirmedGone) {
-          setUnresolvedOp(undefined);
+          clearUnresolvedOpIfMatches(operationId);
         } else {
           setUnresolvedOp(opMeta);
         }
@@ -1333,7 +1380,7 @@ export function ApiKeysModal({
     setError("");
     try {
       await request("/api-keys/revoke-all", me.accountId, { operationId });
-      setUnresolvedOp(undefined);
+      clearUnresolvedOpIfMatches(operationId);
       if (authGen !== authGenRef.current || authLostRef.current) {
         clearCreatedBanner();
         markKeysUnverified();
@@ -1360,7 +1407,15 @@ export function ApiKeysModal({
         );
       }
     } catch (e) {
+      const confirmedCancelled =
+        e instanceof HttpError && e.code === "operation_cancelled";
       if (authGen !== authGenRef.current || authLostRef.current) {
+        if (
+          isDefinitePreCommitReject(e, "operation_in_progress") &&
+          (!wasRetryingUnresolved || confirmedCancelled)
+        ) {
+          clearPersistedKeyOperation(me.accountId, operationId);
+        }
         clearCreatedBanner();
         markKeysUnverified();
         if (!isDefinitePreCommitReject(e)) {
@@ -1370,11 +1425,9 @@ export function ApiKeysModal({
         }
         return;
       }
-      const confirmedCancelled =
-        e instanceof HttpError && e.code === "operation_cancelled";
       if (isDefinitePreCommitReject(e, "operation_in_progress")) {
         if (!wasRetryingUnresolved || confirmedCancelled) {
-          setUnresolvedOp(undefined);
+          clearUnresolvedOpIfMatches(operationId);
         }
         await handleDefiniteKeyReject(e);
       } else {

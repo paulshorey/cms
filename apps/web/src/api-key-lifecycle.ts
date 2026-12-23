@@ -80,8 +80,37 @@ export function persistKeyOperation(
   }
 }
 
-export function clearPersistedKeyOperation(accountId: string) {
+export function clearPersistedKeyOperation(
+  accountId: string,
+  expectedOperationId?: string,
+) {
   if (!accountId) return;
+  if (expectedOperationId !== undefined) {
+    const mem = memoryPendingOps.get(accountId);
+    if (mem && mem.operationId !== expectedOperationId) {
+      // Another operation now owns this account's in-memory slot.
+    } else {
+      memoryPendingOps.delete(accountId);
+    }
+    try {
+      const key = storageKeyForAccount(accountId);
+      const raw = sessionStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { operationId?: unknown };
+        if (
+          parsed &&
+          typeof parsed.operationId === "string" &&
+          parsed.operationId !== expectedOperationId
+        ) {
+          return;
+        }
+      }
+      sessionStorage.removeItem(key);
+    } catch {
+      // Ignore storage removal errors.
+    }
+    return;
+  }
   memoryPendingOps.delete(accountId);
   try {
     sessionStorage.removeItem(storageKeyForAccount(accountId));
@@ -179,14 +208,30 @@ export function committedOperationNotice(
     ? loaded.find((k) => k.id === opStatus.createdKeyId)
     : undefined;
   if (op.kind === "create") {
-    return createdMatch
-      ? `API key "${createdMatch.name}" (${createdMatch.keyPrefix}…) finished creating on the server. Because its one-time response was interrupted, click Rotate on "${createdMatch.name}" (${createdMatch.keyPrefix}…) below to issue a fresh copyable token or Revoke if you don’t need it.`
-      : "The interrupted key-creation request finished on the server. Review Active keys below and rotate the new key to issue a fresh token.";
+    if (!createdMatch) {
+      return "The interrupted key-creation request committed on the server, but the created key’s current status could not be established from the loaded inventory. Reload keys to verify current credentials.";
+    }
+    const ident = `"${createdMatch.name}" (${createdMatch.keyPrefix}…)`;
+    if (createdMatch.revokedAt) {
+      return `API key ${ident} finished creating on the server and has since been revoked. No active credential remains from that request—create a new API key if you still need one.`;
+    }
+    if (!isKeyActive(createdMatch)) {
+      return `API key ${ident} finished creating on the server and has since expired without being revoked. Because its one-time response was interrupted, expand Revoked or expired keys below and click Rotate on ${ident} to reactivate it with a fresh token, or create a new key.`;
+    }
+    return `API key ${ident} finished creating on the server. Because its one-time response was interrupted, click Rotate on ${ident} below to issue a fresh copyable token or Revoke if you don’t need it.`;
   }
   if (op.kind === "rotate") {
-    return createdMatch
-      ? `Replacement API key "${createdMatch.name}" (${createdMatch.keyPrefix}…) is now active and the previous key was revoked. Because the rotation response was interrupted, click Rotate on "${createdMatch.name}" (${createdMatch.keyPrefix}…) below to issue a fresh copyable token.`
-      : "The interrupted key rotation finished on the server. Click Rotate on the active replacement key below to issue a fresh copyable token.";
+    if (!createdMatch) {
+      return "The interrupted key rotation committed on the server and revoked the previous key, but the replacement key’s current status could not be established from the loaded inventory. Reload keys to verify current credentials.";
+    }
+    const ident = `"${createdMatch.name}" (${createdMatch.keyPrefix}…)`;
+    if (createdMatch.revokedAt) {
+      return `The interrupted key rotation committed on the server (revoking the previous key), and replacement API key ${ident} has since been revoked. Create a new API key if you still need an active credential.`;
+    }
+    if (!isKeyActive(createdMatch)) {
+      return `The interrupted key rotation committed on the server (revoking the previous key), and replacement API key ${ident} has since expired. Expand Revoked or expired keys below and click Rotate on ${ident} to reactivate it with a fresh copyable token.`;
+    }
+    return `Replacement API key ${ident} is now active and the previous key was revoked. Because the rotation response was interrupted, click Rotate on ${ident} below to issue a fresh copyable token.`;
   }
   return "";
 }
