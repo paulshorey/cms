@@ -1,7 +1,9 @@
 import { openDB } from "idb";
 import {
+  MAX_BATCH_COMMANDS,
   wouldCycle,
   type Ack,
+  type BatchAck,
   type Detail,
   type Identity,
   type Item,
@@ -20,6 +22,7 @@ type Entry = {
   sent: boolean;
   time: number;
   check?: boolean;
+  batchId?: string;
 };
 type Meta = {
   generation: number;
@@ -27,11 +30,27 @@ type Meta = {
   high: string;
   queue: Entry[];
   undo?: { id: string; version: string };
-  problem?: { reason: string; current?: Detail };
+  problem?: { reason: string; current?: Detail; batch?: number };
   held?: boolean;
   accessChecked?: string;
   lastSync?: number;
 };
+function nextBatch(queue: Entry[]): Entry[] {
+  const first = queue[0];
+  if (!first) return [];
+  if (!first.batchId || first.command.op === "upload") return [first];
+  const entries = [first];
+  for (
+    let i = 1;
+    i < queue.length && entries.length < MAX_BATCH_COMMANDS;
+    i++
+  ) {
+    const e = queue[i];
+    if (e.batchId !== first.batchId || e.command.op === "upload") break;
+    entries.push(e);
+  }
+  return entries;
+}
 const empty = (): Meta => ({ generation: 0, next: 1, high: "0", queue: [] });
 const accessKey = (key: string) => "access/" + key;
 export const channel = new BroadcastChannel("cms-events");
@@ -366,6 +385,7 @@ export class Sync {
       edit.op === "setText" &&
       last &&
       !last.sent &&
+      !last.batchId &&
       last.command.itemId === id &&
       last.command.op === "setText"
     ) {
@@ -403,6 +423,101 @@ export class Sync {
         Math.min(750, Math.max(0, this.firstKey + 5000 - Date.now())),
       );
     } else this.schedule();
+    return true;
+  }
+  enqueueMany(edits: Edit[]) {
+    if (!edits.length) return false;
+    if (edits.length === 1) return this.enqueue(edits[0]);
+    const s = this.view;
+    if (!this.editable || !s) return false;
+    const queue = this.meta.queue;
+    const time = Date.now();
+    let sim = s;
+    let visible = indexTree(sim).visible;
+    const touched = new Set<string>();
+    const prepared: Omit<Entry, "seq" | "sent" | "batchId">[] = [];
+    for (const edit of edits) {
+      if (edit.op === "upload") return false;
+      if (
+        !this.online &&
+        ![
+          "create",
+          "move",
+          "setText",
+          "setLink",
+          "setSort",
+          "setRootSort",
+        ].includes(edit.op)
+      )
+        return false;
+      if (
+        (edit.op === "setSort" || edit.op === "setRootSort") &&
+        edit.data.reset &&
+        (queue.length || prepared.length)
+      )
+        return false;
+      const key = (edit.op === "setRootSort" ? "root:" : "item:") + edit.itemId;
+      if (touched.has(key)) return false;
+      touched.add(key);
+      if (edit.op === "setLink" && edit.itemId === edit.data.targetId)
+        return false;
+      if (
+        edit.op === "move" &&
+        wouldCycle(visible, edit.itemId, edit.data.parentId)
+      )
+        return false;
+      const item = sim.items.find((i) => i.id === edit.itemId);
+      const command = {
+        ...edit,
+        mutationId: uuid(),
+        baseVersion:
+          edit.op === "setRootSort"
+            ? (sim.sortVersion ?? "1")
+            : (item?.version ?? "0"),
+      } as RequestCommand;
+      const next = apply(sim, command, undefined, time);
+      if (next === sim) return false;
+      const predecessor = queue.findLast(
+        (e) =>
+          e.command.itemId === edit.itemId &&
+          (e.command.op === "setRootSort") === (edit.op === "setRootSort"),
+      )?.command.mutationId;
+      prepared.push({
+        command,
+        predecessor,
+        original: affected(sim, command),
+        time,
+      });
+      if (command.op === "setArchived") {
+        visible = indexTree(next).visible;
+      } else if (createsItem(command) || command.op === "move") {
+        const updated = next.items.find((i) => i.id === command.itemId);
+        if (
+          !updated ||
+          updated.archived ||
+          (updated.parentId && !visible.has(updated.parentId)) ||
+          (command.op === "move" && !visible.has(updated.id))
+        )
+          visible = indexTree(next).visible;
+        else visible.set(updated.id, updated);
+      }
+      sim = next;
+    }
+    for (let i = 0; i < prepared.length; i += MAX_BATCH_COMMANDS) {
+      const chunk = prepared.slice(i, i + MAX_BATCH_COMMANDS);
+      const batchId = chunk.length > 1 ? uuid() : undefined;
+      for (const item of chunk) {
+        queue.push({
+          ...item,
+          seq: this.meta.next++,
+          sent: false,
+          ...(batchId ? { batchId } : {}),
+        });
+      }
+    }
+    this.message = "";
+    void this.save();
+    this.schedule();
     return true;
   }
   private async verify() {
@@ -522,6 +637,40 @@ export class Sync {
     this.advance(c.mutationId, ack.version, c.op === "restoreText");
     await this.save(true);
   }
+  private async acknowledgeBatch(entries: Entry[], ack: BatchAck) {
+    const batchId = entries[0].batchId;
+    if (
+      !batchId ||
+      ack.batchId !== batchId ||
+      ack.results.length !== entries.length ||
+      ack.results.some(
+        (r, i) =>
+          r.itemId !== entries[i].command.itemId ||
+          r.mutationId !== entries[i].command.mutationId ||
+          r.actorId !== this.account,
+      )
+    )
+      throw new HttpError(409, "invalid_receipt");
+    const snapshot = this.data!;
+    const needsProjection =
+      BigInt(snapshot.revision) < BigInt(ack.workspaceRevision);
+    if (needsProjection) {
+      let projected = snapshot;
+      for (let i = 0; i < entries.length; i++)
+        projected = apply(projected, entries[i].command, ack.results[i]);
+      this.data = projected;
+    }
+    if (BigInt(ack.workspaceRevision) > BigInt(this.meta.high))
+      this.meta.high = ack.workspaceRevision;
+    this.meta.queue.splice(0, entries.length);
+    for (let i = 0; i < entries.length; i++)
+      this.advance(
+        entries[i].command.mutationId,
+        ack.results[i].version,
+        entries[i].command.op === "restoreText",
+      );
+    await this.save(true);
+  }
   private advance(mutationId: string, version: string, check: boolean) {
     for (const entry of this.meta.queue)
       if (entry.predecessor === mutationId) {
@@ -616,6 +765,7 @@ export class Sync {
     const cycleEpoch = this.rotationEpoch;
     const cycleSawRotation = this.rotatingCount > 0;
     let current: Entry | undefined;
+    let currentBatch: Entry[] | undefined;
     try {
       if (!this.leader && !this.unsupported) {
         if (this.preview)
@@ -638,7 +788,47 @@ export class Sync {
       }
       if (this.leader && !this.meta.held && !this.meta.problem) {
         while (this.meta.queue.length) {
-          current = this.meta.queue[0];
+          const batch = nextBatch(this.meta.queue);
+          if (batch.length > 1) {
+            currentBatch = batch;
+            for (const entry of batch) {
+              const c = entry.command;
+              if (entry.predecessor)
+                throw new HttpError(409, "unresolved_dependency");
+              if (c.baseVersion === "0" && !createsItem(c))
+                throw new HttpError(422, "creation_cancelled");
+              if (
+                entry.check &&
+                JSON.stringify(entry.original) !==
+                  JSON.stringify(affected(this.data!, c))
+              ) {
+                if (c.op === "setRootSort")
+                  throw new HttpError(409, "sorting_changed");
+                const detail = await request<Detail>(
+                  this.path + "/items/" + c.itemId,
+                  this.account,
+                );
+                throw new HttpError(409, "stale_version", detail);
+              }
+            }
+            for (const entry of batch) entry.sent = true;
+            await this.save();
+            if (this.failed || this.stopped) return;
+            const ack = await request<BatchAck>(
+              this.path + "/commands/batch",
+              this.account,
+              {
+                batchId: batch[0].batchId!,
+                commands: batch.map((e) => e.command),
+              },
+            );
+            if (this.stopped || this.failed) return;
+            await this.acknowledgeBatch(batch, ack);
+            if (this.failed || this.stopped) return;
+            currentBatch = undefined;
+            continue;
+          }
+          current = batch[0];
           const c = current.command;
           if (current.predecessor)
             throw new HttpError(409, "unresolved_dependency");
@@ -741,7 +931,16 @@ export class Sync {
             return;
           }
         }
-        if (current) {
+        if (currentBatch) {
+          if (e.code === "mutation_reused")
+            console.error("Mutation reused", currentBatch[0].batchId);
+          this.meta.problem = {
+            reason: e.code,
+            current: e.current,
+            batch: currentBatch.length,
+          };
+          await this.save();
+        } else if (current) {
           if (e.code === "mutation_reused")
             console.error("Mutation reused", current.command.mutationId);
           this.meta.problem = { reason: e.code, current: e.current };
@@ -800,7 +999,11 @@ export class Sync {
   async resolve(keep: boolean, body?: string) {
     const p = this.meta.problem;
     if (!p || !this.data || !this.leader || this.failed) return;
-    const [entry, ...rest] = this.meta.queue,
+    const batch = nextBatch(this.meta.queue);
+    const isBatch = batch.length > 1;
+    if (keep && isBatch) return;
+    const entry = batch[0],
+      rest = this.meta.queue.slice(batch.length),
       c = entry.command,
       d = p.current;
     if (keep && !d) return;
@@ -844,6 +1047,32 @@ export class Sync {
               ...attachments,
             ],
           };
+    }
+    if (isBatch) {
+      if (this.meta.undo && d && !d.archived && this.meta.undo.id === d.id) {
+        this.meta.undo = undefined;
+      }
+      this.meta.queue = rest;
+      for (const cancelled of batch) {
+        const cc = cancelled.command;
+        const ver = d?.id === cc.itemId ? d.version : cc.baseVersion;
+        let nextPred: string | undefined;
+        for (const e of this.meta.queue) {
+          if (
+            e.command.itemId !== cc.itemId ||
+            (e.command.op === "setRootSort") !== (cc.op === "setRootSort")
+          )
+            continue;
+          e.predecessor = nextPred;
+          e.command.baseVersion = ver;
+          e.check = true;
+          nextPred = e.command.mutationId;
+        }
+      }
+      this.meta.problem = undefined;
+      await this.save(true);
+      this.schedule();
+      return;
     }
     if (
       this.meta.undo?.id === c.itemId &&

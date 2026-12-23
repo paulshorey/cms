@@ -1,11 +1,13 @@
-import { memo, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   DotsSixVertical,
   DotsThree,
   SortAscending,
 } from "@phosphor-icons/react";
 import { SortMenu, sortLabel, type MenuTarget } from "./sort-menu";
+import { GroupDialog, type GroupTarget } from "./group-dialog";
 import { useTreeMove } from "./tree-move";
+import { topLevelSelection } from "./tree-ops";
 import type { SortMode } from "@cms/core/order";
 import { ItemActions } from "./transfer-actions";
 import type { Sync } from "./sync";
@@ -16,7 +18,10 @@ type Actions = {
   add: (parentId: string | null) => void;
   change: (item: Item, body: string) => void;
 };
-type RowActions = Actions & { open: (target: MenuTarget) => void };
+type RowActions = Actions & {
+  open: (target: MenuTarget) => void;
+  toggle: (id: string, shift: boolean) => void;
+};
 const Entry = memo(
   function Entry({
     item,
@@ -26,6 +31,7 @@ const Entry = memo(
     disabled,
     pending,
     root,
+    selected,
     actions,
     drop,
     mode,
@@ -37,11 +43,13 @@ const Entry = memo(
     disabled: boolean;
     pending: boolean;
     root: boolean;
+    selected: boolean;
     actions: RowActions;
     drop?: string;
     mode: SortMode;
   }) {
     const ref = useRef<HTMLTextAreaElement>(null);
+    const shift = useRef(false);
     useLayoutEffect(() => {
       const field = ref.current;
       if (!field || CSS.supports("field-sizing", "content")) return;
@@ -56,9 +64,26 @@ const Entry = memo(
         className="text-entry"
         data-depth={depth}
         data-drop={drop}
+        data-selected={selected ? "true" : undefined}
         data-item-id={item.id}
         style={{ marginInlineStart: depth * 24 }}
       >
+        <input
+          className="select-item"
+          type="checkbox"
+          checked={selected}
+          disabled={disabled || fresh}
+          aria-label={"Select " + name}
+          title="Select item · Shift+click for a range"
+          onClick={(e) => {
+            shift.current = e.shiftKey;
+          }}
+          onChange={() => {
+            const withShift = shift.current;
+            shift.current = false;
+            actions.toggle(item.id, withShift);
+          }}
+        />
         <button
           className="move-grip"
           type="button"
@@ -115,7 +140,7 @@ const Entry = memo(
                 aria-label={"Options for " + name}
                 aria-haspopup="dialog"
                 disabled={disabled}
-                title={"Sort children · " + sortLabel(mode)}
+                title={"Options · Sort: " + sortLabel(mode)}
                 onClick={(e) =>
                   actions.open({ id: item.id, anchor: e.currentTarget })
                 }
@@ -141,6 +166,7 @@ const Entry = memo(
     a.pending === b.pending &&
     a.root === b.root &&
     a.fresh === b.fresh &&
+    a.selected === b.selected &&
     a.actions === b.actions,
 );
 
@@ -161,6 +187,9 @@ export function TextTree({
 } & Actions) {
   const rows = treeRows(tree, root);
   const [help, setHelp] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const anchor = useRef<string | undefined>(undefined);
+  const [groupTarget, setGroupTarget] = useState<GroupTarget>();
   const pending = new Set(sync.meta.queue.map((e) => e.command.itemId));
   const restoring = new Set(
     sync.meta.queue
@@ -168,12 +197,72 @@ export function TextTree({
       .map((e) => e.command.itemId),
   );
   const [menu, open] = useState<MenuTarget>();
-  const actions = useRef<RowActions>({ add, change, open });
-  const { canvas, handlers, indicator, feedback } = useTreeMove(
+
+  useEffect(() => {
+    setSelected(new Set());
+    anchor.current = undefined;
+  }, [root, sync.space.id]);
+
+  const savedRowIds = rows
+    .filter((r) => r.item.id !== draftId)
+    .map((r) => r.item.id);
+  const savedSet = new Set(savedRowIds);
+  const visibleSelected = new Set<string>();
+  for (const id of selected) if (savedSet.has(id)) visibleSelected.add(id);
+  const topSelected = topLevelSelection(
+    tree.visible,
+    visibleSelected,
+    rows,
+    draftId,
+  );
+
+  function clearSelection() {
+    setSelected(new Set());
+    anchor.current = undefined;
+  }
+
+  const toggleRef = useRef((_id: string, _shift: boolean) => {});
+  toggleRef.current = (id: string, shift: boolean) => {
+    const prevAnchor = anchor.current;
+    anchor.current = id;
+    setSelected((prev) => {
+      const next = new Set<string>();
+      for (const x of prev) if (savedSet.has(x)) next.add(x);
+      const checked = !next.has(id);
+      if (shift && prevAnchor && prevAnchor !== id) {
+        const from = savedRowIds.indexOf(prevAnchor);
+        const to = savedRowIds.indexOf(id);
+        if (from >= 0 && to >= 0) {
+          const [start, end] = from < to ? [from, to] : [to, from];
+          for (let i = start; i <= end; i++) {
+            if (checked) next.add(savedRowIds[i]);
+            else next.delete(savedRowIds[i]);
+          }
+          return next;
+        }
+      }
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  const actions = useRef<RowActions>({
+    add,
+    change,
+    open,
+    toggle: (id, shift) => toggleRef.current(id, shift),
+  });
+  const { canvas, handlers, indicator, feedback, report } = useTreeMove(
     sync,
     tree,
     rows,
     draftId,
+    visibleSelected,
+    topSelected,
+    (usedSelection) => {
+      if (usedSelection) clearSelection();
+    },
   );
   useLayoutEffect(() => {
     actions.current.add = add;
@@ -226,21 +315,76 @@ export function TextTree({
           target={menu}
           tree={tree}
           sync={sync}
+          draftId={draftId}
           close={() => open(undefined)}
+          onWrapChildren={(itemId) =>
+            setGroupTarget({ kind: "children", parentId: itemId })
+          }
+        />
+      )}
+      {groupTarget && (
+        <GroupDialog
+          target={groupTarget}
+          tree={tree}
+          sync={sync}
+          draftId={draftId}
+          close={() => setGroupTarget(undefined)}
+          onSuccess={({ name, count }) => {
+            if (groupTarget.kind === "selected") clearSelection();
+            report(
+              `Moved ${count} ${count === 1 ? "item" : "items"} into “${name}”.`,
+            );
+          }}
         />
       )}
       <p className="drag-hint">
-        Drag the six dots to move a branch. Drop on the middle of a row to nest
-        it, or near an edge to place it above or below.
+        Drag the six dots to move a branch, or check multiple items (Shift+click
+        for a range) to drag them together. Drop on the middle of a row to nest
+        under it, or near an edge to place above or below.
       </p>
       {help && (
         <p>
           Use Alt + ↑ or ↓ to move between text boxes. Cmd/Ctrl + Enter adds a
           sibling, or a child at the top of a focused branch. Add Shift for a
-          child anywhere. Enter inserts a newline. On a drag handle, press Space
-          to start, ↑ or ↓ to choose a row, ← or → to change placement, Home for
-          workspace root, Enter to drop, or Escape to cancel.
+          child anywhere. Enter inserts a newline. Check multiple rows (or
+          Shift+click checkboxes for a range), then drag any selected handle or
+          use Space on a handle (↑ or ↓ to choose a row, ← or → for placement,
+          Home for workspace root, Enter to drop, Escape to cancel).
         </p>
+      )}
+      {visibleSelected.size > 0 && (
+        <div
+          className="selection-bar"
+          role="region"
+          aria-label="Selected items"
+        >
+          <span>
+            <strong>{visibleSelected.size} selected</strong>
+            {topSelected.length !== visibleSelected.size && (
+              <small>
+                {" "}
+                ({topSelected.length}{" "}
+                {topSelected.length === 1 ? "branch" : "branches"})
+              </small>
+            )}
+            <small> · Drag any selected handle to move</small>
+          </span>
+          <div className="selection-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={!sync.editable || !topSelected.length}
+              onClick={() =>
+                setGroupTarget({ kind: "selected", itemIds: topSelected })
+              }
+            >
+              Group into new item…
+            </button>
+            <button type="button" onClick={clearSelection}>
+              Clear
+            </button>
+          </div>
+        </div>
       )}
       {root && !first ? (
         <p>Item unavailable. Select another branch.</p>
@@ -264,6 +408,7 @@ export function TextTree({
               pending={pending.has(item.id)}
               disabled={!sync.editable || restoring.has(item.id)}
               root={root === item.id}
+              selected={visibleSelected.has(item.id)}
               actions={actions.current}
             />
           ))}

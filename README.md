@@ -1,6 +1,6 @@
 # Outline
 
-A personal CMS for notes, tasks, dates, amounts, references and files. Every item can also have children. Moving an item keeps its subtree, ID and links. The same editor works for a receipt, a checklist and a project.
+A personal CMS for notes, tasks, dates, amounts, references and files. There are no separate folder or category types: any item can hold content and have children, so parent items serve as folders, categories and sections. Moving an item keeps its subtree, ID and links. The same editor works for a receipt, a checklist, a knowledge base and a project.
 
 ## Local setup
 
@@ -39,7 +39,7 @@ Preview includes pending edits stored on this device. Revisit an editor to send 
 
 ## Sorting and moving branches
 
-In **Text tree**, use the sort button for the workspace and **…** on a row for its children. Choose manual, creation time, modification time or name. Drag the six dots to move a whole branch. The middle of a row nests it, and the edges place it before or after. See [sorting and keyboard controls](docs/sorting.md).
+In **Text tree**, use the sort button for the workspace and **…** on a row for its children. Choose manual, creation time, modification time or name. Drag the six dots to move a whole branch. The middle of a row nests it, and the edges place it before or after. Check multiple rows (Shift+click for a range) to drag several branches together or choose **Group into new item…** to wrap them under a new parent item. Use **… → Move children into new item…** on any saved row (or in the **Children** section of **Item** view) to create a new child item and move all of its existing children inside it. See [sorting and keyboard controls](docs/sorting.md).
 
 ## Editing
 
