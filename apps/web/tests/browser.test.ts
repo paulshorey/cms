@@ -572,3 +572,141 @@ test("T10,11 · denied replay, expired session, quota failure and sign-out", asy
   assert.equal(await input(p).inputValue(), "Copy this draft");
   assert(await p.getByText("Sign out").isDisabled());
 });
+
+test("stale archive undo retires cleanly on Use current, Keep mine, and remote unarchive across snapshot refreshes and workspace reopen", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const user = await client("paul");
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const p = await browser.newPage();
+  await enter(p, origin, password);
+
+  // 1. Archive item A in Browser, mutate + re-archive item A remotely (v2 -> v5), click Undo -> Use current!
+  await create(p, "Item A original");
+  await status(p, "Synced");
+  const idA = p.url().split("/").pop()!;
+  const wsUrl = new URL(`/workspaces/${user.w}`, origin).href;
+
+  await click(p, "Archive");
+  await status(p, "Synced");
+  await p.getByText("Branch archived").waitFor();
+
+  // Another client restores item A (v3), edits it (v4), and archives it again (v5).
+  await user.call(`${user.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: idA,
+    baseVersion: "2",
+    data: { archived: false },
+  });
+  await user.call(`${user.path}/commands`, {
+    op: "setText",
+    mutationId: randomUUID(),
+    itemId: idA,
+    baseVersion: "3",
+    data: { body: "Item A updated while restored" },
+  });
+  await user.call(`${user.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: idA,
+    baseVersion: "4",
+    data: { archived: true },
+  });
+
+  await click(p, "Undo");
+  await status(p, "Review needed");
+  await p.getByRole("heading", { name: /Review setArchived/ }).waitFor();
+  assert.match(
+    await p.getByLabel("Current", { exact: true }).inputValue(),
+    /Item A updated while restored/,
+  );
+
+  // Explicitly accept the committed archived state (Use current) -> stale undo banner must disappear permanently!
+  await click(p, "Use current");
+  await status(p, "Synced");
+  assert.equal(await p.getByText("Branch archived").count(), 0);
+  assert.equal(
+    await p.getByRole("button", { name: "Undo", exact: true }).count(),
+    0,
+  );
+
+  // Subsequent snapshot refresh AND reopening the workspace must NOT resurrect the stale v2 Undo banner!
+  await click(p, "Sync");
+  await status(p, "Synced");
+  assert.equal(await p.getByText("Branch archived").count(), 0);
+  await p.goto(wsUrl);
+  await status(p, "Synced");
+  assert.equal(await p.getByText("Branch archived").count(), 0);
+
+  // 2. Archive item B in Browser, mutate + re-archive item B remotely (v2 -> v5), click Undo -> Keep mine!
+  await create(p, "Item B original");
+  await status(p, "Synced");
+  const idB = p.url().split("/").pop()!;
+
+  await click(p, "Archive");
+  await status(p, "Synced");
+  await p.getByText("Branch archived").waitFor();
+
+  await user.call(`${user.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: idB,
+    baseVersion: "2",
+    data: { archived: false },
+  });
+  await user.call(`${user.path}/commands`, {
+    op: "setText",
+    mutationId: randomUUID(),
+    itemId: idB,
+    baseVersion: "3",
+    data: { body: "Item B restored via Keep mine" },
+  });
+  await user.call(`${user.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: idB,
+    baseVersion: "4",
+    data: { archived: true },
+  });
+
+  await click(p, "Undo");
+  await status(p, "Review needed");
+  await p.getByRole("heading", { name: /Review setArchived/ }).waitFor();
+  await click(p, "Keep mine");
+  await status(p, "Synced");
+
+  // Item B is restored at v6 with the remote text, and Undo banner is retired across Sync and workspace reopen!
+  await p
+    .getByRole("button", { name: "Item B restored via Keep mine", exact: true })
+    .waitFor();
+  assert.equal(await p.getByText("Branch archived").count(), 0);
+  await click(p, "Sync");
+  await status(p, "Synced");
+  assert.equal(await p.getByText("Branch archived").count(), 0);
+  await p.goto(wsUrl);
+  await status(p, "Synced");
+  await p
+    .getByRole("button", { name: "Item B restored via Keep mine", exact: true })
+    .waitFor();
+  assert.equal(await p.getByText("Branch archived").count(), 0);
+
+  // 3. Archive item B again, restore it from another client before clicking Undo, and verify Sync retires the stale Undo banner!
+  await click(p, "Item B restored via Keep mine");
+  await click(p, "Archive");
+  await status(p, "Synced");
+  await p.getByText("Branch archived").waitFor();
+  await user.call(`${user.path}/commands`, {
+    op: "setArchived",
+    mutationId: randomUUID(),
+    itemId: idB,
+    baseVersion: "7",
+    data: { archived: false },
+  });
+  await click(p, "Sync");
+  await status(p, "Synced");
+  await p
+    .getByRole("button", { name: "Item B restored via Keep mine", exact: true })
+    .waitFor();
+  assert.equal(await p.getByText("Branch archived").count(), 0);
+});

@@ -10,12 +10,18 @@ import { poolFor, hash } from "../server/config.ts";
 import { storage } from "../server/files.ts";
 import { application } from "../server/app.ts";
 import type { SmsConfig } from "../server/sms.ts";
+import type { RegistrationMode } from "@cms/core/model";
 
 export async function fixture(
   t: TestContext,
   options: {
     secure?: boolean;
     tailscaleHost?: string;
+    trustProxyHops?: number;
+    registration?: RegistrationMode;
+    signupCode?: string;
+    sessionIdleTimeoutMs?: number;
+    sessionMaxAgeMs?: number;
     passwordReset?: {
       readConfig?: () => SmsConfig;
       send?: (message: string, config: SmsConfig) => Promise<void>;
@@ -23,7 +29,7 @@ export async function fixture(
   } = {},
 ) {
   const adminURL = new URL(
-    process.env.CMS_TEST_ADMIN_URL ?? "postgresql://localhost/postgres",
+    process.env.CMS_TEST_ADMIN_URL ?? "postgresql://127.0.0.1/postgres",
   );
   assert(["localhost", "127.0.0.1", "[::1]"].includes(adminURL.hostname));
   const admin = poolFor(adminURL.href),
@@ -58,6 +64,11 @@ export async function fixture(
     limit: 1024 * 32,
     secure: options.secure ?? false,
     tailscaleHost: options.tailscaleHost,
+    trustProxyHops: options.trustProxyHops,
+    registration: options.registration,
+    signupCode: options.signupCode,
+    sessionIdleTimeoutMs: options.sessionIdleTimeoutMs,
+    sessionMaxAgeMs: options.sessionMaxAgeMs,
     passwordReset: options.passwordReset,
   });
   drain = app.locals.transferWorker?.idle;

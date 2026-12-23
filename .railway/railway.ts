@@ -35,6 +35,9 @@ export default defineRailway((ctx) => {
     env: {
       OWNER_PASSWORD: preserve(),
       SESSION_SECRET: preserve(),
+      CMS_REGISTRATION: preserve(),
+      CMS_SIGNUP_CODE: preserve(),
+      TRUST_PROXY_HOPS: preserve(),
       TWILIO_ACCOUNT_SID: preserve(),
       TWILIO_AUTH_TOKEN: preserve(),
       TWILIO_API_KEY_SID: preserve(),

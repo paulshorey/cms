@@ -9,6 +9,30 @@ export class HttpError extends Error {
     super(code);
   }
 }
+export function isDefinitePreCommitReject(
+  error: unknown,
+  ...excludedCodes: string[]
+): error is HttpError {
+  return (
+    error instanceof HttpError &&
+    error.status < 500 &&
+    error.code !== "request_error" &&
+    !excludedCodes.includes(error.code)
+  );
+}
+export function isSessionAuthFailure(error: unknown): error is HttpError {
+  return (
+    error instanceof HttpError &&
+    ((error.status === 401 && error.code !== "invalid_current_password") ||
+      error.code === "wrong_account")
+  );
+}
+export function rateLimitMessage(error: HttpError, noun = "attempts") {
+  const secs = error.delay ? Math.max(1, Math.ceil(error.delay / 1000)) : 0;
+  return secs
+    ? `Too many ${noun}. Wait ${secs}s and try again.`
+    : `Too many ${noun}. Wait a moment and try again.`;
+}
 export async function request<T>(
   path: string,
   account?: string,
@@ -32,15 +56,32 @@ export async function request<T>(
       body === undefined ? undefined : multipart ? body : JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
-  const data = await response.json();
-  if (!response.ok)
+  const text = await response.text();
+  let parsed: unknown;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      if (response.ok) throw new SyntaxError("Invalid JSON response");
+    }
+  }
+  if (!response.ok) {
+    const data =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
     throw new HttpError(
       response.status,
-      data.code,
-      data.current,
+      typeof data.code === "string"
+        ? data.code
+        : response.status >= 500
+          ? "server_error"
+          : "request_error",
+      data.current as Detail | undefined,
       Number(response.headers.get("Retry-After")) * 1000,
     );
-  return data;
+  }
+  return parsed as T;
 }
 export const uuid = () => crypto.randomUUID() as string;
 export async function digest(file: Blob) {

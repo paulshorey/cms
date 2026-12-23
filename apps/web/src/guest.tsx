@@ -206,6 +206,9 @@ export function Temporary({
                       : "No account needed"}
           {offlineReady && sync.data && !warning ? " · Available offline" : ""}
         </small>
+        <a className="header-link" href="/docs">
+          API docs
+        </a>
         {!has && !warning && (
           <>
             {createAccount}

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { fixture } from "./fixture.ts";
 import { API_KEY_PATTERN, MAX_ACTIVE_API_KEYS } from "@cms/core";
+import { sortedTree } from "@cms/core/order";
 import type { SmsConfig } from "../server/sms.ts";
 
 const sampleSmsConfig: SmsConfig = {
@@ -14,7 +15,7 @@ const sampleSmsConfig: SmsConfig = {
 };
 
 test("scoped API keys enforce workspace isolation, least-privilege scopes, non-fallback auth and history attribution", async (t) => {
-  const { origin, db, client } = await fixture(t);
+  const { origin, db, client, password } = await fixture(t);
   const paul = await client("paul");
   const editor = await client("editor");
   const other = await client("other");
@@ -106,12 +107,42 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
     };
   }
 
-  // Validation checks on POST /api-keys
+  // Validation & step-up password checks on POST /api-keys
   assert.equal(
     (
       await paul.call(
         "/api-keys",
-        { name: "   ", scope: "read", allWorkspaces: true },
+        { name: "No password", scope: "read", allWorkspaces: true },
+        422,
+      )
+    ).code,
+    "invalid_request",
+  );
+  assert.equal(
+    (
+      await paul.call(
+        "/api-keys",
+        {
+          name: "Wrong password",
+          scope: "read",
+          allWorkspaces: true,
+          currentPassword: "wrong-password",
+        },
+        401,
+      )
+    ).code,
+    "invalid_current_password",
+  );
+  assert.equal(
+    (
+      await paul.call(
+        "/api-keys",
+        {
+          name: "   ",
+          scope: "read",
+          allWorkspaces: true,
+          currentPassword: password,
+        },
         422,
       )
     ).code,
@@ -121,7 +152,12 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
     (
       await paul.call(
         "/api-keys",
-        { name: "Empty spaces", scope: "read", allWorkspaces: false },
+        {
+          name: "Empty spaces",
+          scope: "read",
+          allWorkspaces: false,
+          currentPassword: password,
+        },
         422,
       )
     ).code,
@@ -136,6 +172,7 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
           scope: "write",
           allWorkspaces: false,
           workspaceIds: [websiteId],
+          currentPassword: password,
         },
         403,
       )
@@ -151,6 +188,7 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
           scope: "read",
           allWorkspaces: false,
           workspaceIds: [websiteId],
+          currentPassword: password,
         },
         404,
       )
@@ -167,6 +205,7 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
       allWorkspaces: false,
       workspaceIds: [websiteId],
       expiresInDays: 90,
+      currentPassword: password,
     },
     201,
   );
@@ -420,6 +459,7 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
       allWorkspaces: false,
       workspaceIds: [websiteId],
       expiresInDays: 30,
+      currentPassword: password,
     },
     201,
   );
@@ -486,7 +526,20 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
       { name: "Backdoor", scope: "write", allWorkspaces: true },
     ],
     ["POST", "/api-keys/revoke-all", {}],
+    [
+      "POST",
+      `/api-keys/${readCreated.key.id}/rotate`,
+      { currentPassword: password },
+    ],
     ["DELETE", `/api-keys/${readCreated.key.id}`, undefined],
+    [
+      "POST",
+      "/account/password",
+      { currentPassword: password, newPassword: "newpassword123" },
+    ],
+    ["GET", "/sessions", undefined],
+    ["POST", "/sessions/revoke-others", {}],
+    ["DELETE", "/sessions/0123456789abcdef", undefined],
     ["POST", "/logout", {}],
     ["GET", "/transfers", undefined],
     ["GET", `/guest/targets/${websiteId}`, undefined],
@@ -567,6 +620,7 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
       scope: "write",
       allWorkspaces: false,
       workspaceIds: [websiteId],
+      currentPassword: password,
     },
     201,
   );
@@ -661,14 +715,17 @@ test("scoped API keys enforce workspace isolation, least-privilege scopes, non-f
 
 test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key cap, and password-reset key independence", async (t) => {
   const messages: string[] = [];
-  const { origin, db, client, drainPasswordResets } = await fixture(t, {
-    passwordReset: {
-      readConfig: () => sampleSmsConfig,
-      send: async (message) => {
-        messages.push(message);
+  const { origin, db, client, password, drainPasswordResets } = await fixture(
+    t,
+    {
+      passwordReset: {
+        readConfig: () => sampleSmsConfig,
+        send: async (message) => {
+          messages.push(message);
+        },
       },
     },
-  });
+  );
   const paul = await client("paul");
   const blogId = randomUUID(),
     postZ = randomUUID(),
@@ -744,6 +801,7 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
       scope: "read",
       allWorkspaces: false,
       workspaceIds: [paul.w],
+      currentPassword: password,
     },
     201,
   );
@@ -812,6 +870,19 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
     ["Alpha post", "Beta comment", "Zeta comment"],
   );
   assert.deepEqual(nestedData.links, []);
+  // Calling sortedTree with snapshot.items[0].parentId reconstructs the exact nested subtree hierarchy & inherited order.
+  const nestedReconstructed = sortedTree(
+    nestedData,
+    (id: string) =>
+      nestedData.attachments.find((f: { itemId: string }) => f.itemId === id)
+        ?.originalName,
+    nestedData.items[0]?.parentId ?? null,
+  );
+  assert.deepEqual(
+    [...nestedReconstructed.visible.values()].map((i) => i.body),
+    ["Alpha post", "Beta comment", "Zeta comment"],
+  );
+  assert.equal(nestedReconstructed.modes.get(postA), "name");
 
   const sub304 = await fetch(
     origin + "/api/v1" + paul.path + "/snapshot?root=" + blogId,
@@ -889,7 +960,12 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
   const other = await client("other");
   const expiredCreated = await other.call(
     "/api-keys",
-    { name: "Already Expired", scope: "read", allWorkspaces: true },
+    {
+      name: "Already Expired",
+      scope: "read",
+      allWorkspaces: true,
+      currentPassword: password,
+    },
     201,
   );
   await db.query(
@@ -899,7 +975,12 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
   for (let i = 0; i < MAX_ACTIVE_API_KEYS; i++) {
     await other.call(
       "/api-keys",
-      { name: `Key ${i}`, scope: "read", allWorkspaces: true },
+      {
+        name: `Key ${i}`,
+        scope: "read",
+        allWorkspaces: true,
+        currentPassword: password,
+      },
       201,
     );
   }
@@ -907,7 +988,12 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
     (
       await other.call(
         "/api-keys",
-        { name: "Key over limit", scope: "read", allWorkspaces: true },
+        {
+          name: "Key over limit",
+          scope: "read",
+          allWorkspaces: true,
+          currentPassword: password,
+        },
         422,
       )
     ).code,
@@ -924,9 +1010,67 @@ test("snapshot ETag / 304 conditional reads, ?root subtree filtering, active key
   // Cap is freed after revoke-all
   await other.call(
     "/api-keys",
-    { name: "Fresh key", scope: "read", allWorkspaces: true },
+    {
+      name: "Fresh key",
+      scope: "read",
+      allWorkspaces: true,
+      currentPassword: password,
+    },
     201,
   );
+
+  // Editor downgraded to viewer cannot rotate a workspace write key (returns 409 scope_unavailable without revoking the key), then succeeds once restored to editor!
+  const editor = await client("editor");
+  await other.call(
+    `${other.path}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  const editorWriteKey = await editor.call(
+    "/api-keys",
+    {
+      name: "Editor Scoped Write Key",
+      scope: "write",
+      allWorkspaces: false,
+      workspaceIds: [other.w],
+      currentPassword: password,
+    },
+    201,
+  );
+  await other.call(
+    `${other.path}/members/${editor.actor}`,
+    { role: "viewer" },
+    200,
+    "PUT",
+  );
+  const downgradedRotateErr = await editor.call(
+    `/api-keys/${editorWriteKey.key.id}/rotate`,
+    { currentPassword: password },
+    409,
+  );
+  assert.equal(downgradedRotateErr.code, "scope_unavailable");
+  assert.equal(
+    (
+      await db.query<{ revoked_at: string | null }>(
+        "SELECT revoked_at FROM api_keys WHERE id = $1",
+        [editorWriteKey.key.id],
+      )
+    ).rows[0].revoked_at,
+    null,
+  );
+  await other.call(
+    `${other.path}/members/${editor.actor}`,
+    { role: "editor" },
+    200,
+    "PUT",
+  );
+  const restoredRotated = await editor.call(
+    `/api-keys/${editorWriteKey.key.id}/rotate`,
+    { currentPassword: password },
+    201,
+  );
+  assert.equal(restoredRotated.revokedKeyId, editorWriteKey.key.id);
 
   // Invalid Bearer rate limit triggers 429 with Retry-After after 30 failures
   for (let i = 0; i < 30; i++) {

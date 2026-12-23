@@ -19,32 +19,77 @@ import {
 import { freeze, merge, repair } from "./guest-merge";
 
 type Action = { set: Capture; close: () => void };
+const openModals: HTMLDialogElement[] = [];
+
 export function Modal({
   name,
   close,
+  busy = false,
   children,
 }: {
   name: string;
   close: () => void;
+  busy?: boolean;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const stateRef = useRef({ busy, close });
+  stateRef.current = { busy, close };
+  const dismiss = () => {
+    if (!stateRef.current.busy) stateRef.current.close();
+  };
+
   useEffect(() => {
-    ref.current?.showModal();
+    const dialog = ref.current;
+    if (!dialog) return;
+    openModals.push(dialog);
+    dialog.showModal();
+    // Chromium drops focus to document.body when a submit button becomes
+    // disabled={busy}, and its CloseWatcher force-closes <dialog> on repeated
+    // Escape presses without firing a cancelable `cancel` event. Route Escape
+    // strictly to the topmost open modal dialog.
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && openModals.at(-1) === dialog) {
+        e.preventDefault();
+        e.stopPropagation();
+        dismiss();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      const idx = openModals.lastIndexOf(dialog);
+      if (idx >= 0) openModals.splice(idx, 1);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
   }, []);
+
   return (
     <dialog
       className="transfer"
       aria-label={name}
+      aria-busy={busy || undefined}
       ref={ref}
       onCancel={(e) => {
         e.preventDefault();
-        close();
+        if (openModals.at(-1) === ref.current) dismiss();
+      }}
+      onClose={() => {
+        const dialog = ref.current;
+        if (
+          dialog &&
+          openModals.includes(dialog) &&
+          dialog.isConnected &&
+          !dialog.open
+        ) {
+          dialog.showModal();
+        }
       }}
     >
       <div className="line">
         <h1>{name}</h1>
-        <button onClick={close}>Close</button>
+        <button type="button" disabled={busy} onClick={dismiss}>
+          Close
+        </button>
       </div>
       {children}
     </dialog>

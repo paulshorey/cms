@@ -20,8 +20,20 @@ import { Temporary } from "./guest";
 import { Pending } from "./guest-panel";
 import { recoverGuest } from "./guest-sync";
 import { Auth } from "./auth";
+import { AccountModal } from "./account";
+import type { ExternalAuthLoss } from "./api-key-lifecycle";
 import { ApiKeysModal } from "./api-keys";
+import { ApiDocs } from "./api-docs";
 import "./style.css";
+
+function isDocsPath(pathname: string) {
+  return (
+    pathname === "/docs" ||
+    pathname === "/docs/" ||
+    pathname === "/docs/api" ||
+    pathname === "/docs/api/"
+  );
+}
 
 function Workspace({
   me,
@@ -40,14 +52,60 @@ function Workspace({
     : location.pathname.endsWith("/text")
       ? "text"
       : "item";
+  const [showApiKeys, setShowApiKeys] = useState(false);
+  const [showAccount, setShowAccount] = useState(false);
+  const [externalAuthLoss, setExternalAuthLoss] = useState<ExternalAuthLoss>();
+  const openModalsRef = useRef({ apiKeys: false, account: false });
+  openModalsRef.current = { apiKeys: showApiKeys, account: showAccount };
+  const deferredSignOutRef = useRef(false);
+  const authHandlerRef = useRef<
+    (next?: Identity, authReason?: ExternalAuthLoss) => void
+  >(() => {});
   const [sync] = useState(
-    () => new Sync(me.accountId, space, draw, update, mode === "preview"),
+    () =>
+      new Sync(
+        me.accountId,
+        space,
+        draw,
+        (next, authReason) => authHandlerRef.current(next, authReason),
+        mode === "preview",
+      ),
   );
+  const finishAuthLoss = () => {
+    deferredSignOutRef.current = false;
+    sync.stop();
+    update();
+  };
+  const reportAuthLoss = (reason: ExternalAuthLoss) => {
+    sync.stop();
+    // Forget this account's offline `user/last` identity immediately once
+    // authentication loss is confirmed (leaving any newer identity saved by
+    // another tab intact and preserving account-scoped IndexedDB snapshots and
+    // queued edits for legitimate re-authentication), even if the tab closes
+    // before the recovery modal is dismissed.
+    void remember(undefined, me.accountId).catch(() => {});
+    setTransfer(undefined);
+    draw();
+    if (openModalsRef.current.apiKeys || openModalsRef.current.account) {
+      deferredSignOutRef.current = true;
+      setExternalAuthLoss(reason);
+      return;
+    }
+    finishAuthLoss();
+  };
+  authHandlerRef.current = (next, authReason) => {
+    if (next) {
+      deferredSignOutRef.current = false;
+      setExternalAuthLoss(undefined);
+      update(next);
+      return;
+    }
+    reportAuthLoss(authReason ?? "session_lost");
+  };
   const [notice, setNotice] = useState("");
   const [transfer, setTransfer] = useState<Intent | undefined>(() =>
     resume(me.accountId),
   );
-  const [showApiKeys, setShowApiKeys] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const navigation = React.useRef(0);
   useEffect(() => {
@@ -227,7 +285,43 @@ function Workspace({
         <ApiKeysModal
           me={me}
           activeWorkspaceId={space.id}
-          close={() => setShowApiKeys(false)}
+          externalAuthLoss={externalAuthLoss}
+          onAuthLoss={reportAuthLoss}
+          close={() => {
+            openModalsRef.current.apiKeys = false;
+            setShowApiKeys(false);
+            if (deferredSignOutRef.current && !openModalsRef.current.account) {
+              finishAuthLoss();
+            }
+          }}
+          onSessionExpired={() => {
+            openModalsRef.current = { apiKeys: false, account: false };
+            setShowApiKeys(false);
+            setShowAccount(false);
+            finishAuthLoss();
+          }}
+        />
+      )}
+      {showAccount && (
+        <AccountModal
+          me={me}
+          externalAuthLoss={externalAuthLoss}
+          onAuthLoss={reportAuthLoss}
+          close={() => {
+            openModalsRef.current.account = false;
+            setShowAccount(false);
+            if (deferredSignOutRef.current && !openModalsRef.current.apiKeys) {
+              finishAuthLoss();
+            }
+          }}
+          onSessionExpired={() => {
+            openModalsRef.current = { apiKeys: false, account: false };
+            setShowApiKeys(false);
+            setShowAccount(false);
+            finishAuthLoss();
+          }}
+          onSessionRotationStart={() => sync.beginSessionRotation()}
+          onSessionRotationEnd={(rotated) => sync.endSessionRotation(rotated)}
         />
       )}
       <Pending key={me.accountId} me={me} sync={sync} />
@@ -236,7 +330,7 @@ function Workspace({
         <select
           aria-label="Workspace"
           value={space.id}
-          disabled={sync.failed}
+          disabled={sync.failed || Boolean(externalAuthLoss)}
           onChange={(e) => void go(e.target.value)}
         >
           {me.workspaces.map((s) => (
@@ -247,7 +341,7 @@ function Workspace({
         </select>
         {!sync.preview && (
           <button
-            disabled={!sync.online || sync.failed}
+            disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
             onClick={async () => {
               const name = prompt("Workspace name")?.trim();
               if (!name) return;
@@ -268,7 +362,7 @@ function Workspace({
             <button
               key={target}
               aria-pressed={mode === target}
-              disabled={sync.failed}
+              disabled={sync.failed || Boolean(externalAuthLoss)}
               onClick={() => {
                 if (target === mode) return;
                 const selected =
@@ -296,21 +390,35 @@ function Workspace({
         </small>
         {me.transfers !== false && (
           <button
-            disabled={!sync.online || sync.failed}
+            disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
             onClick={() => setTransfer({ mode: "backup", workspace: space.id })}
           >
             Backup &amp; restore
           </button>
         )}
+        <a className="header-link" href="/docs">
+          API docs
+        </a>
         <button
-          disabled={!sync.online || sync.failed}
+          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
           onClick={() => setShowApiKeys(true)}
         >
           API keys
         </button>
-        <button onClick={() => void sync.sync(true)}>Sync</button>
         <button
-          disabled={!sync.online || sync.failed}
+          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
+          onClick={() => setShowAccount(true)}
+        >
+          Account
+        </button>
+        <button
+          disabled={Boolean(externalAuthLoss)}
+          onClick={() => void sync.sync(true)}
+        >
+          Sync
+        </button>
+        <button
+          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
           onClick={() => void logout()}
         >
           Sign out
@@ -549,6 +657,14 @@ function App() {
       </button>
     </div>
   );
+  if (isDocsPath(location.pathname)) {
+    return (
+      <>
+        {updateNotice}
+        <ApiDocs me={me ?? undefined} />
+      </>
+    );
+  }
   if (me === undefined) return <main>Opening Outline…</main>;
   if (!me)
     return (

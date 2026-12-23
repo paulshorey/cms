@@ -16,9 +16,10 @@ cp apps/web/.env.example apps/web/.env
 In `apps/web/.env`, set the local database URL and generate separate random values for `SESSION_SECRET` (at least 32 characters) and `OWNER_PASSWORD` (at least 16). Use a password manager. The default development server listens on `0.0.0.0` port 4380; in local development, set `HOST=127.0.0.1` to bind loopback only, and `TAILSCALE_DEV_HOST=<machine>.<tailnet>.ts.net` (set automatically by `local-dev`) to allow same-origin HTTPS writes from that exact private Tailscale hostname (read at startup, so restart the server if Tailscale connects after launch). Local files go in the ignored `apps/web/.storage` directory. Only run the HTTP development server on a trusted machine.
 
 ```sh
-pnpm db:migrate
 pnpm dev
 ```
+
+`pnpm dev` applies any pending local migrations (`pnpm db:migrate`), builds the client shell, and starts the server. `pnpm start` checks `schema_migrations` before listening and refuses to boot if required migrations have not been applied.
 
 Open [localhost](http://localhost:4380) to type immediately in **Temporary**, or sign in as `paul` with the configured initial password. The migration provisions this account once. Changing its bootstrap value later leaves the existing account unchanged. Optional `pnpm db:seed` adds a three-level example to its local Personal workspace. Each invocation adds a new branch. Development builds and serves the same offline shell as production. Rebuild after source edits and choose **Update now** to activate a waiting service worker and reload open tabs (or close all old tabs and reopen).
 
@@ -50,9 +51,11 @@ Wait for **Available offline** on a trusted browser before disconnecting. Text, 
 
 Use **Backup & restore** in the header to select one workspace. Use **Backup** or **Restore** on an item for a branch backup or to add children there directly. Downloads include a readable offline index. Preview the incoming tree before adding independent copies. Check [content backups](docs/backups.md) for limits, archive handling and recovery.
 
-## API keys for agents and backend scripts
+## API keys and account security
 
-Use **API keys** in the workspace header to mint scoped Bearer tokens (`cms_k1_...`) with `read` or `write` permission, workspace allowlists, and optional expiration for AI agents and website backends. See [API](docs/api.md#api-keys-and-conditional-snapshots) for `Authorization: Bearer` usage, `ETag` / `304` caching, and `?root={itemId}` subtree snapshots.
+- Use **API keys** in the workspace header (with password confirmation) to mint or rotate scoped Bearer tokens (`cms_k1_...` for workspace scope, `cms_s1_...` for single-branch `rootItemId` subtree scope) with `read` or `write` permission, client IP usage tracking, and optional expiration for AI agents and website backends.
+- Use **Account** in the workspace header to change your password (with an option to revoke active API keys) and view or sign out active browser sessions on other devices.
+- See [API](docs/api.md#api-keys-subtrees-batch-commands-and-archived-recovery) for `Authorization: Bearer` usage, `ETag` / `304` caching, `?root={itemId}` subtree snapshots, atomic multi-item writes (`POST W/commands/batch`), and archived-item discovery/recovery (`GET W/archived`).
 
 ## Design plans
 

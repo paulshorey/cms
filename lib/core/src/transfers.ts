@@ -1,6 +1,10 @@
 import type pg from "pg";
 import { createHash, randomUUID } from "node:crypto";
 import { type DB, requireThat, access } from "./db.ts";
+import {
+  assertLiveWriteCredential,
+  type WriteCredentialGuard,
+} from "./api-keys.ts";
 import { allowDownload, type Guard } from "./export.ts";
 import {
   check,
@@ -99,8 +103,12 @@ export async function canRegister(
   { actor, id }: JobKey,
   kind: Job["kind"],
   requestHash: string,
+  credentialGuard?: WriteCredentialGuard,
 ) {
-  await db.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [actor]);
+  await db.query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE", [
+    actor,
+  ]);
+  await assertLiveWriteCredential(db, actor, undefined, credentialGuard);
   const prior = (
     await db.query(
       "SELECT kind,request_hash FROM transfer_jobs WHERE actor=$1 AND id=$2",
@@ -134,6 +142,7 @@ export async function register(
         target?: TransferStatus["target"];
       }
     | { kind: "export"; scope: ExportScope; digest: string },
+  credentialGuard?: WriteCredentialGuard,
 ) {
   const { actor, id } = key;
   // Byte equality detects repeated restores across jobs. A retry of the same
@@ -150,7 +159,8 @@ export async function register(
             ]),
           )
           .digest("hex");
-  if (!(await canRegister(db, key, input.kind, requestHash))) return false;
+  if (!(await canRegister(db, key, input.kind, requestHash, credentialGuard)))
+    return false;
   if (input.kind === "import" && input.target)
     await access(db, actor, input.target.workspace, "editor");
   await db.query(
