@@ -1,8 +1,15 @@
 # Portable backups, restore and guest capture
 
-**Design proposal · December 2026**
-
-**Implementation update.** The [shipped content backup scope](backups.md) supersedes the earlier product sketches below. One ZIP contains one workspace or branch. The header chooses a workspace. Item actions are fixed to that item. The [temporary editing guide](temporary.md) describes local editing, guest tab switching and explicit merge into an existing account. Account-wide packages, multiple workspace selections, history supplements, public signup and signed-in editor handoff remain outside this release. The sections below preserve the broader proposal and its original baseline for future work.
+> **Status: Archived design proposal (December 2026 — partially superseded).**
+>
+> Use the live docs below for shipped behavior; this file preserves the broader architecture rationale and unshipped future ideas (account-wide archives, multi-workspace restore selections, history supplements, and signed-in multi-tab handoff).
+>
+> | Topic                                                      | Shipped documentation                                   |
+> | ---------------------------------------------------------- | ------------------------------------------------------- |
+> | ZIP backup & restore (one workspace or branch per ZIP)     | [Content Backups](backups.md)                           |
+> | Temporary guest editing, signup auto-merge & sign-in merge | [Temporary Editing](temporary.md)                       |
+> | Transfer & guest HTTP endpoints                            | [HTTP API v1](api.md#portable-transfers)                |
+> | Worker leases, staging & operational recovery              | [Operations](operations.md#portable-transfer-lifecycle) |
 
 ## Recommendation
 
