@@ -804,6 +804,11 @@ export function Auth({
           )}
         </>
       )}
+      {!dialog && (
+        <p className="docs-auth-link">
+          <a href="/docs">API &amp; AI Agent documentation</a>
+        </p>
+      )}
     </main>
   );
 }

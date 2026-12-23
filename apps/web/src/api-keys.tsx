@@ -1630,7 +1630,10 @@ export function ApiKeysModal({
       <p>
         Create scoped API keys for AI agents and website backend scripts. API
         keys cannot manage workspace members, backups, sessions, or other API
-        keys.
+        keys.{" "}
+        <a href="/docs" target="_blank" rel="noopener">
+          API &amp; AI Agent docs ↗
+        </a>
       </p>
 
       {!authLost && created && !createdPendingVerify && (
