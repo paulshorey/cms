@@ -226,6 +226,7 @@ test("T28 · multi-move and wrap-children planners handle order modes, non-conti
   const mixedAuto = proposeMove(autoTree, [a, b], { id: p, zone: "inside" });
   assert.equal(mixedAuto.edits?.length, 1);
   assert.equal(mixedAuto.edits?.[0].itemId, b);
+  assert.equal(mixedAuto.message, "Move 1 item into Parent · automatic order");
   assert.deepEqual(
     indexTree(applyEdits(autoSnap, mixedAuto.edits!))
       .children.get(p)

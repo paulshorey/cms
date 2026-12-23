@@ -36,17 +36,19 @@ export function GroupDialog({
     inputRef.current?.focus();
   }, []);
 
-  const parentId =
-    target.kind === "children"
-      ? target.parentId
-      : (tree.visible.get(target.itemIds[0])?.parentId ?? null);
-  const parentItem = parentId ? tree.visible.get(parentId) : undefined;
   const itemIds =
     target.kind === "children"
       ? (tree.children.get(target.parentId) ?? [])
           .filter((i) => i.id !== draftId)
           .map((i) => i.id)
       : target.itemIds.filter((id) => id !== draftId && tree.visible.has(id));
+  const parentId =
+    target.kind === "children"
+      ? target.parentId
+      : itemIds[0]
+        ? (tree.visible.get(itemIds[0])?.parentId ?? null)
+        : null;
+  const parentItem = parentId ? tree.visible.get(parentId) : undefined;
 
   const count = itemIds.length;
   const heading =

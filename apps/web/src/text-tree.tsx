@@ -223,12 +223,14 @@ export function TextTree({
 
   const toggleRef = useRef((_id: string, _shift: boolean) => {});
   toggleRef.current = (id: string, shift: boolean) => {
+    const prevAnchor = anchor.current;
+    anchor.current = id;
     setSelected((prev) => {
       const next = new Set<string>();
       for (const x of prev) if (savedSet.has(x)) next.add(x);
       const checked = !next.has(id);
-      if (shift && anchor.current && anchor.current !== id) {
-        const from = savedRowIds.indexOf(anchor.current);
+      if (shift && prevAnchor && prevAnchor !== id) {
+        const from = savedRowIds.indexOf(prevAnchor);
         const to = savedRowIds.indexOf(id);
         if (from >= 0 && to >= 0) {
           const [start, end] = from < to ? [from, to] : [to, from];
@@ -236,13 +238,11 @@ export function TextTree({
             if (checked) next.add(savedRowIds[i]);
             else next.delete(savedRowIds[i]);
           }
-          anchor.current = id;
           return next;
         }
       }
       if (checked) next.add(id);
       else next.delete(id);
-      anchor.current = id;
       return next;
     });
   };

@@ -114,7 +114,9 @@ export function proposeMove(
     return {
       target: { id: parentId ?? WORKSPACE_ROOT, zone: "inside" },
       message:
-        (multi ? `Move ${edits.length} items into ` : "Move into ") +
+        (multi
+          ? `Move ${edits.length} ${edits.length === 1 ? "item" : "items"} into `
+          : "Move into ") +
         destName +
         " · automatic order",
       edits,

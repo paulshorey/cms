@@ -433,6 +433,7 @@ export class Sync {
     const queue = this.meta.queue;
     const time = Date.now();
     let sim = s;
+    let visible = indexTree(sim).visible;
     const touched = new Set<string>();
     const prepared: Omit<Entry, "seq" | "sent" | "batchId">[] = [];
     for (const edit of edits) {
@@ -462,7 +463,7 @@ export class Sync {
         return false;
       if (
         edit.op === "move" &&
-        wouldCycle(indexTree(sim).visible, edit.itemId, edit.data.parentId)
+        wouldCycle(visible, edit.itemId, edit.data.parentId)
       )
         return false;
       const item = sim.items.find((i) => i.id === edit.itemId);
@@ -487,6 +488,19 @@ export class Sync {
         original: affected(sim, command),
         time,
       });
+      if (command.op === "setArchived") {
+        visible = indexTree(next).visible;
+      } else if (createsItem(command) || command.op === "move") {
+        const updated = next.items.find((i) => i.id === command.itemId);
+        if (
+          !updated ||
+          updated.archived ||
+          (updated.parentId && !visible.has(updated.parentId)) ||
+          (command.op === "move" && !visible.has(updated.id))
+        )
+          visible = indexTree(next).visible;
+        else visible.set(updated.id, updated);
+      }
       sim = next;
     }
     for (let i = 0; i < prepared.length; i += MAX_BATCH_COMMANDS) {

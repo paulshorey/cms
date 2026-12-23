@@ -300,6 +300,7 @@ export class GuestSync extends Sync {
       return false;
     };
     let next = this.data;
+    let visible = indexTree(next).visible;
     const timestamps = { ...this.current.timestamps };
     let hashes = this.current.hashes;
     let undo = this.meta.undo;
@@ -322,7 +323,6 @@ export class GuestSync extends Sync {
       } as RequestCommand;
       if (command.op !== "upload" && !commandSchema.safeParse(command).success)
         return fail("Check the field value or text length.");
-      const tree = indexTree(next);
       if (
         command.op !== "setRootSort" &&
         (createsItem(command) ? !!prior : !prior)
@@ -331,15 +331,14 @@ export class GuestSync extends Sync {
       if (
         "parentId" in command.data &&
         command.data.parentId &&
-        (!tree.visible.has(command.data.parentId) ||
-          wouldCycle(tree.visible, id, command.data.parentId))
+        (!visible.has(command.data.parentId) ||
+          wouldCycle(visible, id, command.data.parentId))
       )
         return false;
       if (
         "targetId" in command.data &&
         command.data.targetId &&
-        (id === command.data.targetId ||
-          !tree.visible.has(command.data.targetId))
+        (id === command.data.targetId || !visible.has(command.data.targetId))
       )
         return false;
       const applied = apply(next, command, undefined, time);
@@ -392,6 +391,13 @@ export class GuestSync extends Sync {
         createdAt: timestamps[id]?.createdAt ?? now,
         updatedAt: now,
       };
+      if (command.op === "setArchived") {
+        visible = indexTree(applied).visible;
+      } else if (createsItem(command) || command.op === "move") {
+        if (updated.archived || (command.op === "move" && !visible.has(id)))
+          visible = indexTree(applied).visible;
+        else visible.set(id, updated);
+      }
       next = applied;
     }
     next = { ...next, revision: String(BigInt(this.data.revision) + 1n) };
