@@ -10,7 +10,7 @@ Start with [README](README.md), [API](docs/api.md) and [operations](docs/operati
 
 ## Invariants
 
-- One UUID and optional parent per item. Fields coexist. A blank entry is a local placeholder. Save only when text, a scalar or task, an outgoing link or an active attachment exists. Zero counts. Neither children nor backlinks count. First-file saves create and attach atomically.
+- One UUID and optional parent per item. There are no separate folder or category entities: parent items act as folders, categories and sections while holding normal item content. Fields coexist. A blank entry is a local placeholder. Save only when text, a scalar or task, an outgoing link or an active attachment exists. Zero counts. Neither children nor backlinks count. First-file saves create and attach atomically.
 - Lock the workspace first. Recheck membership, compare the existing receipt, check visibility and base version, then commit changes, source version, workspace revision, history and receipt together. Membership changes use the same lock. Keep storage I/O outside transactions. Never accept account or role from an item payload.
 - Use `active_ids` for inherited archive visibility. Never flag descendants on archive. For moves walk upward with cycle protection under the lock. Link targets and children keep independent versions. Keep bigint versions and decimals as strings, days as ISO dates.
 - Migrations in `lib/core/migrations` are checksum tracked. Append a numbered forward migration and document rollback. Never modify an applied migration, reset a live schema, seed a deployment or run integration tests against a deployed database.
@@ -19,7 +19,7 @@ Start with [README](README.md), [API](docs/api.md) and [operations](docs/operati
 
 ## Tree ordering
 
-Read [sorting](docs/sorting.md). Resolve inherited child policies iteratively with the shared order module. Keep exact sort dates as strings. Commit the parent and manual slot together under the workspace lock, verifying both anchors. Keep signed-in, guest, offline projection and portable order consistent. A sort policy never counts as content.
+Read [sorting](docs/sorting.md). Resolve inherited child policies iteratively with the shared order module. Keep exact sort dates as strings. Commit the parent and manual slot together under the workspace lock, verifying both anchors. Multi-item moves and wrapping children into a new parent item normalize nested selections to top-level roots and commit atomically through `POST W/commands/batch` (and atomically in guest mode). Keep signed-in, guest, offline projection and portable order consistent. A sort policy never counts as content.
 
 ## Portable content
 

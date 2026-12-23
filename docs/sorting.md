@@ -28,9 +28,25 @@ With a handle focused, press Space to start. Up and Down choose a row. Left and 
 
 Moving preserves the subtree, links, attachments and explicit child settings. Inherited settings follow the new parent. The app rejects moves into the dragged item or any of its descendants.
 
+## Move multiple branches
+
+Check the boxes on multiple saved rows in **Text tree** (or Shift+click checkboxes to select a range), then drag any selected six-dot handle—or press Space on a selected handle for keyboard placement—to move all selected branches together.
+
+- Selected items keep their current relative order at the destination (before a sibling, after a sibling, inside another parent item, or at the workspace root).
+- If both a parent item and one of its descendants are selected, the parent moves with its subtree intact rather than flattening descendants out of it.
+- Choose **Group into new item…** in the selection bar to create a new parent item and move the selected branches inside it, or **Clear** to reset the selection.
+
+## Move all children into a new parent item
+
+Because folders and categories in Outline are parent items, you can add a new level under any item that already has children without moving them one by one.
+
+- In **Text tree**, open **…** on a saved item and choose **Move … children into new item…**.
+- In **Item** view, choose **Move children into new item…** under **Children**.
+- Enter non-empty text for the new parent item and choose **Create & move**. Outline creates the new child item and moves every active child into it atomically while preserving existing order and subtrees. Archived children stay archived under the original parent.
+
 ## Offline and shared editing
 
-Sorting and placement work from the prepared offline copy. Wait for the saved status before reloading. Two devices can change the same list while disconnected. If a destination changed, the server may reject a stale placement. Cancel that move, sync, and choose the position again. Later queued edits remain available for review.
+Sorting, placement, multi-item moves and moving children into a new parent item all work from the prepared offline copy and in Temporary workspaces. Wait for the saved status before reloading. Multi-item moves and new-parent groupings commit atomically in a single workspace transaction (`POST /api/v1/workspaces/:w/commands/batch`). Two devices can change the same list while disconnected; if a destination or item changed, the server rejects the whole grouped change cleanly without half-moving the tree. Cancel that operation, sync, and try again—later queued edits remain available for review.
 
 The internal manual position starts at the creation time in Unix milliseconds. End drops extend the range by 1,000 milliseconds. An interior drop takes the exact midpoint. Decimal strings preserve fractional milliseconds through repeated insertions. A hidden sibling occupying that midpoint is skipped. Only the moved row normally changes. The format bounds fractional precision to 1,024 digits. If that gap is exhausted, move one neighbor first to open a new gap.
 
