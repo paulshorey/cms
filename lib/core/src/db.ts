@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import type { Role, Space } from "./model.ts";
 pg.types.setTypeParser(1082, (s) => s);
+pg.types.setTypeParser(1114, (s) => new Date(s.replace(" ", "T") + "Z"));
 pg.types.setTypeParser(1184, (s) => new Date(s).toISOString());
 export type DB = pg.PoolClient;
 export class SchemaError extends Error {
@@ -177,7 +178,9 @@ export async function access(
   lock = false,
 ) {
   if (lock)
-    await db.query("SELECT id FROM workspaces WHERE id=$1 FOR UPDATE", [w]);
+    await db.query("SELECT id FROM workspaces WHERE id=$1 FOR NO KEY UPDATE", [
+      w,
+    ]);
   const space = (await db.query<Space>(accessible + " AND w.id=$2", [actor, w]))
     .rows[0];
   requireThat(space);
@@ -194,32 +197,36 @@ export async function membership(
   w: string,
   account: string,
   role: "viewer" | "editor" | null,
+  aroundWrite?: <T>(db: DB, run: () => Promise<T>) => Promise<T>,
 ) {
   await access(db, actor, w, "owner", true);
-  requireThat(actor !== account, 422, "owner_role");
-  const result = role
-    ? await db.query(
-        `INSERT INTO workspace_members(workspace_id,account_id,role,granted_by)
- SELECT $1,id,$3,$4 FROM accounts WHERE id=$2 ON CONFLICT(workspace_id,account_id) DO UPDATE
- SET role=excluded.role,granted_by=$4,granted_at=now() WHERE workspace_members.role<>excluded.role`,
-        [w, account, role, actor],
-      )
-    : await db.query(
-        "DELETE FROM workspace_members WHERE workspace_id=$1 AND account_id=$2",
-        [w, account],
-      );
-  if (role && !result.rowCount)
-    requireThat(
-      (
-        await db.query(
-          "SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND account_id=$2",
-          [w, account],
+  const apply = async () => {
+    requireThat(actor !== account, 422, "owner_role");
+    const result = role
+      ? await db.query(
+          `INSERT INTO workspace_members(workspace_id,account_id,role,granted_by)
+   SELECT $1,id,$3,$4 FROM accounts WHERE id=$2 ON CONFLICT(workspace_id,account_id) DO UPDATE
+   SET role=excluded.role,granted_by=$4,granted_at=now() WHERE workspace_members.role<>excluded.role`,
+          [w, account, role, actor],
         )
-      ).rowCount,
-    );
-  if (result.rowCount)
-    await db.query("UPDATE workspaces SET revision=revision+1 WHERE id=$1", [
-      w,
-    ]);
-  return { changed: !!result.rowCount };
+      : await db.query(
+          "DELETE FROM workspace_members WHERE workspace_id=$1 AND account_id=$2",
+          [w, account],
+        );
+    if (role && !result.rowCount)
+      requireThat(
+        (
+          await db.query(
+            "SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND account_id=$2",
+            [w, account],
+          )
+        ).rowCount,
+      );
+    if (result.rowCount)
+      await db.query("UPDATE workspaces SET revision=revision+1 WHERE id=$1", [
+        w,
+      ]);
+    return { changed: !!result.rowCount };
+  };
+  return aroundWrite ? aroundWrite(db, apply) : apply();
 }

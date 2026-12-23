@@ -20,34 +20,61 @@ import {
   access,
   accountExists,
   active,
+  archivedSnapshot,
+  assertInSubtree,
+  assertLiveWriteCredential,
+  assertReceiptInSubtree,
+  abortApiKeyOperation,
   authenticateApiKey,
+  beginApiKeyOperation,
+  changeAccountPassword,
+  completeLoginAttempt,
+  computeCappedSessionExpireMs,
   createApiKey,
   createSpace,
   detail,
   Fault,
   fileForDownload,
+  findAccountByIdForLogin,
+  getApiKeyOperationStatus,
   history,
   isCurrentCredentialVersion,
+  isSessionLifetimeExpired,
+  listAccountSessions,
   listApiKeys,
   membership,
   mutate,
+  mutateBatch,
   provision,
+  reconcileApiKeyOperation,
   requireThat,
+  reserveLoginAttempt,
   reservePasswordReset,
   resetPasswordWithCode,
+  resolveSessionCreatedAt,
+  revokeAccountSession,
   revokeAllApiKeys,
   revokeApiKey,
+  revokeOtherAccountSessions,
+  rotateApiKey,
   snapshotFor,
   snapshotMeta,
   spaces,
+  touchAccountSession,
   transaction,
+  withLiveWriteCredential,
+  type ApiKeySessionGuard,
   type AuthenticatedApiKey,
   type DB,
+  type LoginAttemptReservation,
+  type LoginThrottleScope,
+  type WriteCredentialGuard,
 } from "@cms/core";
 import {
   apiKeyNameSchema,
   apiKeyScopeSchema,
   base,
+  batchCommandSchema,
   commandSchema,
   newPasswordSchema,
   resetCodeSchema,
@@ -55,13 +82,21 @@ import {
   uuid,
   uuidV4,
   version,
+  type Ack,
   type ApiKeyScope,
+  type BatchAck,
+  type RegistrationMode,
   type Role,
   type Upload,
 } from "@cms/core/model";
 import { guestRoutes } from "./guest.ts";
 import { routes, transferWorker } from "./transfers.ts";
-import { hash, login } from "./config.ts";
+import {
+  hash,
+  login,
+  verifyPasswordForAccount,
+  verifySignupCode,
+} from "./config.ts";
 import { inspect, type Storage } from "./files.ts";
 import { readSmsConfig, sendSms, SmsError, type SmsConfig } from "./sms.ts";
 
@@ -69,9 +104,15 @@ declare module "express-session" {
   interface SessionData {
     accountId: string;
     credentialVersion?: number;
+    sessionVersion?: number;
     captureAttempt?: string;
+    createdAt?: string;
+    lastSeenAt?: string;
+    userAgent?: string;
+    ip?: string;
   }
 }
+
 type Options = {
   pool: pg.Pool;
   storage: Storage;
@@ -79,11 +120,17 @@ type Options = {
   secure: boolean;
   limit?: number;
   tailscaleHost?: string;
+  trustProxyHops?: number;
+  registration?: RegistrationMode;
+  signupCode?: string;
+  sessionIdleTimeoutMs?: number;
+  sessionMaxAgeMs?: number;
   passwordReset?: {
     readConfig?: () => SmsConfig;
     send?: (message: string, config: SmsConfig) => Promise<void>;
   };
 };
+
 const dnsHostname =
   /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 function parseTailscaleHost(raw?: string) {
@@ -113,28 +160,56 @@ function effectiveKeyRole(role: Role, scope: ApiKeyScope): Role {
   if (scope === "read") return "viewer";
   return role === "owner" ? "editor" : role;
 }
+function sanitizeUserAgent(raw?: string) {
+  if (!raw) return undefined;
+  const cleaned = Array.from(raw.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " "))
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+  return cleaned || undefined;
+}
+function clientIp(req: Request) {
+  return (
+    (req.ip || req.socket.remoteAddress || "unknown").trim().slice(0, 128) ||
+    "unknown"
+  );
+}
+
+const defaultSessionIdleTimeoutMs = 14 * 86_400_000;
+const defaultSessionMaxAgeMs = 30 * 86_400_000;
+const sessionTouchIntervalMs = 5 * 60_000;
 const invalidBearerWindowMs = 60_000;
 const invalidBearerLimit = 30;
 const knownApiSegments = new Set([
   "api",
   "v1",
   "health",
+  "auth-config",
   "login",
   "register",
   "logout",
   "me",
+  "account",
+  "password",
+  "sessions",
+  "revoke-others",
   "password-reset",
   "request",
   "complete",
   "api-keys",
+  "operations",
   "revoke-all",
+  "rotate",
   "workspaces",
   "members",
   "snapshot",
+  "archived",
   "items",
   "history",
   "receipts",
   "commands",
+  "batch",
   "attachments",
   "transfers",
   "export",
@@ -167,6 +242,7 @@ function safeLogPath(path: string) {
       .join("/")
   );
 }
+
 export function application({
   pool,
   storage,
@@ -174,8 +250,20 @@ export function application({
   secure,
   limit = 25 * 1024 * 1024,
   tailscaleHost,
+  trustProxyHops = 1,
+  registration = "open",
+  signupCode,
+  sessionIdleTimeoutMs = defaultSessionIdleTimeoutMs,
+  sessionMaxAgeMs = defaultSessionMaxAgeMs,
   passwordReset,
 }: Options) {
+  if (
+    registration === "invite" &&
+    (!signupCode || signupCode.trim().length < 8)
+  )
+    throw new Error(
+      "signupCode (>= 8 chars) is required when registration='invite'",
+    );
   const app = express();
   const api = express.Router();
   const transfers = process.env.CMS_TRANSFERS !== "off";
@@ -186,11 +274,69 @@ export function application({
     while (pendingResets.size) await Promise.allSettled([...pendingResets]);
   };
   const Store = connectPgSimple(session);
+  const freshSessionIds = new Set<string>();
+  const cappedSessionExpireMs = (
+    sess: Partial<session.SessionData> | undefined,
+    nowMs = Date.now(),
+  ) => computeCappedSessionExpireMs(sess, nowMs, sessionMaxAgeMs);
+  // Only newly regenerated login/register/rotation sessions may INSERT a row;
+  // subsequent saves use conditional UPDATE so an in-flight request that
+  // touched session metadata can never recreate an individually revoked row,
+  // and both set/touch cap database expiration at createdAt + sessionMaxAgeMs.
+  class SessionStore extends Store {
+    override set(
+      sid: string,
+      sess: session.SessionData,
+      fn?: (err?: unknown) => void,
+    ) {
+      const expireMs = cappedSessionExpireMs(sess);
+      if (sess?.cookie) sess.cookie.expires = new Date(expireMs);
+      if (freshSessionIds.delete(sid)) {
+        super.set(sid, sess, fn);
+        return;
+      }
+      const expires = Math.ceil(expireMs / 1000);
+      void pool
+        .query(
+          'UPDATE "session" SET sess = $1, expire = to_timestamp($2) WHERE sid = $3',
+          [sess, expires, sid],
+        )
+        .then(
+          () => fn?.(),
+          (err) => fn?.(err),
+        );
+    }
+
+    override touch(sid: string, sess: session.SessionData, fn?: () => void) {
+      const expires = Math.ceil(cappedSessionExpireMs(sess) / 1000);
+      void pool
+        .query(
+          `UPDATE "session"
+           SET expire = LEAST(
+             to_timestamp($1),
+             COALESCE(
+               (sess->>'createdAt')::timestamptz + ($3::double precision * interval '1 millisecond'),
+               to_timestamp($1)
+             )
+           )
+           WHERE sid = (
+             SELECT sid FROM "session"
+             WHERE sid = $2
+             FOR NO KEY UPDATE SKIP LOCKED
+           )`,
+          [expires, sid, sessionMaxAgeMs],
+        )
+        .then(
+          () => fn?.(),
+          () => fn?.(),
+        );
+    }
+  }
   const name = secure ? "__Host-cms" : "cms";
   const privateHost = secure ? undefined : parseTailscaleHost(tailscaleHost);
-  // Trust the loopback proxy so express-rate-limit reads forwarded client IPs;
-  // CSRF validation still checks the raw Host header against privateHost.
-  if (secure) app.set("trust proxy", 1);
+  // Trust the configured number of reverse-proxy hops in production (1 for
+  // direct Railway, 2 when Cloudflare proxies in front of Railway).
+  if (secure) app.set("trust proxy", trustProxyHops);
   else if (privateHost) app.set("trust proxy", "loopback");
   app.use(
     helmet({
@@ -214,16 +360,14 @@ export function application({
     res.json({ ok: true, commit: process.env.RAILWAY_GIT_COMMIT_SHA });
   });
   app.use("/api/v1", api);
+
   const invalidBearerHits = new Map<
     string,
     { count: number; resetAt: number }
   >();
-  function invalidBearerKey(req: Request) {
-    return req.ip || req.socket.remoteAddress || "unknown";
-  }
   function checkInvalidBearerLimit(req: Request, res: Response) {
     const now = Date.now();
-    const key = invalidBearerKey(req);
+    const key = clientIp(req);
     const entry = invalidBearerHits.get(key);
     if (!entry) return;
     if (entry.resetAt <= now) {
@@ -249,7 +393,7 @@ export function application({
         invalidBearerHits.delete(oldest);
       }
     }
-    const key = invalidBearerKey(req);
+    const key = clientIp(req);
     const entry = invalidBearerHits.get(key);
     if (!entry || entry.resetAt <= now) {
       invalidBearerHits.set(key, {
@@ -260,6 +404,174 @@ export function application({
     }
     entry.count++;
   }
+
+  async function reserveAuthAttempt(
+    req: Request,
+    res: Response,
+    subject: string,
+    scope: LoginThrottleScope = "account",
+  ): Promise<LoginAttemptReservation> {
+    const attempt = await reserveLoginAttempt(
+      pool,
+      subject,
+      clientIp(req),
+      scope,
+    );
+    if (!attempt.allowed) {
+      res.set("Retry-After", String(attempt.retryAfterSeconds));
+      throw new Fault(429, "rate_limited");
+    }
+    return attempt.reservation;
+  }
+
+  async function verifyCurrentSessionPassword(
+    req: Request,
+    res: Response,
+    actor: string,
+    guard: ApiKeySessionGuard,
+    currentPassword: string,
+  ) {
+    const account = await findAccountByIdForLogin(pool, actor);
+    const expectedSessionVersion = guard.expectedSessionVersion ?? 0;
+    requireThat(
+      account &&
+        account.credential_version === guard.expectedCredentialVersion &&
+        account.session_version === expectedSessionVersion,
+      401,
+      "unauthenticated",
+    );
+    const reservation = await reserveAuthAttempt(
+      req,
+      res,
+      account.auth_subject,
+    );
+    let verified: Awaited<ReturnType<typeof verifyPasswordForAccount>>;
+    try {
+      verified = await verifyPasswordForAccount(account, currentPassword);
+    } catch (err) {
+      await completeLoginAttempt(pool, reservation, "aborted");
+      throw err;
+    }
+    if (!verified) {
+      await completeLoginAttempt(pool, reservation, "failed");
+      throw new Fault(401, "invalid_current_password");
+    }
+    await completeLoginAttempt(pool, reservation, "success");
+    requireThat(
+      verified.credentialVersion === guard.expectedCredentialVersion &&
+        verified.sessionVersion === expectedSessionVersion,
+      401,
+      "unauthenticated",
+    );
+    return verified;
+  }
+
+  function applySessionCookieDeadline(
+    req: Request,
+    createdAtIso: string,
+    nowMs = Date.now(),
+  ) {
+    const createdMs = Date.parse(createdAtIso);
+    const remainingMs = Number.isNaN(createdMs)
+      ? sessionMaxAgeMs
+      : Math.max(1, createdMs + sessionMaxAgeMs - nowMs);
+    req.session.cookie.maxAge = Math.min(sessionMaxAgeMs, remainingMs);
+  }
+
+  function stampSessionMetadata(req: Request, createdAt?: string) {
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const effectiveCreatedAt = createdAt ?? now;
+    req.session.createdAt = effectiveCreatedAt;
+    req.session.lastSeenAt = now;
+    req.session.userAgent = sanitizeUserAgent(req.get("user-agent"));
+    req.session.ip = clientIp(req);
+    applySessionCookieDeadline(req, effectiveCreatedAt, nowMs);
+  }
+
+  function saveSession(req: Request) {
+    return new Promise<void>((ok, fail) =>
+      req.session.save((err) => (err ? fail(err) : ok())),
+    );
+  }
+
+  async function establishSession(
+    req: Request,
+    data: {
+      accountId: string;
+      credentialVersion: number;
+      sessionVersion: number;
+      captureAttempt?: string;
+      createdAt?: string;
+    },
+  ) {
+    await new Promise<void>((ok, fail) =>
+      req.session.regenerate((err) => (err ? fail(err) : ok())),
+    );
+    req.session.accountId = data.accountId;
+    req.session.credentialVersion = data.credentialVersion;
+    req.session.sessionVersion = data.sessionVersion;
+    req.session.captureAttempt = data.captureAttempt;
+    stampSessionMetadata(req, data.createdAt);
+    const sid = req.sessionID;
+    freshSessionIds.add(sid);
+    try {
+      await saveSession(req);
+    } finally {
+      freshSessionIds.delete(sid);
+    }
+  }
+
+  async function rotateCurrentSession(
+    req: Request,
+    actor: string,
+    credentialVersion: number,
+    sessionVersion: number,
+    freshLifetime: boolean,
+  ) {
+    const nowMs = Date.now();
+    const preservedCreatedAt = freshLifetime
+      ? undefined
+      : (resolveSessionCreatedAt(req.session, nowMs, sessionMaxAgeMs) ??
+        new Date(nowMs).toISOString());
+    await establishSession(req, {
+      accountId: actor,
+      credentialVersion,
+      sessionVersion,
+      captureAttempt: req.session.captureAttempt,
+      createdAt: preservedCreatedAt,
+    });
+  }
+
+  function sessionGuardFor(req: Request, res: Response): ApiKeySessionGuard {
+    return {
+      expectedCredentialVersion: Number(res.locals.credentialVersion ?? 0),
+      expectedSessionVersion: Number(res.locals.sessionVersion ?? 0),
+      currentSessionId: req.sessionID,
+      idleTimeoutMs: sessionIdleTimeoutMs,
+      maxAgeMs: sessionMaxAgeMs,
+    };
+  }
+
+  function writeCredentialGuardFor(
+    req: Request,
+    res: Response,
+  ): WriteCredentialGuard {
+    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+    if (apiKey) {
+      return {
+        mode: "api_key",
+        apiKeyId: apiKey.id,
+        needScope: "write",
+        rootItemId: apiKey.rootItemId,
+      };
+    }
+    return {
+      mode: "session",
+      ...sessionGuardFor(req, res),
+    };
+  }
+
   function requireCsrf(req: Request) {
     if (["HEAD", "GET"].includes(req.method)) return;
     const host = req.get("host");
@@ -304,11 +616,16 @@ export function application({
     if (req.get("authorization") === undefined) requireCsrf(req);
     next();
   });
+
+  api.get("/auth-config", (_req, res) => {
+    res.json({ registration });
+  });
+
   api.use(
     session({
       name,
       secret: z.string().min(32).parse(secret),
-      store: new Store({
+      store: new SessionStore({
         pool,
         pruneSessionInterval: 900,
         errorLog: () => console.error("session store error"),
@@ -319,17 +636,18 @@ export function application({
         httpOnly: true,
         sameSite: "strict",
         secure,
-        maxAge: 30 * 86400000,
+        maxAge: sessionMaxAgeMs,
       },
     }),
   );
+
   api.post(
     "/login",
     csrfGuard,
     jsonBody,
     rateLimit({
       windowMs: 60_000,
-      limit: 20,
+      limit: 60,
       skipSuccessfulRequests: true,
       message: { code: "rate_limited" },
     }),
@@ -341,26 +659,39 @@ export function application({
           password: z.string().max(1024),
         })
         .parse(req.body);
-      const auth = await login(pool, username, password);
-      requireThat(
-        auth &&
+      const reservation = await reserveAuthAttempt(req, res, username);
+      let auth: Awaited<ReturnType<typeof login>>;
+      let valid = false;
+      try {
+        auth = await login(pool, username, password);
+        valid = Boolean(
+          auth &&
           (await isCurrentCredentialVersion(
             pool,
             auth.accountId,
             auth.credentialVersion,
+            auth.sessionVersion,
           )),
-        401,
-        "invalid_login",
-      );
-      await new Promise<void>((ok, fail) =>
-        req.session.regenerate((e) => (e ? fail(e) : ok())),
-      );
-      req.session.accountId = auth.accountId;
-      req.session.credentialVersion = auth.credentialVersion;
-      req.session.captureAttempt = captureAttempt;
+        );
+      } catch (err) {
+        await completeLoginAttempt(pool, reservation, "aborted");
+        throw err;
+      }
+      if (!valid || !auth) {
+        await completeLoginAttempt(pool, reservation, "failed");
+        throw new Fault(401, "invalid_login");
+      }
+      await completeLoginAttempt(pool, reservation, "success");
+      await establishSession(req, {
+        accountId: auth.accountId,
+        credentialVersion: auth.credentialVersion,
+        sessionVersion: auth.sessionVersion,
+        captureAttempt,
+      });
       res.json({ accountId: auth.accountId });
     },
   );
+
   api.post(
     "/register",
     csrfGuard,
@@ -371,13 +702,23 @@ export function application({
       message: { code: "rate_limited" },
     }),
     async (req, res) => {
-      const { username, password, captureAttempt } = z
+      const { username, password, captureAttempt, inviteCode } = z
         .strictObject({
           username: z.string(),
           password: z.string(),
           captureAttempt: uuid.optional(),
+          inviteCode: z.string().max(512).optional(),
         })
         .parse(req.body);
+      requireThat(registration !== "off", 403, "registration_closed");
+      if (registration === "invite") {
+        const reservation = await reserveAuthAttempt(req, res, "", "invite");
+        if (!signupCode || !verifySignupCode(signupCode, inviteCode)) {
+          await completeLoginAttempt(pool, reservation, "failed");
+          throw new Fault(403, "invalid_invite_code");
+        }
+        await completeLoginAttempt(pool, reservation, "success");
+      }
       const parsedUsername = usernameSchema.safeParse(username);
       requireThat(parsedUsername.success, 422, "invalid_username");
       const parsedPassword = newPasswordSchema.safeParse(password);
@@ -393,15 +734,16 @@ export function application({
         await hash(parsedPassword.data),
       );
       requireThat(accountId, 409, "username_taken");
-      await new Promise<void>((ok, fail) =>
-        req.session.regenerate((e) => (e ? fail(e) : ok())),
-      );
-      req.session.accountId = accountId;
-      req.session.credentialVersion = 0;
-      req.session.captureAttempt = captureAttempt;
+      await establishSession(req, {
+        accountId,
+        credentialVersion: 0,
+        sessionVersion: 0,
+        captureAttempt,
+      });
       res.status(201).json({ accountId });
     },
   );
+
   api.post(
     "/password-reset/request",
     csrfGuard,
@@ -468,22 +810,24 @@ export function application({
       pendingResets.add(task);
     },
   );
+
   api.post(
     "/password-reset/complete",
     csrfGuard,
     jsonBody,
     rateLimit({
       windowMs: 60_000,
-      limit: 20,
+      limit: 60,
       skipSuccessfulRequests: true,
       message: { code: "rate_limited" },
     }),
     async (req, res) => {
-      const { requestId, code, password } = z
+      const { requestId, code, password, revokeApiKeys } = z
         .strictObject({
           requestId: z.string(),
           code: z.string(),
           password: z.string(),
+          revokeApiKeys: z.boolean().optional(),
         })
         .parse(req.body);
       const parsedRequestId = uuidV4.safeParse(requestId);
@@ -500,18 +844,20 @@ export function application({
         parsedRequestId.data,
         parsedCode.data,
         () => hash(parsedPassword.data),
+        { revokeApiKeys },
       );
       requireThat(changed, 422, "invalid_reset_code");
       res.json({ ok: true });
     },
   );
+
   api.use(async (req, res, next) => {
     const authorization = req.get("authorization");
     if (authorization !== undefined) {
       checkInvalidBearerLimit(req, res);
       const match = /^Bearer\s+(\S+)$/i.exec(authorization.trim());
       const apiKey = match
-        ? await authenticateApiKey(pool, match[1])
+        ? await authenticateApiKey(pool, match[1], clientIp(req))
         : undefined;
       if (!apiKey) {
         recordInvalidBearer(req);
@@ -531,10 +877,34 @@ export function application({
     }
     const actor = req.session.accountId;
     requireThat(actor, 401, "unauthenticated");
-    const expectedVersion = req.session.credentialVersion ?? 0;
-    if (!(await isCurrentCredentialVersion(pool, actor, expectedVersion))) {
+
+    const nowMs = Date.now();
+    const lastSeenMs = req.session.lastSeenAt
+      ? Date.parse(req.session.lastSeenAt)
+      : undefined;
+    if (
+      isSessionLifetimeExpired(req.session, nowMs, {
+        idleTimeoutMs: sessionIdleTimeoutMs,
+        maxAgeMs: sessionMaxAgeMs,
+      })
+    ) {
+      // Remove the stale server-side session without emitting a cookie-clearing
+      // header that could erase a concurrently rotated or newly signed-in cookie.
       await new Promise<void>((ok) => req.session.destroy(() => ok()));
-      res.clearCookie(name, { secure, httpOnly: true, sameSite: "strict" });
+      throw new Fault(401, "unauthenticated");
+    }
+
+    const expectedVersion = req.session.credentialVersion ?? 0;
+    const expectedSessionVersion = req.session.sessionVersion ?? 0;
+    if (
+      !(await isCurrentCredentialVersion(
+        pool,
+        actor,
+        expectedVersion,
+        expectedSessionVersion,
+      ))
+    ) {
+      await new Promise<void>((ok) => req.session.destroy(() => ok()));
       throw new Fault(401, "unauthenticated");
     }
     if (req.method !== "GET" || req.get("X-Expected-Account-Id"))
@@ -543,10 +913,41 @@ export function application({
         403,
         "wrong_account",
       );
+
+    const ip = clientIp(req);
+    if (
+      !req.session.createdAt ||
+      lastSeenMs === undefined ||
+      Number.isNaN(lastSeenMs) ||
+      nowMs - lastSeenMs >= sessionTouchIntervalMs ||
+      req.session.ip !== ip
+    ) {
+      // Persist routine session metadata directly via conditional UPDATE
+      // without mutating req.session in memory, so express-session never emits
+      // a late Set-Cookie header that could overwrite a concurrent rotation.
+      const nowIso = new Date(nowMs).toISOString();
+      const effectiveCreatedAt =
+        resolveSessionCreatedAt(req.session, nowMs, sessionMaxAgeMs) ?? nowIso;
+      const cappedExpireMs = cappedSessionExpireMs(req.session, nowMs);
+      await touchAccountSession(pool, {
+        sid: req.sessionID,
+        accountId: actor,
+        createdAt: effectiveCreatedAt,
+        lastSeenAt: nowIso,
+        ip,
+        userAgent:
+          sanitizeUserAgent(req.get("user-agent")) ?? req.session.userAgent,
+        expireMs: cappedExpireMs,
+      });
+    }
+
     res.locals.actor = actor;
     res.locals.authMode = "session";
+    res.locals.credentialVersion = expectedVersion;
+    res.locals.sessionVersion = expectedSessionVersion;
     next();
   });
+
   api.use(
     rateLimit({
       windowMs: 60_000,
@@ -570,6 +971,7 @@ export function application({
     }),
   );
   api.use(jsonBody);
+
   function requireSession(res: Response) {
     requireThat(res.locals.authMode === "session", 403, "session_required");
   }
@@ -589,6 +991,7 @@ export function application({
     if (role === "editor" && apiKey.scope !== "write")
       throw new Fault(403, "insufficient_scope");
   }
+
   api.post("/logout", async (req, res) => {
     requireSession(res);
     await new Promise<void>((ok, fail) =>
@@ -598,6 +1001,7 @@ export function application({
       .clearCookie(name, { secure, httpOnly: true, sameSite: "strict" })
       .json({ ok: true });
   });
+
   api.get("/me", async (req, res) => {
     const accountId = res.locals.actor;
     const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
@@ -616,7 +1020,11 @@ export function application({
     res.json({
       accountId,
       ...(apiKey
-        ? { authMode: "api_key" as const, scope: apiKey.scope }
+        ? {
+            authMode: "api_key" as const,
+            scope: apiKey.scope,
+            rootItemId: apiKey.rootItemId,
+          }
         : {
             authMode: "session" as const,
             captureAttempt: req.session.captureAttempt,
@@ -631,60 +1039,380 @@ export function application({
       guestMerge: apiKey ? false : transfers && process.env.CMS_GUEST !== "off",
     });
   });
+
+  api.post("/account/password", async (req, res) => {
+    requireSession(res);
+    const { currentPassword, newPassword, revokeApiKeys } = z
+      .strictObject({
+        currentPassword: z.string().max(1024),
+        newPassword: z.string(),
+        revokeApiKeys: z.boolean().optional(),
+      })
+      .parse(req.body);
+    const parsedNew = newPasswordSchema.safeParse(newPassword);
+    requireThat(parsedNew.success, 422, "invalid_password");
+    const guard = sessionGuardFor(req, res);
+    await verifyCurrentSessionPassword(
+      req,
+      res,
+      res.locals.actor,
+      guard,
+      currentPassword,
+    );
+    const result = await changeAccountPassword(
+      pool,
+      res.locals.actor,
+      guard.expectedCredentialVersion,
+      () => hash(parsedNew.data),
+      {
+        expectedSessionVersion: guard.expectedSessionVersion,
+        currentSessionId: guard.currentSessionId,
+        revokeApiKeys,
+        idleTimeoutMs: sessionIdleTimeoutMs,
+        maxAgeMs: sessionMaxAgeMs,
+      },
+    );
+    await rotateCurrentSession(
+      req,
+      res.locals.actor,
+      result.credentialVersion,
+      result.sessionVersion,
+      true,
+    );
+    res.json({
+      ok: true,
+      revokedSessions: result.revokedSessions,
+      revokedApiKeys: result.revokedApiKeys,
+    });
+  });
+
+  api.get("/sessions", async (req, res) => {
+    requireSession(res);
+    res.json(
+      await listAccountSessions(
+        pool,
+        res.locals.actor,
+        req.sessionID,
+        sessionIdleTimeoutMs,
+        sessionMaxAgeMs,
+      ),
+    );
+  });
+
+  api.post("/sessions/revoke-others", async (req, res) => {
+    requireSession(res);
+    const guard = sessionGuardFor(req, res);
+    const result = await revokeOtherAccountSessions(
+      pool,
+      res.locals.actor,
+      req.sessionID,
+      guard.expectedCredentialVersion,
+      sessionIdleTimeoutMs,
+      {
+        expectedSessionVersion: guard.expectedSessionVersion,
+        maxAgeMs: sessionMaxAgeMs,
+      },
+    );
+    await rotateCurrentSession(
+      req,
+      res.locals.actor,
+      result.credentialVersion,
+      result.sessionVersion,
+      false,
+    );
+    res.json({ ok: true, revokedCount: result.revokedCount });
+  });
+
+  api.delete("/sessions/:sessionKey", async (req, res) => {
+    requireSession(res);
+    const guard = sessionGuardFor(req, res);
+    const sessionKey = z
+      .string()
+      .regex(/^[0-9a-f]{16}$/)
+      .parse(req.params.sessionKey);
+    res.json({
+      ok: true,
+      ...(await revokeAccountSession(
+        pool,
+        res.locals.actor,
+        req.sessionID,
+        sessionKey,
+        sessionIdleTimeoutMs,
+        guard.expectedCredentialVersion,
+        guard.expectedSessionVersion,
+        sessionMaxAgeMs,
+      )),
+    });
+  });
+
   api.get("/api-keys", async (_req, res) => {
     requireSession(res);
     res.json(await listApiKeys(pool, res.locals.actor));
   });
+
+  api.get("/api-keys/operations/:operationId", async (req, res) => {
+    requireSession(res);
+    const operationId = uuid.parse(req.params.operationId);
+    res.json(
+      await getApiKeyOperationStatus(pool, res.locals.actor, operationId),
+    );
+  });
+
+  api.post("/api-keys/operations/:operationId", async (req, res) => {
+    requireSession(res);
+    const operationId = uuid.parse(req.params.operationId);
+    const { kind, targetKeyId } = z
+      .strictObject({
+        kind: z.enum(["create", "rotate", "revoke", "revoke_all"]),
+        targetKeyId: uuid.nullable().optional(),
+      })
+      .parse(req.body ?? {});
+    const guard = sessionGuardFor(req, res);
+    res.json(
+      await reconcileApiKeyOperation(pool, {
+        accountId: res.locals.actor,
+        operationId,
+        kind,
+        targetKeyId: targetKeyId ?? null,
+        sessionGuard: guard,
+      }),
+    );
+  });
+
   api.post("/api-keys", async (req, res) => {
     requireSession(res);
-    const { name, scope, allWorkspaces, workspaceIds, expiresInDays } = z
+    const {
+      name: keyName,
+      scope,
+      allWorkspaces,
+      workspaceIds,
+      rootItemId,
+      expiresInDays,
+      currentPassword,
+      operationId,
+    } = z
       .strictObject({
         name: z.string(),
         scope: apiKeyScopeSchema,
         allWorkspaces: z.boolean(),
         workspaceIds: z.array(uuid).max(100).optional(),
+        rootItemId: uuid.nullable().optional(),
         expiresInDays: z.number().int().min(1).max(3650).nullable().optional(),
+        currentPassword: z.string().max(1024),
+        operationId: uuid.optional(),
       })
       .parse(req.body);
-    const parsedName = apiKeyNameSchema.safeParse(name);
+    const parsedName = apiKeyNameSchema.safeParse(keyName);
     requireThat(parsedName.success, 422, "invalid_name");
-    const expiresAt = expiresInDays
-      ? new Date(Date.now() + expiresInDays * 86400000).toISOString()
-      : null;
-    const created = await createApiKey(pool, res.locals.actor, {
-      name: parsedName.data,
-      scope,
-      allWorkspaces,
-      workspaceIds,
-      expiresAt,
-    });
-    res.status(201).json(created);
+    let opClaim: { operationId: string; executionId: string } | undefined;
+    if (operationId) {
+      const started = await beginApiKeyOperation(pool, {
+        accountId: res.locals.actor,
+        operationId,
+        kind: "create",
+      });
+      if (!started.alreadyCommitted) {
+        opClaim = { operationId, executionId: started.executionId };
+      }
+    }
+    try {
+      const guard = sessionGuardFor(req, res);
+      await verifyCurrentSessionPassword(
+        req,
+        res,
+        res.locals.actor,
+        guard,
+        currentPassword,
+      );
+      const expiresAt = expiresInDays
+        ? new Date(Date.now() + expiresInDays * 86400000).toISOString()
+        : null;
+      const created = await createApiKey(
+        pool,
+        res.locals.actor,
+        {
+          name: parsedName.data,
+          scope,
+          allWorkspaces,
+          workspaceIds,
+          rootItemId: rootItemId ?? null,
+          expiresAt,
+          operation: opClaim,
+        },
+        guard,
+      );
+      res.status(201).json(created);
+    } catch (err) {
+      await abortApiKeyOperation(pool, res.locals.actor, opClaim);
+      throw err;
+    }
   });
-  api.post("/api-keys/revoke-all", async (_req, res) => {
+
+  api.post("/api-keys/revoke-all", async (req, res) => {
     requireSession(res);
-    res.json({
-      ok: true,
-      ...(await revokeAllApiKeys(pool, res.locals.actor)),
-    });
+    const { operationId } = z
+      .strictObject({ operationId: uuid.optional() })
+      .parse(req.body ?? {});
+    let opClaim: { operationId: string; executionId: string } | undefined;
+    if (operationId) {
+      const started = await beginApiKeyOperation(pool, {
+        accountId: res.locals.actor,
+        operationId,
+        kind: "revoke_all",
+      });
+      if (started.alreadyCommitted && started.kind === "revoke_all") {
+        res.json({
+          ok: true,
+          revokedCount: started.revokedCount,
+          replayed: true,
+        });
+        return;
+      }
+      if (!started.alreadyCommitted) {
+        opClaim = { operationId, executionId: started.executionId };
+      }
+    }
+    try {
+      const guard = sessionGuardFor(req, res);
+      res.json({
+        ok: true,
+        ...(await revokeAllApiKeys(pool, res.locals.actor, guard, opClaim)),
+      });
+    } catch (err) {
+      await abortApiKeyOperation(pool, res.locals.actor, opClaim);
+      throw err;
+    }
   });
+
+  api.post("/api-keys/:keyId/rotate", async (req, res) => {
+    requireSession(res);
+    const parsedKeyId = uuid.safeParse(req.params.keyId);
+    requireThat(parsedKeyId.success);
+    const targetKeyId = parsedKeyId.data;
+    const {
+      currentPassword,
+      expiresInDays,
+      expectedScope,
+      expectedAllWorkspaces,
+      expectedWorkspaceIds,
+      expectedRootItemId,
+      operationId,
+    } = z
+      .strictObject({
+        currentPassword: z.string().max(1024),
+        expiresInDays: z.number().int().min(1).max(3650).nullable().optional(),
+        expectedScope: apiKeyScopeSchema.optional(),
+        expectedAllWorkspaces: z.boolean().optional(),
+        expectedWorkspaceIds: z.array(uuid).max(100).optional(),
+        expectedRootItemId: uuid.nullable().optional(),
+        operationId: uuid.optional(),
+      })
+      .parse(req.body);
+    let opClaim: { operationId: string; executionId: string } | undefined;
+    if (operationId) {
+      const started = await beginApiKeyOperation(pool, {
+        accountId: res.locals.actor,
+        operationId,
+        kind: "rotate",
+        targetKeyId,
+      });
+      if (!started.alreadyCommitted) {
+        opClaim = { operationId, executionId: started.executionId };
+      }
+    }
+    try {
+      const guard = sessionGuardFor(req, res);
+      await verifyCurrentSessionPassword(
+        req,
+        res,
+        res.locals.actor,
+        guard,
+        currentPassword,
+      );
+      const expiresAt =
+        expiresInDays === undefined
+          ? undefined
+          : expiresInDays === null
+            ? null
+            : new Date(Date.now() + expiresInDays * 86400000).toISOString();
+      const rotated = await rotateApiKey(pool, res.locals.actor, targetKeyId, {
+        expiresAt,
+        sessionGuard: guard,
+        expectedScope,
+        expectedAllWorkspaces,
+        expectedWorkspaceIds,
+        expectedRootItemId,
+        operation: opClaim,
+      });
+      res.status(201).json(rotated);
+    } catch (err) {
+      await abortApiKeyOperation(pool, res.locals.actor, opClaim);
+      throw err;
+    }
+  });
+
   api.delete("/api-keys/:keyId", async (req, res) => {
     requireSession(res);
-    res.json({
-      ok: true,
-      ...(await revokeApiKey(pool, res.locals.actor, String(req.params.keyId))),
-    });
+    const parsedKeyId = uuid.safeParse(req.params.keyId);
+    requireThat(parsedKeyId.success);
+    const targetKeyId = parsedKeyId.data;
+    const operationId =
+      typeof req.query.operationId === "string"
+        ? uuid.parse(req.query.operationId)
+        : undefined;
+    let opClaim: { operationId: string; executionId: string } | undefined;
+    if (operationId) {
+      const started = await beginApiKeyOperation(pool, {
+        accountId: res.locals.actor,
+        operationId,
+        kind: "revoke",
+        targetKeyId,
+      });
+      if (started.alreadyCommitted && started.kind === "revoke") {
+        res.json({ ok: true, revoked: started.revoked });
+        return;
+      }
+      if (!started.alreadyCommitted) {
+        opClaim = { operationId, executionId: started.executionId };
+      }
+    }
+    try {
+      const guard = sessionGuardFor(req, res);
+      res.json({
+        ok: true,
+        ...(await revokeApiKey(
+          pool,
+          res.locals.actor,
+          targetKeyId,
+          guard,
+          opClaim,
+        )),
+      });
+    } catch (err) {
+      await abortApiKeyOperation(pool, res.locals.actor, opClaim);
+      throw err;
+    }
   });
+
   api.post("/workspaces", async (req, res) => {
     requireSession(res);
-    const { id, name } = z
+    const { id, name: wsName } = z
       .strictObject({ id: uuid, name: z.string().trim().min(1).max(100) })
       .parse(req.body);
+    const credGuard = writeCredentialGuardFor(req, res);
     res.json(
       await transaction(pool, (db) =>
-        createSpace(db, res.locals.actor, id, name),
+        withLiveWriteCredential(
+          db,
+          res.locals.actor,
+          undefined,
+          credGuard,
+          () => createSpace(db, res.locals.actor, id, wsName),
+        ),
       ),
     );
   });
+
   const W = "/workspaces/:w",
     I = W + "/items/:id";
   for (const key of ["w", "id", "member", "file", "mutation", "keyId"])
@@ -737,14 +1465,18 @@ export function application({
         ? null
         : z.strictObject({ role: z.enum(["editor", "viewer"]) }).parse(req.body)
             .role;
+    const credGuard = writeCredentialGuardFor(req, res);
+    const w = String(req.params.w);
     res.json(
       await transaction(pool, (db) =>
         membership(
           db,
           res.locals.actor,
-          String(req.params.w),
+          w,
           String(req.params.member),
           role,
+          (txDb, run) =>
+            withLiveWriteCredential(txDb, res.locals.actor, w, credGuard, run),
         ),
       ),
     );
@@ -761,6 +1493,7 @@ export function application({
     );
     next();
   });
+
   api.get(W + "/snapshot", async (req, res) => {
     const w = String(req.params.w);
     requireWorkspaceKeyAccess(res, w, "viewer");
@@ -775,14 +1508,16 @@ export function application({
           res.locals.actor,
           w,
           root,
+          apiKey?.rootItemId,
         );
         const role = apiKey
           ? effectiveKeyRole(space.role, apiKey.scope)
           : space.role;
-        const etag = `"w:${w}:r:${space.revision}:${role}${root ? ":" + root : ""}"`;
+        const scopeTag = apiKey?.rootItemId ? `:s:${apiKey.rootItemId}` : "";
+        const etag = `"w:${w}:r:${space.revision}:${role}${scopeTag}${rootItem ? ":" + rootItem.id : ""}"`;
         if (matchesIfNoneMatch(ifNoneMatch, etag))
           return { etag, notModified: true as const };
-        const data = await snapshotFor(db, space, rootItem);
+        const data = await snapshotFor(db, space, rootItem, apiKey?.rootItemId);
         return {
           etag,
           notModified: false as const,
@@ -800,46 +1535,104 @@ export function application({
     }
     res.json(result.data);
   });
-  api.get(I, async (req, res) => {
-    res.json(await read(req, res, "viewer", detail));
+
+  api.get(W + "/archived", async (req, res) => {
+    const w = String(req.params.w);
+    requireWorkspaceKeyAccess(res, w, "editor");
+    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+    res.json(
+      await transaction(
+        pool,
+        (db) => archivedSnapshot(db, res.locals.actor, w, apiKey?.rootItemId),
+        true,
+      ),
+    );
   });
+
+  api.get(I, async (req, res) => {
+    const { includeArchived } = z
+      .strictObject({
+        includeArchived: z.enum(["true", "false", "1", "0"]).optional(),
+      })
+      .parse(req.query);
+    const wantArchived = includeArchived === "true" || includeArchived === "1";
+    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+    res.json(
+      await read(req, res, wantArchived ? "editor" : "viewer", (db, w, id) =>
+        wantArchived
+          ? detail(db, w, id, {
+              rootItemId: apiKey?.rootItemId,
+              includeArchived: true,
+            })
+          : detail(db, w, id, { rootItemId: apiKey?.rootItemId }),
+      ),
+    );
+  });
+
   api.get(I + "/history", async (req, res) => {
     const { beforeVersion } = z
       .strictObject({ beforeVersion: version.optional() })
       .parse(req.query);
+    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
     res.json(
       await read(req, res, "editor", (db, w, id) =>
-        history(db, w, id, beforeVersion ?? null),
+        history(
+          db,
+          w,
+          id,
+          beforeVersion ?? null,
+          undefined,
+          apiKey?.rootItemId,
+        ),
       ),
     );
   });
+
   api.get(I + "/history/:version", async (req, res) => {
+    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
     res.json(
       await read(req, res, "editor", (db, w, id) =>
-        history(db, w, id, null, version.parse(req.params.version)),
+        history(
+          db,
+          w,
+          id,
+          null,
+          version.parse(req.params.version),
+          apiKey?.rootItemId,
+        ),
       ),
     );
   });
+
   api.get(W + "/receipts/:mutation", async (req, res) => {
-    const result = await read(
-      req,
-      res,
-      "editor",
-      async (db, w) =>
-        (
-          await db.query(
-            "SELECT result FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=$3",
-            [w, res.locals.actor, req.params.mutation],
-          )
-        ).rows[0]?.result,
-    );
+    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+    const result = await read(req, res, "editor", async (db, w) => {
+      const saved = (
+        await db.query(
+          "SELECT result FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=$3",
+          [w, res.locals.actor, req.params.mutation],
+        )
+      ).rows[0]?.result as (Ack | BatchAck) | undefined;
+      if (!saved) return undefined;
+      await assertReceiptInSubtree(
+        db,
+        w,
+        saved,
+        apiKey?.rootItemId,
+        "unavailable",
+      );
+      return saved;
+    });
     requireThat(result);
     res.json(result);
   });
+
   api.post(W + "/commands", async (req, res) => {
     const w = String(req.params.w);
     requireWorkspaceKeyAccess(res, w, "editor");
     const command = commandSchema.parse(req.body);
+    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+    const credGuard = writeCredentialGuardFor(req, res);
     res.locals.mutation = command.mutationId;
     res.json(
       await mutate(
@@ -848,10 +1641,56 @@ export function application({
         w,
         command,
         undefined,
-        res.locals.apiKey?.id,
+        apiKey?.id,
+        apiKey?.rootItemId,
+        credGuard,
       ),
     );
   });
+
+  api.post(W + "/commands/batch", async (req, res) => {
+    const w = String(req.params.w);
+    requireWorkspaceKeyAccess(res, w, "editor");
+    const parsedBatch = batchCommandSchema.safeParse(req.body);
+    if (!parsedBatch.success) {
+      const dupIssue = parsedBatch.error.issues.find(
+        (i) => i.message === "duplicate_mutation",
+      );
+      const issue = dupIssue ?? parsedBatch.error.issues[0];
+      const code = dupIssue ? "duplicate_mutation" : "invalid_request";
+      const rawCommands = Array.isArray(req.body?.commands)
+        ? (req.body.commands as unknown[])
+        : undefined;
+      const commandIndex =
+        issue?.path[0] === "commands" && typeof issue.path[1] === "number"
+          ? issue.path[1]
+          : undefined;
+      const rawCmd =
+        commandIndex !== undefined && rawCommands
+          ? rawCommands[commandIndex]
+          : undefined;
+      const rawMut =
+        rawCmd && typeof rawCmd === "object" && "mutationId" in rawCmd
+          ? uuid.safeParse((rawCmd as { mutationId?: unknown }).mutationId)
+          : undefined;
+      throw new Fault(422, code, {
+        ...(commandIndex !== undefined ? { commandIndex } : {}),
+        ...(rawMut?.success ? { mutationId: rawMut.data } : {}),
+      });
+    }
+    const batch = parsedBatch.data;
+    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+    const credGuard = writeCredentialGuardFor(req, res);
+    res.locals.mutation = batch.batchId;
+    res.json(
+      await mutateBatch(pool, res.locals.actor, w, batch, {
+        apiKeyId: apiKey?.id,
+        rootItemId: apiKey?.rootItemId,
+        credentialGuard: credGuard,
+      }),
+    );
+  });
+
   const upload = multer({
     dest: tmpdir(),
     limits: { fileSize: limit, files: 1, fields: 3, fieldSize: 200, parts: 5 },
@@ -860,7 +1699,10 @@ export function application({
   api.post(
     I + "/attachments",
     async (req, res, next) => {
-      await read(req, res, "editor", async () => {});
+      const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+      await read(req, res, "editor", async (db, w) => {
+        if (apiKey?.rootItemId) await active(db, w, apiKey.rootItemId);
+      });
       next();
     },
     upload.single("file"),
@@ -878,6 +1720,7 @@ export function application({
         res.locals.mutation = mutationId;
         const itemId = String(req.params.id);
         const w = String(req.params.w);
+        const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
         requireThat(
           (baseVersion === "0") === (parentId !== undefined),
           422,
@@ -885,15 +1728,36 @@ export function application({
         );
         const prior = await read(req, res, "editor", async (db) => {
           const row = (
-            await db.query(
+            await db.query<{ result: Ack }>(
               "SELECT result FROM mutation_receipts WHERE workspace_id=$1 AND actor_id=$2 AND mutation_id=$3",
               [w, res.locals.actor, mutationId],
             )
           ).rows[0];
-          if (!row && baseVersion !== "0") await active(db, w, itemId);
-          if (!row && parentId && parentId !== "root")
-            await active(db, w, parentId);
-          return row;
+          if (row) {
+            await assertReceiptInSubtree(
+              db,
+              w,
+              row.result,
+              apiKey?.rootItemId,
+              "forbid",
+            );
+            return row;
+          }
+          if (apiKey?.rootItemId) {
+            if (baseVersion === "0") {
+              requireThat(
+                parentId !== undefined && parentId !== "root",
+                403,
+                "insufficient_scope",
+              );
+              await assertInSubtree(db, w, parentId, apiKey.rootItemId, false);
+            } else {
+              await assertInSubtree(db, w, itemId, apiKey.rootItemId, false);
+            }
+          }
+          if (baseVersion !== "0") await active(db, w, itemId);
+          if (parentId && parentId !== "root") await active(db, w, parentId);
+          return undefined;
         });
         const data = await inspect(file);
         const command: Upload = {
@@ -910,13 +1774,16 @@ export function application({
         };
         // A receipt never goes away. The duplicate doesn't need another transfer.
         const key = prior ? undefined : await storage.put(file.path, file.size);
+        const credGuard = writeCredentialGuardFor(req, res);
         const result = await mutate(
           pool,
           res.locals.actor,
           w,
           command,
           key,
-          res.locals.apiKey?.id,
+          apiKey?.id,
+          apiKey?.rootItemId,
+          credGuard,
         );
         // A concurrent winning upload can have a different key. Leave ambiguous failures for the sweeper.
         if (
@@ -934,9 +1801,11 @@ export function application({
       }
     },
   );
+
   api.get(I + "/attachments/:file", async (req, res) => {
+    const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
     const f = (await read(req, res, "viewer", (db, w, id) =>
-      fileForDownload(db, w, id, String(req.params.file)),
+      fileForDownload(db, w, id, String(req.params.file), apiKey?.rootItemId),
     )) as Awaited<ReturnType<typeof fileForDownload>>;
     const stream = await storage.get(f.object_key);
     res.attachment(f.original_name).set({
@@ -946,6 +1815,7 @@ export function application({
     });
     await pipeline(stream, res);
   });
+
   if (transfers) {
     const wake = transferWorker(pool, storage, limit);
     app.locals.transferWorker = wake;
@@ -957,8 +1827,8 @@ export function application({
       requireSession(res);
       next();
     });
-    routes(api, pool, storage, wake);
-    guestRoutes(api, pool, storage, limit, wake);
+    routes(api, pool, storage, wake, writeCredentialGuardFor);
+    guestRoutes(api, pool, storage, limit, wake, writeCredentialGuardFor);
   }
   app.use("/api", () => {
     throw new Fault(404, "unavailable");
@@ -972,7 +1842,14 @@ export function application({
     let e: Fault;
     if (err instanceof Fault) e = err;
     else if (err instanceof InvalidTransfer) e = new Fault(422, err.reason);
-    else if (err instanceof z.ZodError || err.type === "entity.parse.failed")
+    else if (err instanceof z.ZodError)
+      e = new Fault(
+        422,
+        err.issues.some((i) => i.message === "duplicate_mutation")
+          ? "duplicate_mutation"
+          : "invalid_request",
+      );
+    else if (err.type === "entity.parse.failed")
       e = new Fault(422, "invalid_request");
     else if (err instanceof multer.MulterError || err.status === 413)
       e = new Fault(413, "too_large");

@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { access, Fault, requireThat, type DB } from "./db.ts";
+import {
+  assertLiveWriteCredential,
+  type WriteCredentialGuard,
+} from "./api-keys.ts";
 import { uuid, version } from "./model.ts";
 import { snapshot } from "./read.ts";
 import { planTransfer } from "./import.ts";
@@ -57,9 +61,10 @@ export async function beginGuest(
   key: JobKey,
   bytes: Buffer,
   fileLimit: number,
+  credentialGuard?: WriteCredentialGuard,
 ) {
   const digest = hash(bytes);
-  if (!(await canRegister(db, key, "import", digest))) return;
+  if (!(await canRegister(db, key, "import", digest, credentialGuard))) return;
   let value: unknown;
   try {
     value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -152,8 +157,16 @@ export async function guestProgress(
 }
 // Record an early cancel even when registration is still in flight. Registration
 // takes the same actor lock, so it can only observe the closed job on a retry.
-export async function cancelGuest(db: DB, key: JobKey, digest: string) {
-  await db.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [key.actor]);
+export async function cancelGuest(
+  db: DB,
+  key: JobKey,
+  digest: string,
+  credentialGuard?: WriteCredentialGuard,
+) {
+  await db.query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE", [
+    key.actor,
+  ]);
+  await assertLiveWriteCredential(db, key.actor, undefined, credentialGuard);
   await db.query(
     `INSERT INTO transfer_jobs(actor,id,kind,status,guest,request,digest,request_hash)
     VALUES($1,$2,'import','closed',true,'{}',$3,$3) ON CONFLICT DO NOTHING`,
