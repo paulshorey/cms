@@ -1473,7 +1473,7 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
   await dialog
     .getByText(/Showing locally updated credentials—click Reload keys/i)
     .waitFor();
-  await dialog.getByText("Active keys (1)").waitFor();
+  await dialog.getByText("Locally updated keys (1)").waitFor();
   assert.equal(await dialog.getByText("No active API keys.").count(), 0);
   await dialog.getByText(`${firstPrefix}…`).waitFor();
   await p.unroute("**/api/v1/api-keys");
@@ -1506,7 +1506,7 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
     .inputValue();
   assert.notEqual(rotatedSuccessToken, firstCreatedToken);
   const replacementPrefix = rotatedSuccessToken.slice(0, 15);
-  await dialog.getByText("Active keys (1)").waitFor();
+  await dialog.getByText("Locally updated keys (1)").waitFor();
   await dialog.getByText("Revoked or expired keys (1)").waitFor();
   assert.equal(
     await dialog
@@ -1611,7 +1611,7 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
   await dialog
     .getByText(/API key revoked, but the full key list couldn’t be reloaded/i)
     .waitFor();
-  await dialog.getByText("Active keys (2)").waitFor();
+  await dialog.getByText("Locally updated keys (2)").waitFor();
   assert.equal(await dialog.getByText(/Copy this API key now/).count(), 0);
   await p.unroute("**/api/v1/api-keys");
 
@@ -2358,12 +2358,13 @@ test("failed rotation on an archived subtree root preserves the displayed plaint
     liveToken,
     "plaintext banner must remain preserved when post-rejection refresh fails",
   );
-  await dialog.getByText("Active keys (1)").waitFor();
+  await dialog.getByText("Last known keys (1)").waitFor();
 
   await p.unroute("**/api/v1/api-keys");
   await dialog
     .getByRole("button", { name: "Reload keys", exact: true })
     .click();
+  await dialog.getByText("Active keys (1)").waitFor();
   assert.equal(
     await dialog.getByLabel("API key for Live Subtree Key").inputValue(),
     liveToken,
@@ -7932,15 +7933,29 @@ test("confirmed authentication loss forgets offline user/last identity immediate
     .waitFor();
 
   // Step 5: User retries Revoke all API keys (replaying original operationId!) AND post-retry GET /api-keys fails (503)!
-  pPaul.once("dialog", (d) => void d.accept());
+  let retryDialogPrompt = "";
+  pPaul.once("dialog", (d) => {
+    retryDialogPrompt = d.message();
+    void d.accept();
+  });
   await keyDialogA
     .getByRole("button", { name: "Revoke all API keys", exact: true })
     .click();
-  await keyDialogA
-    .getByText(
-      /All active API keys were revoked, but the key list couldn’t be reloaded/i,
-    )
-    .waitFor();
+  assert.match(
+    retryDialogPrompt,
+    /Retry the previous revoke-all request.*may still be active/i,
+  );
+  const replayAlertText = await keyDialogA
+    .locator('[role="alert"]')
+    .textContent();
+  assert.match(
+    replayAlertText ?? "",
+    /The previous revoke-all request completed\. Newer API keys may still be active\. Reload keys to verify the current list\./,
+  );
+  assert.doesNotMatch(
+    replayAlertText ?? "",
+    /All active API keys were revoked/i,
+  );
 
   // Step 6a: Newer Key 2 is STILL live and usable on the server!
   const meWithNewerKey = await fetch(`${origin}/api/v1/me`, {
@@ -7959,7 +7974,8 @@ test("confirmed authentication loss forgets offline user/last identity immediate
     0,
   );
 
-  // Step 7: Subsequent Reload keys recovers the authoritative inventory showing Key 2 active and Key 1 revoked!
+  // Step 7: Subsequent Reload keys recovers the authoritative inventory showing Key 2 active and Key 1 revoked,
+  // and a fresh Revoke all API keys operation revokes Key 2 and rejects its token!
   await pPaul.unrouteAll({ behavior: "ignoreErrors" });
   await keyDialogA
     .getByRole("button", { name: "Reload keys", exact: true })
@@ -7974,4 +7990,203 @@ test("confirmed authentication loss forgets offline user/last identity immediate
   const revokedRowsText = await keyDialogA.locator("details").textContent();
   assert.match(revokedRowsText ?? "", /Pre-Revoke-All Key 1/);
   assert.doesNotMatch(revokedRowsText ?? "", /Post-Revoke-All Newer Key 2/);
+
+  let freshRevokeAllPrompt = "";
+  pPaul.once("dialog", (d) => {
+    freshRevokeAllPrompt = d.message();
+    void d.accept();
+  });
+  await keyDialogA
+    .getByRole("button", { name: "Revoke all API keys", exact: true })
+    .click();
+  assert.match(
+    freshRevokeAllPrompt,
+    /Revoke all active API keys for this account/i,
+  );
+  await keyDialogA.getByText("Active keys (0)").waitFor();
+  await keyDialogA.getByText("No active API keys.").waitFor();
+  await keyDialogA.getByText("Revoked or expired keys (2)").waitFor();
+  const rejectedAfterFreshRevokeAll = await fetch(`${origin}/api/v1/me`, {
+    headers: { Authorization: `Bearer ${newerPeerToken}` },
+  });
+  assert.equal(rejectedAfterFreshRevokeAll.status, 401);
+
+  // --- PART 3 (Round 29 Finding 2): Retained inventory across failed manual reload or failed post-revocation reload
+  // NEVER claims "Active keys (0)" or "No active API keys.", labels Last known keys vs Locally updated keys accurately,
+  // and recovers + revokes surviving peer credentials! ---
+  // 3a. Empty verified inventory -> Peer creates Key 3 -> Browser A manual Reload keys fails (503) ->
+  // shows "Last known keys" + unverified body, NEVER "Active keys (0)" or "No active API keys."!
+  pPeer.once("dialog", (d) => void d.accept());
+  await keyDialogPeer
+    .getByRole("button", { name: "Done", exact: true })
+    .click();
+  await keyDialogPeer
+    .getByLabel("Key name")
+    .fill("Peer Key During Empty Reload Failure");
+  await keyDialogPeer.getByLabel("Current password").fill(password);
+  await keyDialogPeer
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  const peerKey3Token = await keyDialogPeer
+    .getByLabel("API key for Peer Key During Empty Reload Failure")
+    .inputValue();
+
+  let failManualEmptyReload = true;
+  await pPaul.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "GET" && failManualEmptyReload) {
+      failManualEmptyReload = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await keyDialogA
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await keyDialogA
+    .getByText(/Couldn’t load API keys\. Check your connection/i)
+    .waitFor();
+  await keyDialogA
+    .getByRole("heading", { name: "Last known keys", exact: true })
+    .waitFor();
+  await keyDialogA
+    .getByText(
+      /Couldn’t verify current API keys with the server—showing last known credentials/i,
+    )
+    .waitFor();
+  await keyDialogA
+    .getByText(/Active API keys couldn’t be verified\. Use Reload keys/i)
+    .waitFor();
+  assert.equal(await keyDialogA.getByText("No active API keys.").count(), 0);
+  assert.equal(await keyDialogA.getByText("Active keys (0)").count(), 0);
+  assert.equal(
+    await keyDialogA.getByText(/Showing locally updated credentials/i).count(),
+    0,
+  );
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${peerKey3Token}` },
+      })
+    ).status,
+    200,
+  );
+
+  // Follow with successful Reload keys -> Peer Key 3 appears under Active keys (1), then revoke it!
+  await pPaul.unrouteAll({ behavior: "ignoreErrors" });
+  await keyDialogA
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await keyDialogA.getByText("Active keys (1)").waitFor();
+  const rowKey3 = keyDialogA
+    .locator(".key-row")
+    .filter({ hasText: "Peer Key During Empty Reload Failure" });
+  pPaul.once("dialog", (d) => void d.accept());
+  await rowKey3.getByRole("button", { name: "Revoke", exact: true }).click();
+  await keyDialogA.getByText("Active keys (0)").waitFor();
+  await keyDialogA.getByText("No active API keys.").waitFor();
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${peerKey3Token}` },
+      })
+    ).status,
+    401,
+  );
+
+  // 3b. Browser A has 1 locally known key -> Peer creates Key 4 -> Browser A revokes its last locally known key and post-revocation reload fails (503) ->
+  // shows "Locally updated keys" + unverified body, NEVER "Active keys (0)" or "No active API keys."!
+  await keyDialogA.getByLabel("Key name").fill("Last Local Known Key");
+  await keyDialogA.getByLabel("Current password").fill(password);
+  await keyDialogA
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  await keyDialogA.getByLabel("API key for Last Local Known Key").waitFor();
+  pPaul.once("dialog", (d) => void d.accept());
+  await keyDialogA.getByRole("button", { name: "Done", exact: true }).click();
+  await keyDialogA.getByText("Active keys (1)").waitFor();
+
+  pPeer.once("dialog", (d) => void d.accept());
+  await keyDialogPeer
+    .getByRole("button", { name: "Done", exact: true })
+    .click();
+  await keyDialogPeer
+    .getByLabel("Key name")
+    .fill("Surviving Peer Key After Single Revoke");
+  await keyDialogPeer.getByLabel("Current password").fill(password);
+  await keyDialogPeer
+    .getByRole("button", { name: "Create API key", exact: true })
+    .click();
+  const peerKey4Token = await keyDialogPeer
+    .getByLabel("API key for Surviving Peer Key After Single Revoke")
+    .inputValue();
+
+  let failPostSingleRevokeReload = true;
+  await pPaul.route("**/api/v1/api-keys", async (route) => {
+    if (route.request().method() === "GET" && failPostSingleRevokeReload) {
+      failPostSingleRevokeReload = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unavailable" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  pPaul.once("dialog", (d) => void d.accept());
+  await keyDialogA
+    .locator(".key-row")
+    .filter({ hasText: "Last Local Known Key" })
+    .getByRole("button", { name: "Revoke", exact: true })
+    .click();
+  await keyDialogA
+    .getByText(/API key revoked, but the full key list couldn’t be reloaded/i)
+    .waitFor();
+  await keyDialogA
+    .getByRole("heading", { name: "Locally updated keys", exact: true })
+    .waitFor();
+  await keyDialogA
+    .getByText(/Showing locally updated credentials—click Reload keys/i)
+    .waitFor();
+  await keyDialogA
+    .getByText(/Active API keys couldn’t be verified\. Use Reload keys/i)
+    .waitFor();
+  assert.equal(await keyDialogA.getByText("No active API keys.").count(), 0);
+  assert.equal(await keyDialogA.getByText("Active keys (0)").count(), 0);
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${peerKey4Token}` },
+      })
+    ).status,
+    200,
+  );
+
+  // Follow with successful Reload keys -> Surviving Peer Key 4 appears under Active keys (1), then revoke it!
+  await pPaul.unrouteAll({ behavior: "ignoreErrors" });
+  await keyDialogA
+    .getByRole("button", { name: "Reload keys", exact: true })
+    .click();
+  await keyDialogA.getByText("Active keys (1)").waitFor();
+  pPaul.once("dialog", (d) => void d.accept());
+  await keyDialogA
+    .locator(".key-row")
+    .filter({ hasText: "Surviving Peer Key After Single Revoke" })
+    .getByRole("button", { name: "Revoke", exact: true })
+    .click();
+  await keyDialogA.getByText("Active keys (0)").waitFor();
+  await keyDialogA.getByText("No active API keys.").waitFor();
+  assert.equal(
+    (
+      await fetch(`${origin}/api/v1/me`, {
+        headers: { Authorization: `Bearer ${peerKey4Token}` },
+      })
+    ).status,
+    401,
+  );
 });

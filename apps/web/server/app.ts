@@ -1261,7 +1261,11 @@ export function application({
         kind: "revoke_all",
       });
       if (started.alreadyCommitted && started.kind === "revoke_all") {
-        res.json({ ok: true, revokedCount: started.revokedCount });
+        res.json({
+          ok: true,
+          revokedCount: started.revokedCount,
+          replayed: true,
+        });
         return;
       }
       if (!started.alreadyCommitted) {

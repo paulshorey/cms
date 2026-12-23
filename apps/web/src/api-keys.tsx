@@ -226,6 +226,7 @@ export function ApiKeysModal({
   const [copyError, setCopyError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [reloading, setReloading] = useState(false);
+  const [locallyMutatedKeys, setLocallyMutatedKeys] = useState(false);
   const [sessionLost, setSessionLost] = useState(false);
   const [accountChanged, setAccountChanged] = useState(false);
   const [error, setError] = useState("");
@@ -341,7 +342,15 @@ export function ApiKeysModal({
     return confirm(message);
   }
 
+  function applyLocalKeyUpdate(
+    updater: (prev: ApiKeySummary[] | undefined) => ApiKeySummary[] | undefined,
+  ) {
+    setLocallyMutatedKeys(true);
+    keyList.setItems(updater);
+  }
+
   function markKeysUnverified() {
+    setLocallyMutatedKeys(false);
     keyList.markUnverified();
     setRotatingId(undefined);
     setRotatePassword("");
@@ -506,6 +515,7 @@ export function ApiKeysModal({
     if (!mountedRef.current || !ticket.succeed(loaded)) {
       return "stale";
     }
+    setLocallyMutatedKeys(false);
     setSessionLost(false);
     setAccountChanged(false);
 
@@ -617,6 +627,7 @@ export function ApiKeysModal({
     authLostRef.current = false;
     prevWorkspacesRef.current = me.workspaces;
     setPendingScopeReview(false);
+    setLocallyMutatedKeys(false);
     setSessionLost(false);
     setAccountChanged(false);
     setRecoveryNotice("");
@@ -961,7 +972,7 @@ export function ApiKeysModal({
         setConfirmFullOnSubtreeError(false);
         setPendingScopeReview(false);
       }
-      keyList.setItems((prev) => [
+      applyLocalKeyUpdate((prev) => [
         result.key,
         ...(prev ?? []).filter((k) => k.id !== result.key.id),
       ]);
@@ -1110,7 +1121,7 @@ export function ApiKeysModal({
       setCopyError(false);
       setRotatingId(undefined);
       const nowIso = new Date().toISOString();
-      keyList.setItems((prev) => [
+      applyLocalKeyUpdate((prev) => [
         result.key,
         ...(prev ?? [])
           .filter((k) => k.id !== result.key.id)
@@ -1192,7 +1203,7 @@ export function ApiKeysModal({
             clearUnresolvedOpIfMatches(operationId);
           }
           const nowIso = new Date().toISOString();
-          keyList.setItems((prev) =>
+          applyLocalKeyUpdate((prev) =>
             prev?.map((k) =>
               k.id === key.id && !k.revokedAt ? { ...k, revokedAt: nowIso } : k,
             ),
@@ -1289,7 +1300,7 @@ export function ApiKeysModal({
         setRotatePassword("");
       }
       const nowIso = new Date().toISOString();
-      keyList.setItems((prev) =>
+      applyLocalKeyUpdate((prev) =>
         prev?.map((k) =>
           k.id === key.id && !k.revokedAt ? { ...k, revokedAt: nowIso } : k,
         ),
@@ -1379,15 +1390,12 @@ export function ApiKeysModal({
       );
       return;
     }
-    if (
-      busy ||
-      !confirm(
-        "Revoke all active API keys for this account? Every agent and backend script using them will immediately lose access.",
-      )
-    )
-      return;
-    const authGen = authGenRef.current;
     const wasRetryingUnresolved = Boolean(existingOp);
+    const confirmPrompt = wasRetryingUnresolved
+      ? "Retry the previous revoke-all request to confirm its outcome? Any API keys created after that request committed may still be active until you reload and revoke them."
+      : "Revoke all active API keys for this account? Every agent and backend script using them will immediately lose access.";
+    if (busy || !confirm(confirmPrompt)) return;
+    const authGen = authGenRef.current;
     const operationId = existingOp?.operationId ?? crypto.randomUUID();
     const opMeta: UnresolvedKeyOperation = {
       operationId,
@@ -1402,13 +1410,20 @@ export function ApiKeysModal({
     setBusy(true);
     setError("");
     try {
-      await request("/api-keys/revoke-all", me.accountId, { operationId });
+      const result = await request<{
+        ok: true;
+        revokedCount: number;
+        replayed?: boolean;
+      }>("/api-keys/revoke-all", me.accountId, { operationId });
+      const replayedReceipt = Boolean(result.replayed) || wasRetryingUnresolved;
       clearUnresolvedOpIfMatches(operationId);
       if (authGen !== authGenRef.current || authLostRef.current) {
         clearCreatedBanner();
         markKeysUnverified();
         setError(
-          "All active API keys were revoked, but your session ended or changed accounts before the key list could be reloaded. Sign back in to confirm.",
+          replayedReceipt
+            ? "The previous revoke-all request completed, but your session ended or changed accounts before the current key list could be verified. Newer API keys may still be active—sign back in to confirm."
+            : "All active API keys were revoked, but your session ended or changed accounts before the key list could be reloaded. Sign back in to confirm.",
         );
         return;
       }
@@ -1422,16 +1437,25 @@ export function ApiKeysModal({
       const refreshOutcome = await refresh(false);
       if (refreshOutcome === "auth_failed") {
         setError(
-          "All active API keys were revoked, but your session ended or changed accounts before the key list could be reloaded. Sign back in to confirm.",
+          replayedReceipt
+            ? "The previous revoke-all request completed, but your session ended or changed accounts before the current key list could be verified. Newer API keys may still be active—sign back in to confirm."
+            : "All active API keys were revoked, but your session ended or changed accounts before the key list could be reloaded. Sign back in to confirm.",
         );
       } else if (refreshOutcome !== "ok") {
         markKeysUnverified();
         setError(
-          "All active API keys were revoked, but the key list couldn’t be reloaded. Click Reload keys once your connection returns to confirm.",
+          replayedReceipt
+            ? "The previous revoke-all request completed. Newer API keys may still be active. Reload keys to verify the current list."
+            : "All active API keys were revoked, but the key list couldn’t be reloaded. Click Reload keys once your connection returns to confirm.",
         );
-      } else if (wasRetryingUnresolved) {
+      } else if (replayedReceipt) {
+        const remainingActive = (keyList.getItems() ?? []).filter(
+          isKeyActive,
+        ).length;
         setRecoveryNotice(
-          "The previous revoke-all request completed on the server. Review Active keys below to confirm whether any newer credentials remain active.",
+          remainingActive > 0
+            ? `The previous revoke-all request completed, and ${remainingActive} newer API key${remainingActive === 1 ? " remains" : "s remain"} active below. Click Revoke all API keys again to revoke current credentials.`
+            : "The previous revoke-all request completed on the server and no active API keys remain.",
         );
       }
     } catch (e) {
@@ -1932,7 +1956,15 @@ export function ApiKeysModal({
       )}
 
       <div className="line">
-        <h2>Active keys{!authLost && keys ? ` (${activeKeys.length})` : ""}</h2>
+        <h2>
+          {!authLost && keys !== undefined
+            ? keysState === "error"
+              ? locallyMutatedKeys
+                ? `Locally updated keys${activeKeys.length > 0 ? ` (${activeKeys.length})` : ""}`
+                : `Last known keys${activeKeys.length > 0 ? ` (${activeKeys.length})` : ""}`
+              : `Active keys (${activeKeys.length})`
+            : "Active keys"}
+        </h2>
         {!authLost && (
           <button
             type="button"
@@ -1942,21 +1974,23 @@ export function ApiKeysModal({
             Reload keys
           </button>
         )}
-        {!authLost && activeKeys.length > 0 && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void revokeAll()}
-          >
-            Revoke all API keys
-          </button>
-        )}
+        {!authLost &&
+          (activeKeys.length > 0 || unresolvedOp?.kind === "revoke_all") && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void revokeAll()}
+            >
+              Revoke all API keys
+            </button>
+          )}
       </div>
 
       {!authLost && keys !== undefined && keysState === "error" && (
         <p className="note">
-          Showing locally updated credentials—click Reload keys to verify the
-          full list from the server.
+          {locallyMutatedKeys
+            ? "Showing locally updated credentials—click Reload keys to verify the full list from the server."
+            : "Couldn’t verify current API keys with the server—showing last known credentials until Reload keys succeeds."}
         </p>
       )}
 
@@ -1979,7 +2013,14 @@ export function ApiKeysModal({
           <p>Loading API keys…</p>
         )
       ) : activeKeys.length === 0 ? (
-        <p>No active API keys.</p>
+        keysState === "error" ? (
+          <p>
+            Active API keys couldn’t be verified. Use Reload keys to check
+            current credentials.
+          </p>
+        ) : (
+          <p>No active API keys.</p>
+        )
       ) : (
         activeKeys.map((key) => (
           <div key={key.id} className="transfer-block key-row">

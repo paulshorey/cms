@@ -92,6 +92,7 @@ export function useVerifiedList<T>() {
   return {
     items,
     state,
+    getItems: () => itemsRef.current,
     setItems,
     invalidateRefreshes,
     markUnverified,
