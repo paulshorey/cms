@@ -1,8 +1,6 @@
 # HTTP API v1
 
-> **Using this API as an AI agent or backend script?** Start with the **[API Quickstart](api-quickstart.md)** for base URLs, copy-paste `curl` recipes, and content conventions—or open `/docs` (`/docs/api`) on any running Outline server for interactive snippets and a downloadable `SKILL.md`.
->
-> This API is designed to be used directly by AI agents and automated scripts (such as a website backend). On this machine, you can use `CMS_API_KEY` from `~/.secrets.sh` (available in your shell), which grants read and write access to the account with username `qwer`.
+> **Using this API as an AI agent or backend script?** Start with the **[API Quickstart](api-quickstart.md)** for base URLs, copy-paste `curl` recipes, and content conventions—or open `/docs` (`/docs/api`) on any running Outline server for interactive snippets and a downloadable `SKILL.md`. Authenticate automated clients with a scoped Bearer token (e.g., `CMS_API_KEY`) against your deployment URL (`CMS_API_URL`).
 
 ---
 

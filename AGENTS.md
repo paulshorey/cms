@@ -2,13 +2,14 @@
 
 Choose the track that matches your task.
 
-## Track 1: Reading or editing CMS content via API
+## Track 1: Reading or editing CMS content (API or browser QA)
 
-If you are reading, organizing, or writing CMS notes rather than changing code:
+If you are reading, organizing, or writing CMS notes—or troubleshooting the UI as a user—rather than changing code:
 
-1. Read **[API Quickstart](docs/api-quickstart.md)** for base URLs, safe `~/.secrets.sh` loading for `CMS_API_KEY` (read/write access to account `qwer`), copy-paste `curl` recipes, and response shapes. A live browser reference with a copyable `SKILL.md` is also served at `/docs`.
-2. Skip dependency installs, builds, migrations, and Playwright tests.
-3. Follow the content conventions:
+1. Read **[API Quickstart](docs/api-quickstart.md)** for base URLs, Bearer auth (`$CMS_API_URL` and `$CMS_API_KEY`), copy-paste `curl` recipes, and response shapes. A live browser reference with a copyable `SKILL.md` is also served at `/docs`.
+2. For browser UI testing against a shared test account, use `$CMS_TEST_USERNAME` and `$CMS_TEST_PASSWORD` (at `$CMS_TEST_URL`, falling back to `$CMS_API_URL`) rather than hardcoding credentials. On local dev machines that store env vars in `~/.secrets.sh`, load them under `bash --noprofile --norc` and never print API keys or production secrets.
+3. Skip dependency installs, builds, migrations, and Playwright tests.
+4. Follow the content conventions:
    - **No separate folders or categories:** Every item can hold content and have children, so parent items act as folders, categories, and sections.
    - **First line = label:** There is no separate `title` field; the first non-blank line of `body` (up to 90 characters) becomes the outline label.
    - **Plain text, not Markdown:** The editor and Preview render `body` as plain text (`white-space: pre-wrap`).

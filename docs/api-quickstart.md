@@ -1,11 +1,9 @@
 # API Quickstart for AI Agents & Scripts
 
-Outline's HTTP API v1 is designed to be used directly by AI agents and automated scripts (such as website backends).
+Outline's HTTP API v1 is designed to be used directly by AI agents and automated scripts (such as website backends). Configure `CMS_API_URL` and a scoped Bearer token in `CMS_API_KEY` to get started.
 
 - **Full specification:** [HTTP API v1 Reference](api.md) (all endpoints, exact schemas, error codes, and browser-session routes).
 - **Interactive web docs & copyable `SKILL.md`:** Open `/docs` (or `/docs/api`) on any running Outline server for cURL / TypeScript / Python snippets and a pre-filled AI agent skill.
-
-> **Local agent shortcut:** On this machine, `CMS_API_KEY` in `~/.secrets.sh` grants read and write access to the account with username `qwer`.
 
 ---
 
@@ -30,11 +28,11 @@ Do **not** send browser cookies or `X-CMS: 1` with a Bearer token—any request 
 
 ### Loading `CMS_API_KEY` safely in a shell
 
-Start a clean Bash session (`bash --noprofile --norc`, since zsh can echo re-declared values) and keep your `curl` commands in that same session so `CMS_API_KEY`, `BASE`, and `WORKSPACE_ID` stay in scope. Never print the token:
+Export `CMS_API_URL` and `CMS_API_KEY` in a clean Bash session (`bash --noprofile --norc`, since zsh can echo re-declared values when sourcing a secrets file) and keep your `curl` commands in that same session so `CMS_API_KEY`, `BASE`, and `WORKSPACE_ID` stay in scope. Never print the token:
 
 ```sh
 bash --noprofile --norc
-source ~/.secrets.sh
+# Source your local env/secrets file here if CMS_API_KEY is not already exported
 BASE="${CMS_API_URL:-http://127.0.0.1:5300}"
 curl -sS -H "Authorization: Bearer $CMS_API_KEY" "$BASE/api/v1/me"
 ```
@@ -76,7 +74,7 @@ Example response:
   "authMode": "api_key",
   "scope": "write",
   "rootItemId": null,
-  "username": "qwer",
+  "username": "demo",
   "workspaces": [
     {
       "id": "00000000-0000-4000-8000-000000000010",
