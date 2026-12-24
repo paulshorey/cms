@@ -8,6 +8,8 @@ Run `pnpm verify` after installing Chromium (`pnpm --filter @cms/web exec playwr
 
 ## Core Workspace, Sync & Offline (`T01–T20`)
 
+Suites: [domain.test.ts](../apps/web/tests/domain.test.ts), [browser.test.ts](../apps/web/tests/browser.test.ts), [tree-views.test.ts](../apps/web/tests/tree-views.test.ts), [restore.test.ts](../apps/web/tests/restore.test.ts), [model.test.ts](../lib/core/src/model.test.ts).
+
 | Scenario  | Verified behavior                                                                                                                                                                                                                                       |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `T01`     | Rejects blank creation; verifies nested text, scalar/task fields, `0`, deadlines, completion, attachments, and last-content protection                                                                                                                  |
@@ -25,7 +27,7 @@ Run `pnpm verify` after installing Chromium (`pnpm --filter @cms/web exec playwr
 | `T15`     | Approving a move still requires independent review of queued text conflicts                                                                                                                                                                             |
 | `T16`     | Typing during upload with dropped post-commit response replays the receipt once and keeps newer text                                                                                                                                                    |
 | `T17`     | Chromium checks indentation through depth 13 in outline and search, archive visibility, reciprocal links, `0`, due dates, file metadata, offline preview reload, and new-tab editing                                                                    |
-| `T18`     | Delayed parent save overlapping multi-generation edits, shortcuts, branch focus, and offline replay verified against an independent session                                                                                                             |
+| `T18`     | Delayed parent save overlapping multi-generation edits, shortcuts, branch focus, and offline replay verified against an independent session (Preview leaves queued work for the editor)                                                                 |
 | `T19`     | Choosing server version retains pending edits to identically named children; conflicts found in Preview keep the editor open and flag the conflict                                                                                                      |
 | `T20`     | Viewer downgrade detected in Preview preserves pending drafts offline; revoked workspaces stay hidden until access returns and edits are explicitly resumed                                                                                             |
 
@@ -41,7 +43,7 @@ Run `pnpm verify` after installing Chromium (`pnpm --filter @cms/web exec playwr
 Suites: [archive.test.ts](../apps/web/tests/archive.test.ts), [transfers.test.ts](../apps/web/tests/transfers.test.ts), [transfer-ui.test.ts](../apps/web/tests/transfer-ui.test.ts).
 
 - **Round trips:** Branch restored under its own descendant; workspace restored into another account; duplicate filenames, exact bytes, attachment order, reciprocal links, link-only items, exact decimals/dates, inherited archive state, empty workspaces, and import history.
-- **Validation & failure modes:** Rejects multi-workspace/account ZIPs, unsupported versions/fields, oversize archives, unsafe/duplicate paths, symlinks, checksum mismatches, cycles, and broken graph endpoints. Exercises revocation, audience/destination changes, duplicate commits, deliberate second copies, stale previews, expiry, cancellation, staging failures, corruption, and stale workers.
+- **Validation & failure modes:** Rejects multi-workspace/account ZIPs, unsupported versions/fields, oversize archives, unsafe/duplicate paths, symlinks, checksum mismatches, cycles, and broken graph endpoints. Exercises revocation, audience/destination changes, duplicate commits, deliberate second copies, stale previews, expiry, cancellation, staging failures, corruption, stale workers, and non-ZIP device-shaped sources.
 - **Browser UI:** Workspace selector, item-fixed context, ZIP download, script-free offline `index.html` with local images, nested restore, dropped commit receipt recovery, 390 px mobile layout, and cancelling another copy.
 - **Local scale observation:** 5,000 items, 100 levels, 10,000 links, and one 32 KB file took ~1.4 s export, ~1.5 s validate/plan, and ~0.4 s commit.
 
@@ -57,14 +59,15 @@ Suites: [guest-api.test.ts](../apps/web/tests/guest-api.test.ts), [guest-ui.test
 
 ---
 
-## Nested Sorting & Movement (`T21–T27`)
+## Nested Sorting, Multi-Select & Movement (`T21–T30`)
 
-Suite: [sorting.test.ts](../apps/web/tests/sorting.test.ts).
+Suites: [sorting.test.ts](../apps/web/tests/sorting.test.ts), [tree-bulk.test.ts](../apps/web/tests/tree-bulk.test.ts).
 
 - `T21–T22`: Edge drops, midpoints, same-millisecond ties, reverse order, duplicate receipts, stale anchors, exhausted precision, stale policies, cycle checks, viewer rejection, inheritance, branch moves, and atomic override resets (rejecting omitted overrides and preserving archived overrides).
-- `T23–T24`: Desktop drag nesting, keyboard moves, offline sorting/replay, competing workspace sort + descendant edits, guest ZIP, and sign-in merge.
+- `T23–T24`: Desktop drag nesting, keyboard moves, offline sorting/replay, competing workspace sort + descendant edits, guest ZIP, and sign-in merge (`GUEST_BROWSER=firefox|webkit` for extra engines).
 - `T25–T26`: Migration `004` upgrade on populated pre-004 schema; 390 px touch emulation typing smoothly across name-sorted reordering.
 - `T27`: Racing two insertions in one gap and 40 successive narrow placements without rewriting neighbors; verified hidden manual order survives restore into another account.
+- `T28–T30`: Pure multi-move and grouping planners across `manual`, `manual-desc`, and automatic sort modes (non-contiguous reorders, parent+descendant normalization, cycle rejection, empty-text validation), plus Chromium desktop and 390 px mobile flows: checkbox and `Shift+click` range selection, dragging multiple branches into a parent/sibling/root, keyboard multi-move, **Group into new item…**, **Move children into new item…** (from Text tree **…** and Item view), atomic `POST W/commands/batch` single-revision sync, offline reload + replay, batch conflict recovery without losing later drafts, and Temporary/guest persistence.
 - **Local scale observation:** On 5,000 items / 100 levels / 10,000 links in Chromium, sign-in to ready took 1.1 s, drag-to-sync 647 ms, and descending name sort 736 ms.
 
 ---
@@ -79,9 +82,9 @@ Suites: [auth.test.ts](../apps/web/tests/auth.test.ts), [auth-ui.test.ts](../app
 
 ---
 
-## API Keys, Security Hardening & Agent Parity
+## API Keys, Interactive Docs, Security Hardening & Agent Parity
 
-Suites: [api-keys.test.ts](../apps/web/tests/api-keys.test.ts), [api-keys-ui.test.ts](../apps/web/tests/api-keys-ui.test.ts), [security-parity.test.ts](../apps/web/tests/security-parity.test.ts), [write-revalidation.test.ts](../apps/web/tests/write-revalidation.test.ts), [browser.test.ts](../apps/web/tests/browser.test.ts).
+Suites: [api-keys.test.ts](../apps/web/tests/api-keys.test.ts), [api-keys-ui.test.ts](../apps/web/tests/api-keys-ui.test.ts), [api-docs-ui.test.ts](../apps/web/tests/api-docs-ui.test.ts), [security-parity.test.ts](../apps/web/tests/security-parity.test.ts), [write-revalidation.test.ts](../apps/web/tests/write-revalidation.test.ts), [auth-ui.test.ts](../apps/web/tests/auth-ui.test.ts), [browser.test.ts](../apps/web/tests/browser.test.ts).
 
 ### Auth, sessions & throttling
 
@@ -90,11 +93,13 @@ Suites: [api-keys.test.ts](../apps/web/tests/api-keys.test.ts), [api-keys-ui.tes
 - 390 px **Account & security** modal: independent `/sessions` loading, **Last known sessions** fallback, unified `401`/`wrong_account` lockdown (clearing typed passwords, forgetting offline identity, stopping Sync, preserving isolated IndexedDB drafts), and coordinated session rotation keeping queued offline writes exact-once.
 - Interrupted password-reset recovery in `sessionStorage` without storing passwords/codes, preserving `revokeApiKeys` choices across pre-commit retries and ambiguity notices across post-commit reloads.
 
-### API key lifecycle & browser reconciliation
+### API key lifecycle, interactive docs & browser reconciliation
 
 - `cms_k1_...` and subtree `cms_s1_...` tokens, SHA-256 storage, allowlist and `read`/`write` guards, session-only admin guards, strict non-fallback when `Authorization` is sent with cookies, live role intersection, soft-revocation preserving revision attribution, 25-active-key cap, `revoke-all`, throttled `last_used_at` / `last_used_ip`, and invalid-Bearer throttling.
 - Password step-up confirmation, `FOR SHARE` membership/ancestor locking alongside unrelated workspace writes, account-level `FOR NO KEY UPDATE` serialization, execution-leased `operationId` tracking (5-min `pending` lease, 24-hour `committed`/`cancelled` retention, `POST /api-keys/operations/:operationId` tombstoning, replayed `revoke-all` receipts), expired-key rotation/TTL renewal, `inaccessibleWorkspaces` counts, and `409 scope_changed` / `409 scope_unavailable` rollbacks.
+- Account & API-key admin transaction guards: `withVerifiedAccount` (`accounts` `FOR NO KEY UPDATE` + `session` `FOR SHARE` + `SET CONSTRAINTS ALL IMMEDIATE` + pre-commit `clock_timestamp()` check), atomic `DELETE ... RETURNING` checks in `changeAccountPassword` and `revokeOtherAccountSessions`, and pre/post-delete session checks in `revokeAccountSession`.
 - 390 px **API keys** modal: per-workspace subtree preservation, draft-generation guards against stale `201` responses and live `/me` scope changes, ancestor-path disambiguation, fail-closed subtree discovery, one-time token copy confirmation across all dismiss/switch paths, generation-ordered inventory reconciliation (`Last known keys` / `Locally updated keys` labeling), and `$CMS_API_KEY` curl usage snippet.
+- 390 px **Interactive `/docs` & `/docs/api` page** (`api-docs-ui.test.ts`): public access without sign-in, dynamic live origin display, zero horizontal overflow on mobile, cURL/TypeScript/Python tab switching, collapsed-by-default AI Agent Skill Markdown copy/expand/collapse, and navigation links from `/login`, workspace header **API docs**, and the **API keys** modal.
 
 ### Subtree isolation, atomic batches & transactional revalidation
 

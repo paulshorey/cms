@@ -5,7 +5,7 @@ Open the site root while signed out to start typing immediately in a focused bla
 ## How Temporary works
 
 - Each browser profile gets one local **Temporary** workspace supporting nesting, **Text tree**, **Preview**, links, moving branches, sorting, tasks, dates, numbers, files (paste an image or click **Upload**), archive, and undo.
-- The persistent top banner tracks saved items (at all depths, including archived branches) and attached files. Blank placeholders don't count; a file-only item counts as 1 item and 1 file.
+- The persistent top banner tracks saved items (at all depths, including archived branches) and attached files. Blank placeholders don't count; a file-only item counts as 1 item and 1 file, and the same file attached twice counts twice.
 - **Local backups:** Click **Download backup** for the whole temporary workspace, or **Backup** on an item for a single branch (works offline once **Available offline** appears). Exports use the same unencrypted [ZIP format](backups.md); restoring a ZIP requires signing in.
 - **Discard:** Use the **Temporary** menu to clear all saved guest data after reviewing counts and optionally downloading a backup.
 - **Data durability warning:** Clearing site data, losing the browser profile, or closing private browsing erases temporary work. Anyone with access to the same browser profile can read it—use a trusted device. If a local save fails, keep the tab open, copy unsaved text, free space, and click **Retry save** (or **Revert unsaved changes** to return to the last saved state).
@@ -26,6 +26,7 @@ Open the site root while signed out to start typing immediately in a focused bla
    - **Discard anonymous content:** Permanently clears only the reviewed local copy on this device after confirmation.
 3. Click **Confirm merge** after checking the account, destination path, audience (shared workspaces require explicit consent), and counts.
    - Everything copies with fresh IDs and files in one transaction with no extra wrapper folder. Manual lists append roots in source order; automatic lists apply destination sorting.
+   - A cancelled or rejected merge leaves temporary content intact.
    - Check the result via **View imported items** or **Backup & restore → Recent activity**.
 
 ## Interrupted merges, multiple sets & account isolation

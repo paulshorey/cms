@@ -1,8 +1,11 @@
 # API Quickstart for AI Agents & Scripts
 
-This API is meant to be used directly by AI agents and automated scripts (such as a website backend). You can authenticate with `CMS_API_KEY` from `~/.secrets.sh`, which grants read and write access to the account with username `qwer`.
+Outline's HTTP API v1 is designed to be used directly by AI agents and automated scripts (such as website backends).
 
-For the full endpoint matrix, error codes, and browser-session routes, see the [HTTP API v1 Reference](api.md).
+- **Full specification:** [HTTP API v1 Reference](api.md) (all endpoints, exact schemas, error codes, and browser-session routes).
+- **Interactive web docs & copyable `SKILL.md`:** Open `/docs` (or `/docs/api`) on any running Outline server for cURL / TypeScript / Python snippets and a pre-filled AI agent skill.
+
+> **Local agent shortcut:** On this machine, `CMS_API_KEY` in `~/.secrets.sh` grants read and write access to the account with username `qwer`.
 
 ---
 
@@ -43,19 +46,20 @@ If `GET /api/v1/me` returns `401 {"code":"invalid_token"}`, you are likely targe
 
 ## 2. Content Conventions
 
-Understanding these five rules prevents almost every formatting or API mistake:
+Following these six rules prevents almost every formatting or API error:
 
-1. **First line = title (label):** Items do not have a separate `title` field. The UI derives an item's sidebar label from the **first non-blank line of `body` (up to 90 characters)**, falling back to the first filename or `"Untitled"`. Keep line 1 short and descriptive.
-2. **Plain text, not Markdown:** The built-in `Preview` and editor display `body` as plain text with preserved line breaks (`white-space: pre-wrap`). Use clean plain-text headings and dashes (`-`) rather than heavy raw Markdown (`###`, `**bold**`).
-3. **Every item needs qualifying content:** A `create` or edit fails with `422 content_required` unless the item keeps at least one of: non-empty `body`, a scalar/task field (`numberValue` including `"0"`, `dateValue`, `taskStatus`, `dueOn`), an outgoing/unresolved link, or an active attachment. Children, backlinks, and sort policies do **not** count.
-4. **Numbers, versions, and dates are strings:** Send `baseVersion` as `"0"` (not `0`), revisions and decimals as strings (`"12.50"`), calendar dates as `"YYYY-MM-DD"`, and timestamps as ISO UTC.
-5. **Sort order inherits from ancestors:** Check `rootSort` on the snapshot. If a workspace uses `manual-desc`, newly created children display newest-first unless you set `childSort: "manual"` on the parent container via `setSort`.
+1. **No separate folders or categories:** Every item can hold normal content and have children, so parent items serve as folders, categories, and sections.
+2. **First line = label:** Items have no separate `title` field. The outline sidebar uses the **first non-blank line of `body` (up to 90 characters)**, falling back to the first filename or `"Untitled"`. Keep line 1 short and descriptive.
+3. **Plain text, not Markdown:** The built-in editor and `Preview` render `body` as plain text with preserved line breaks (`white-space: pre-wrap`). Use clean plain-text headings and `-` bullets rather than heavy Markdown (`###`, `**bold**`).
+4. **Every item needs qualifying content:** A `create` or edit fails with `422 content_required` unless the item keeps at least one of: non-empty `body`, a scalar/task field (`numberValue` including `"0"`, `dateValue`, `taskStatus`, `dueOn`), an outgoing/unresolved link, or an active attachment. Children, backlinks, and sort policies do **not** count.
+5. **Versions and numbers are strings:** Send `baseVersion` as `"0"` (not `0`), revisions, sort keys/dates, byte sizes, and exact decimals as strings (`"12.50"`), calendar dates as `"YYYY-MM-DD"`, and timestamps as ISO UTC.
+6. **Sort order inherits from ancestors:** Check `rootSort` on the snapshot. If a workspace uses `manual-desc`, newly created children appear newest-first unless you set `childSort: "manual"` on the parent container via `setSort`.
 
 ---
 
 ## 3. Common Workflows (Copy-Paste Recipes)
 
-In the examples below, `W` means `/api/v1/workspaces/$WORKSPACE_ID` and every request includes `-H "Authorization: Bearer $CMS_API_KEY"`.
+In the examples below, set `BASE` to your server URL and `WORKSPACE_ID` to a workspace UUID from Step 1. (In API prose, `W` is shorthand for `/api/v1/workspaces/{workspaceId}`.)
 
 ### Step 1: Discover account, scope, and workspace IDs
 
@@ -67,14 +71,14 @@ Example response:
 
 ```json
 {
-  "accountId": "021d43fd-7d2b-4272-ba22-7101cf244a1e",
+  "accountId": "00000000-0000-4000-8000-000000000001",
   "authMode": "api_key",
   "scope": "write",
   "rootItemId": null,
   "username": "qwer",
   "workspaces": [
     {
-      "id": "0eec366c-4591-464d-82f0-f4512e04f4d1",
+      "id": "00000000-0000-4000-8000-000000000010",
       "name": "Personal",
       "revision": "22",
       "rootSort": "manual-desc",
@@ -87,31 +91,33 @@ Example response:
 }
 ```
 
-- If `rootItemId` is non-null, your key (`cms_s1_...`) is restricted to that item and its descendants.
+- If `rootItemId` is non-null, your key (`cms_s1_...`) is pinned to that item and its descendants. You cannot create root siblings (`parentId: null`)—pass `rootItemId` (or a descendant) as `parentId` instead.
 
 ### Step 2: Read existing content (full workspace or subtree)
 
 ```sh
 # Full active workspace (preorder tree, already sorted)
-curl -sS -H "Authorization: Bearer $CMS_API_KEY" "$BASE/api/v1/workspaces/$W/snapshot"
+curl -sS -D headers.txt -H "Authorization: Bearer $CMS_API_KEY" \
+  "$BASE/api/v1/workspaces/$WORKSPACE_ID/snapshot"
 
 # Single branch only (active root + descendants, filtered links)
-curl -sS -H "Authorization: Bearer $CMS_API_KEY" "$BASE/api/v1/workspaces/$W/snapshot?root=$ITEM_ID"
+curl -sS -H "Authorization: Bearer $CMS_API_KEY" \
+  "$BASE/api/v1/workspaces/$WORKSPACE_ID/snapshot?root=$ITEM_ID"
 
-# Conditional check — returns 304 Not Modified when unchanged
+# Conditional check using the ETag returned above — returns 304 Not Modified when unchanged
 curl -sS -i -H "Authorization: Bearer $CMS_API_KEY" \
-  -H 'If-None-Match: "w:...:r:22:editor"' \
-  "$BASE/api/v1/workspaces/$W/snapshot"
+  -H 'If-None-Match: "<etag-from-headers.txt>"' \
+  "$BASE/api/v1/workspaces/$WORKSPACE_ID/snapshot"
 ```
 
 Key fields on each item in `snapshot.items`:
 
 ```json
 {
-  "id": "68c690c5-0dfd-4944-bed8-8ddf2a710140",
+  "id": "00000000-0000-4000-8000-000000000101",
   "parentId": null,
   "version": "2",
-  "body": "engineering research",
+  "body": "Project Notes",
   "childSort": "manual",
   "archived": false,
   "numberValue": null,
@@ -128,15 +134,16 @@ Key fields on each item in `snapshot.items`:
 Read one item with its outgoing link IDs, backlinks, and attachments:
 
 ```sh
-curl -sS -H "Authorization: Bearer $CMS_API_KEY" "$BASE/api/v1/workspaces/$W/items/$ITEM_ID"
+curl -sS -H "Authorization: Bearer $CMS_API_KEY" \
+  "$BASE/api/v1/workspaces/$WORKSPACE_ID/items/$ITEM_ID"
 ```
 
 ### Step 3: Create one item (`POST W/commands`)
 
-Generate two fresh UUIDv4 values locally (`mutationId` and `itemId`), and pass `baseVersion: "0"`:
+Generate two fresh UUIDv4 values locally (`mutationId` and `itemId`), and pass `baseVersion: "0"`. Use `parentId: null` for a workspace root (or a parent UUID; subtree `cms_s1_...` keys must use `rootItemId` or a descendant):
 
 ```sh
-curl -sS -X POST "$BASE/api/v1/workspaces/$W/commands" \
+curl -sS -X POST "$BASE/api/v1/workspaces/$WORKSPACE_ID/commands" \
   -H "Authorization: Bearer $CMS_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -154,7 +161,7 @@ curl -sS -X POST "$BASE/api/v1/workspaces/$W/commands" \
 
 ### Step 4: Create a hierarchy atomically (`POST W/commands/batch`)
 
-Use `/commands/batch` (1–250 commands, max 2 MiB JSON) whenever creating a parent and its children. Earlier commands in the array are immediately visible to later commands, and the entire batch commits or rolls back as one transaction (incrementing workspace revision at most once).
+Use `/commands/batch` (1–250 commands, max 2 MiB JSON) whenever creating a parent and its children. Earlier commands in the array are immediately visible to later commands, and the entire batch commits or rolls back as one transaction (advancing workspace revision at most once).
 
 ```json
 {
@@ -167,7 +174,7 @@ Use `/commands/batch` (1–250 commands, max 2 MiB JSON) whenever creating a par
       "baseVersion": "0",
       "data": {
         "parentId": null,
-        "body": "engineering research",
+        "body": "Project Notes",
         "dateValue": "2026-12-22"
       }
     },
@@ -185,7 +192,7 @@ Use `/commands/batch` (1–250 commands, max 2 MiB JSON) whenever creating a par
       "baseVersion": "0",
       "data": {
         "parentId": "10000000-0000-4000-8000-000000000001",
-        "body": "Obsidian — Local-first Markdown vault\n\nPlain Markdown files on disk with backlinks and plugins.",
+        "body": "Q1 Roadmap\n\nKey milestones and deliverables.",
         "dateValue": "2026-12-22"
       }
     },
@@ -196,7 +203,7 @@ Use `/commands/batch` (1–250 commands, max 2 MiB JSON) whenever creating a par
       "baseVersion": "0",
       "data": {
         "parentId": "10000000-0000-4000-8000-000000000001",
-        "body": "Logseq — Open-source local-first outliner\n\nDaily journals and block-level links.",
+        "body": "Launch Checklist\n\nPre-release checks linked to the Q1 Roadmap.",
         "dateValue": "2026-12-22",
         "targetId": "10000000-0000-4000-8000-000000000002"
       }
@@ -208,12 +215,12 @@ Use `/commands/batch` (1–250 commands, max 2 MiB JSON) whenever creating a par
 Notes:
 
 - Every command needs a unique `mutationId`, and none may equal `batchId`.
-- Notice how `setSort` references `baseVersion: "1"` (the version produced by the preceding `create` in the same batch), and `targetId` on `create` adds an outgoing link inline without a separate `setLink` command.
+- Notice how `setSort` uses `baseVersion: "1"` (the version produced by the preceding `create` in the same batch), and `targetId` on `create` adds an outgoing link inline without a separate `setLink` command.
 - On timeout or dropped connection, retry with the **exact same `batchId` and payload**—the server replays the stored receipt without duplicating items.
 
 ### Step 5: Update, move, link, or archive existing items
 
-Fetch the item's current `version` first, then send it as `baseVersion`:
+Fetch the item's current `version` first, then send it as `baseVersion` (see [Commands](api.md#commands) for all 11 operations, including `setSort`, `setRootSort`, `resolveLink`, `restoreText`, and `removeAttachment`):
 
 | Goal                    | `op`            | `data`                                                                                                       |
 | ----------------------- | --------------- | ------------------------------------------------------------------------------------------------------------ |
@@ -223,27 +230,54 @@ Fetch the item's current `version` first, then send it as `baseVersion`:
 | Add or remove link      | `"setLink"`     | `{ "targetId": "<uuid>", "present": true }`                                                                  |
 | Archive or restore      | `"setArchived"` | `{ "archived": true }` (or `false` to unarchive)                                                             |
 
-### Step 6: Inspect archived items, history, and receipts
+### Step 6: Upload attachments (`POST W/items/{id}/attachments`)
+
+Supported formats: JPEG, PNG, GIF, WebP, AVIF, PDF, and UTF-8 TXT, Markdown, or CSV (default 25 MiB limit):
+
+```sh
+# File-first item creation (baseVersion=0 requires parentId=root or a parent UUID; subtree keys require a parent UUID)
+curl -sS -X POST "$BASE/api/v1/workspaces/$WORKSPACE_ID/items/$NEW_ITEM_ID/attachments" \
+  -H "Authorization: Bearer $CMS_API_KEY" \
+  -F "file=@./diagram.png" \
+  -F "mutationId=$MUTATION_UUID" \
+  -F "baseVersion=0" \
+  -F "parentId=root"
+
+# Attach to an existing item (omit parentId; pass current item.version)
+curl -sS -X POST "$BASE/api/v1/workspaces/$WORKSPACE_ID/items/$ITEM_ID/attachments" \
+  -H "Authorization: Bearer $CMS_API_KEY" \
+  -F "file=@./report.pdf" \
+  -F "mutationId=$MUTATION_UUID" \
+  -F "baseVersion=1"
+```
+
+### Step 7: Inspect archived items, history, and receipts
 
 ```sh
 # Discover archived branches (write keys only; check canUnarchive: true)
-curl -sS -H "Authorization: Bearer $CMS_API_KEY" "$BASE/api/v1/workspaces/$W/archived"
+curl -sS -H "Authorization: Bearer $CMS_API_KEY" \
+  "$BASE/api/v1/workspaces/$WORKSPACE_ID/archived"
 
 # View revision history (shows apiKeyName when edited by a key)
-curl -sS -H "Authorization: Bearer $CMS_API_KEY" "$BASE/api/v1/workspaces/$W/items/$ITEM_ID/history"
+curl -sS -H "Authorization: Bearer $CMS_API_KEY" \
+  "$BASE/api/v1/workspaces/$WORKSPACE_ID/items/$ITEM_ID/history"
 
 # Re-fetch a single command or batch receipt
-curl -sS -H "Authorization: Bearer $CMS_API_KEY" "$BASE/api/v1/workspaces/$W/receipts/$MUTATION_OR_BATCH_ID"
+curl -sS -H "Authorization: Bearer $CMS_API_KEY" \
+  "$BASE/api/v1/workspaces/$WORKSPACE_ID/receipts/$MUTATION_OR_BATCH_ID"
 ```
 
 ---
 
 ## 4. Common Pitfalls
 
-| Symptom                  | Cause                                                                                                                  | Fix                                                                                                                        |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `401 invalid_token`      | Key was minted in a different environment, expired, or revoked                                                         | Verify the target base URL (e.g., `:5300` vs `:4380` vs Railway)                                                           |
-| `422 invalid_request`    | Extra unknown key (`z.strictObject`), non-string `baseVersion` (`0` instead of `"0"`), or malformed UUID               | Match the exact schema fields in [API Reference](api.md#commands) and quote all version/number strings                     |
-| `409 stale_version`      | Another edit bumped the item's `version`                                                                               | Read `current` from the `409` body (or refetch the item), reconcile, and send a new `mutationId` against the new `version` |
-| `403 session_required`   | Route is browser-only (`/api-keys`, `/sessions`, `/account`, `/workspaces` create, `/members`, `/transfers`, `/guest`) | API keys only access `/me` and workspace content routes                                                                    |
-| Children appear reversed | Workspace `rootSort` is `manual-desc`                                                                                  | Send `setSort` with `{ "mode": "manual" }` on container items                                                              |
+| Symptom                  | Cause                                                                                                                  | Fix                                                                                                                                                                  |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `401 invalid_token`      | Key was minted in a different environment, expired, or revoked                                                         | Verify the target base URL (e.g., `:5300` vs `:4380` vs Railway)                                                                                                     |
+| `403 insufficient_scope` | `read` key tried a write/history/archive route, or a `cms_s1_...` subtree key crossed its boundary (`parentId: null`)  | Use a `write` key and keep `parentId` inside `rootItemId`                                                                                                            |
+| `403 session_required`   | Route is browser-only (`/api-keys`, `/sessions`, `/account`, `/workspaces` create, `/members`, `/transfers`, `/guest`) | API keys only access `/me` and workspace content routes                                                                                                              |
+| `409 stale_version`      | Another edit bumped the item's `version`                                                                               | Reconcile against `current` in the `409` body (when present; omitted for rolled-back batch creates or hidden items) and send a new `mutationId` with the new version |
+| `422 invalid_request`    | Extra unknown key (`z.strictObject`), non-string `baseVersion` (`0` instead of `"0"`), or malformed UUID               | Match the exact schema fields in [API Reference](api.md#commands) and quote all version/number strings                                                               |
+| `422 content_required`   | Item has no text, scalar/task field, outgoing link, or active attachment                                               | Include at least one qualifying value (children, backlinks, and sort modes do not qualify)                                                                           |
+| `429 rate_limited`       | Exceeded 300 reads/min or 60 writes/min per key (1 batch = 1 write)                                                    | Honor the `Retry-After` header and batch related writes                                                                                                              |
+| Children appear reversed | Workspace `rootSort` is `manual-desc`                                                                                  | Send `setSort` with `{ "mode": "manual" }` on container items                                                                                                        |

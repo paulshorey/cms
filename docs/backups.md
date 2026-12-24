@@ -43,14 +43,14 @@ Outgoing links whose target was excluded from the ZIP appear as **Outside this b
 ## Sorting preservation
 
 - Numbered directories and `index.html` reflect visible sibling order. The manifest records `rootSort`, and item `extensions` store hidden manual `sortDate` values and explicit `childSort` overrides. Earlier v1 ZIPs without sort extensions still import using sibling order; unknown extensions are rejected.
-- Existing destinations keep their current sort settings. If an imported root previously inherited a different mode, its copy receives an explicit override to preserve its child order. Hidden manual positions inside a branch survive switching sort modes and back.
+- Existing destinations keep their current sort settings (a restore that creates its destination through the API uses the backup's workspace default). If an imported root previously inherited a different mode, its copy receives an explicit override to preserve its child order. Manual positions of imported roots can adjust to append them to an existing list; hidden manual positions inside a branch survive switching sort modes and back.
 - Original creation and modification times used for sorting carry over separately from database audit timestamps until the copy is edited locally.
 
 ## Recovery & limits
 
-- **Interrupted sessions:** Close the dialog freely and return via **Backup & restore → Recent activity** to monitor progress, download a ready ZIP, cancel a job, or view receipts. Reloading after a dropped response reopens the saved job—check its status before re-uploading.
+- **Interrupted sessions:** Close the dialog freely and return via **Backup & restore → Recent activity** to monitor progress, download a ready ZIP, cancel a job, or view receipts. Reloading after a dropped response reopens the saved job—check its status before re-uploading. A changed destination, membership, or pending operation requires another preview.
 - **Expiry & rejection:** Prepared data expires after **2 hours** (unclaimed files are cleaned up automatically). A rejected ZIP makes no workspace changes. Keep your local ZIP until the restore is verified.
-- **What is excluded:** Unsent browser drafts, removed attachments, prior revision history, account profiles, and workspace grants. Operators still need coordinated [database and bucket backups](operations.md#storage-backup--restore-runbook).
+- **What is excluded:** Unsent browser drafts, removed attachments, prior revision history, account profiles, and workspace grants. Operators still need coordinated [database and bucket backups](operations.md#storage-backup-and-restore).
 
 | Limit                         | Maximum per ZIP                                   |
 | ----------------------------- | ------------------------------------------------- |

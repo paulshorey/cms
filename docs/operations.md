@@ -11,7 +11,7 @@ The [CMS Railway project](https://railway.com/project/4aca05eb-4793-4607-b6d1-fb
 
 ### Build, migrations & Railway IaC
 
-- **Deploy lifecycle:** Railway builds from the repo root using Railpack (`@cms/web`). Pre-deploy runs `pnpm db:migrate` (takes an advisory transaction lock, checks applied checksums, and runs new SQL in order). At boot, `pnpm start` verifies every shipped migration exists in `schema_migrations` with a matching checksum (ignoring newer migrations left by a rollback) and exits non-zero if required migrations are missing.
+- **Deploy lifecycle:** Railway builds from the repo root using Railpack (`@cms/web`). Pre-deploy runs `pnpm db:migrate` (takes an advisory transaction lock, checks applied checksums, and runs new SQL in order). At boot, `pnpm start` verifies every shipped migration exists in `schema_migrations` with a matching checksum (ignoring newer migrations left by a rollback) and exits non-zero if required migrations are missing. If startup fails, inspect build, migration, and runtime logs for that deployment ID.
 - **Infrastructure as code:** `.railway/railway.ts` owns the project graph. Use Railway CLI `5.77.2` and the pinned SDK:
   1. Export `RAILWAY_PROJECT_ID` and the target `RAILWAY_ENVIRONMENT_ID` with a verified workspace profile.
   2. Run `pnpm railway:plan` and inspect the full diff.
@@ -23,7 +23,7 @@ The [CMS Railway project](https://railway.com/project/4aca05eb-4793-4607-b6d1-fb
 
 ---
 
-## Credentials, Accounts & Proxy Security
+## Credentials, Accounts, and Proxy Security
 
 ### Secrets & read-only DB inspection
 
@@ -53,7 +53,7 @@ Express uses `TRUST_PROXY_HOPS` to resolve real client IPs for rate limiting, lo
 
 ### Sessions, throttling & password recovery
 
-- **Browser session lifetime:** 14-day idle timeout and non-renewable 30-day absolute lifetime (`createdAt`, refreshed only on password-confirmed rotation). Pre-007 sessions reconstruct `createdAt` from `cookie.expires` on first post-upgrade request.
+- **Browser session lifetime:** 14-day idle timeout and non-renewable 30-day absolute lifetime (`createdAt`, refreshed only on password-confirmed rotation). Pre-007 sessions reconstruct `createdAt` from `cookie.expires` on first post-upgrade request, immediately rejecting sessions past their original 30-day deadline.
 - **Session revocation:** `POST /api/v1/sessions/revoke-others` advances `accounts.session_version` (not `credential_version`), so signing out other browsers does not invalidate a pending SMS password-reset code. Rotating `SESSION_SECRET` invalidates all browser cookies.
 - **Rate limits:**
   - Shared in PostgreSQL (`login_attempts`, 15-min window) for `/login`, invite codes, and step-up password checks: **5** failures per account+IP, **20** per account, **25** per IP.
@@ -68,14 +68,14 @@ Express uses `TRUST_PROXY_HOPS` to resolve real client IPs for rate limiting, lo
 
 ## Devices and Offline Recovery
 
-- **Client storage:** The service worker caches only the versioned app shell (never private API responses). Snapshots and queued edits live in IndexedDB. Only one writer tab per account and workspace edits at a time; closing the writer releases the lock. Browser storage can be evicted even with persistence requested; file bytes and old history require the server.
+- **Client storage:** The service worker caches only the versioned app shell (never private API responses). Snapshots and queued edits live in IndexedDB. Only one writer tab per account and workspace edits at a time; closing the writer releases the lock. Browser storage can be evicted even with persistence requested; file bytes and old history require the server. Anyone with access to the browser profile can inspect local storage.
 - **Shell updates:** Click **Update now** in the top banner (or close and reopen all tabs) to activate a waiting service worker.
-- **Sync & conflicts:** Retries reuse frozen `mutationId` and `baseVersion`. Sync runs on open, focus, reconnect, and manual refresh. Interrupted uploads check receipts first, then prompt for the original file if needed. On conflict, compare **Mine** vs **Current** and pick one or edit a combined copy. Never clear site data to troubleshoot unsynced edits—copy text first.
-- **Sign-out & revocation:** Sign out online from a trusted device (export or cancel any unsent commands first; exports are sensitive and manual-only). Session expiry pauses replay until the same account signs back in. Revocation or viewer downgrade quarantines local drafts until editor access returns (sign-out allows explicit removal of quarantined drafts).
+- **Sync & conflicts:** Retries reuse frozen `mutationId` and `baseVersion`. Sync runs on open, focus, reconnect, and manual refresh. Interrupted uploads check receipts first, then prompt for the original file if needed. On conflict, compare **Mine** vs **Current** and pick one or edit a combined copy. A quota error leaves the draft in memory for copying. Never clear site data to troubleshoot unsynced edits—copy text first.
+- **Sign-out & revocation:** Sign out online from a trusted device (export or cancel any unsent commands first; exports are sensitive and manual-only). Session expiry pauses replay until the same account signs back in. Revocation or viewer downgrade quarantines local drafts until editor access returns (sign-out allows explicit removal of quarantined drafts); a disconnected browser can still read its last cached copy until it learns of the revocation.
 
 ---
 
-## Storage, Backup & Restore Runbook
+## Storage, Backup, and Restore
 
 ### Periodic file cleanup
 
@@ -83,17 +83,20 @@ Run `pnpm files:cleanup` in the target environment periodically (no automated cr
 
 ### Coordinated operator backup & restore
 
+Keep daily Railway volume backups alongside a separate encrypted off-site copy:
+
 1. **Backup database:** Pause writes and cleanup, confirm environment/volume/bucket, and use a `0700` private directory. Run inside an authorized private-network job with matching PostgreSQL tools:
    ```sh
    pg_dump --format=custom --exclude-table-data=public.session --file=db.dump
    ```
-2. **Backup objects:** With matching S3 env vars, sync `cms/` objects, record counts and a SHA-256 manifest, and encrypt dump + objects + manifest together before resuming writes (note: server backups exclude unsynced browser drafts):
+2. **Backup objects:** With matching S3 env vars, sync `cms/` objects, record counts and a SHA-256 manifest, and encrypt dump + objects + manifest together before resuming writes (server backups exclude unsynced browser drafts):
    ```sh
    aws --endpoint-url "$ENDPOINT" s3 sync "s3://$BUCKET/cms/" objects/cms/ --only-show-errors
    ```
-3. **Rehearse restore (isolated target only):** Verify the manifest, restore into an empty disposable database and separate bucket with fresh `SESSION_SECRET` (never point a drill at live storage; invalidate sessions if restoring a full volume):
+3. **Rehearse restore (isolated target only):** Verify the manifest, restore into an empty disposable database and a separate private bucket with fresh `SESSION_SECRET` (never point a drill at live storage; invalidate restored sessions if restoring a full volume):
    ```sh
    pg_restore --exit-on-error --no-owner --dbname "$PGDATABASE" db.dump
+   aws --endpoint-url "$ENDPOINT" s3 sync objects/cms/ "s3://$NEW_BUCKET/cms/" --only-show-errors
    ```
 4. **Verify:** Check account, visible item, revision, and attachment counts; compare object keys and sizes for every active attachment (including archived branches); sign in, open a nested item, view history, and download a file. Keep prior backups and deployment until verified. See [Acceptance Evidence](acceptance.md) for drilled scenarios.
 
@@ -114,13 +117,13 @@ Run `pnpm files:cleanup` in the target environment periodically (no automated cr
 
 ## Migration & Rollout Reference
 
-All migrations live in `lib/core/migrations/` and run automatically during Railway pre-deploy. Prefer forward fixes over schema rollbacks once new features are in use.
+All migrations live in `lib/core/migrations/` and run automatically during Railway pre-deploy. Prefer forward fixes over schema rollbacks once new features are in use—never drop applied migration tables or columns as a rollback (doing so discards unresolved references, receipts, revocation counters, throttle windows, or subtree pins).
 
 | Migration                     | Summary                                                                                                                                                                                  | Key rollout / rollback notes                                                                                                                                                                                                                                                                                                                                                                                   |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `002_portable.sql`            | Additive transfer jobs, staging keys, receipts, and unresolved links                                                                                                                     | Verify ZIP round-trip on `dev` first. Do not roll readers back past unresolved-link support once unresolved links exist.                                                                                                                                                                                                                                                                                       |
-| `003_guest.sql`               | Additive guest device jobs and unique claim digests                                                                                                                                      | Close pending guest transfers before rolling back (older releases cannot distinguish guest jobs from ZIP imports).                                                                                                                                                                                                                                                                                             |
-| `004_sorting.sql`             | Adds `root_sort`, `child_sort`, `sort_version`, and exact `sort_date`                                                                                                                    | Takes a table lock and rewrites `items`—budget write pause & disk space on large DBs. Older clients can submit plain moves but cannot read new modes/ZIP sort metadata.                                                                                                                                                                                                                                        |
+| `003_guest.sql`               | Additive guest device jobs and unique claim digests                                                                                                                                      | Close pending guest transfers before rolling back (older releases cannot distinguish guest jobs from ZIP imports). Never manually delete browser data, claim rows, staged keys, or receipts to retry.                                                                                                                                                                                                          |
+| `004_sorting.sql`             | Adds `root_sort`, `child_sort`, `sort_version`, and exact `sort_date`                                                                                                                    | Takes a table lock and rewrites `items`—budget write pause & disk space on large DBs. Capture workspace revisions and ordered sibling digests before/after migrating. Downgrading writers can reorder lists, and older readers may reject ZIPs carrying sort metadata.                                                                                                                                         |
 | `005_account_recovery.sql`    | Adds `credential_version`, case-insensitive unique username index, and `password_resets`                                                                                                 | Verify zero case-insensitive username collisions before applying (`SELECT lower(auth_subject), count(*) FROM accounts GROUP BY 1 HAVING count(*) > 1`). Safe for app-only rollback (reverts to case-sensitive sign-in until re-upgraded).                                                                                                                                                                      |
 | `006_api_keys.sql`            | Adds `api_keys`, `api_key_workspaces`, and `item_revisions.api_key_id` (`ON DELETE RESTRICT`)                                                                                            | Tokens are 256-bit random (`cms_k1_...`), stored SHA-256 hashed. Refresh `agent_readonly` grants so `token_hash` is withheld. Older releases reject Bearer tokens while sessions keep working.                                                                                                                                                                                                                 |
 | `007_security_and_parity.sql` | Adds `session_version`, `session` account index, `login_attempts`, `api_key_operations`, `api_keys.root_item_id` (`cms_s1_...`), `api_keys.last_used_ip`, and `item_lacks_content(uuid)` | Deploy as a single-release cutover per environment. Refresh `agent_readonly` grants. Pre-007 instances safely reject `cms_s1_...` tokens (`401 invalid_token`) while keeping `cms_k1_...` and single-command retries compatible. Once an account advances `session_version > 0`, any session created by a pre-007 instance is rejected (`401`) on `007+` and requires one re-login (IndexedDB drafts survive). |

@@ -7,6 +7,7 @@ import {
 } from "@cms/core/model";
 import { Attachment } from "./attachment";
 import { ItemActions } from "./transfer-actions";
+import { GroupDialog } from "./group-dialog";
 import { TextTree } from "./text-tree";
 import { itemPath, title, treeRows } from "./hierarchy";
 import { indexTree, apply } from "./tree";
@@ -17,27 +18,45 @@ import type { Sync } from "./sync";
 function Recovery({ sync }: { sync: Sync }) {
   const p = sync.meta.problem!,
     c = sync.meta.queue[0].command;
-  const text = c.op === "setText";
-  const mine = text
-    ? p.current
-      ? (sync.view?.items.find((i) => i.id === c.itemId)?.body ?? c.data.body)
-      : c.data.body
-    : JSON.stringify(c.data);
+  const isBatch = (p.batch ?? 0) > 1;
+  const text = !isBatch && c.op === "setText";
+  const mine = isBatch
+    ? JSON.stringify(
+        sync.meta.queue.slice(0, p.batch).map((e) => ({
+          op: e.command.op,
+          itemId: e.command.itemId,
+          data: e.command.data,
+        })),
+      )
+    : text
+      ? p.current
+        ? (sync.view?.items.find((i) => i.id === c.itemId)?.body ?? c.data.body)
+        : c.data.body
+      : JSON.stringify(c.data);
   const [combined, edit] = useState(mine);
   const [copyError, setCopyError] = useState(false);
   return (
     <section className="notice">
       <h2>
-        Review {c.op} · {p.reason.replaceAll("_", " ")}
+        {isBatch
+          ? `Review grouped change (${p.batch} items) · ${p.reason.replaceAll("_", " ")}`
+          : `Review ${c.op} · ${p.reason.replaceAll("_", " ")}`}
       </h2>
-      {["sorting_changed", "position_changed", "automatic_order"].includes(
-        p.reason,
-      ) && (
+      {isBatch && (
         <p>
-          The list or its sorting changed. Cancel this operation, sync and
-          review the list again. Later drafts are still queued.
+          None of the {p.batch} grouped changes were saved. Cancel this
+          operation, sync and try again. Later drafts are still queued.
         </p>
       )}
+      {!isBatch &&
+        ["sorting_changed", "position_changed", "automatic_order"].includes(
+          p.reason,
+        ) && (
+          <p>
+            The list or its sorting changed. Cancel this operation, sync and
+            review the list again. Later drafts are still queued.
+          </p>
+        )}
       {p.reason === "position_exhausted" && (
         <p>
           Cancel this operation and choose a wider gap, or move one of the
@@ -96,14 +115,14 @@ function Recovery({ sync }: { sync: Sync }) {
           Copy mine
         </button>
         <button onClick={() => void sync.resolve(false)}>
-          {p.current ? "Use current" : "Cancel operation"}
+          {p.current && !isBatch ? "Use current" : "Cancel operation"}
         </button>
-        {p.current && (
+        {p.current && !isBatch && (
           <button onClick={() => void sync.resolve(true, mine)}>
             Keep mine
           </button>
         )}
-        {p.current && text && (
+        {p.current && !isBatch && text && (
           <button onClick={() => void sync.resolve(true, combined)}>
             Save combined copy
           </button>
@@ -203,6 +222,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
     [picker, pick] = useState<"move" | "link">(),
     [term, query] = useState("");
   const [resolveRef, resolve] = useState<string>();
+  const [wrapParent, setWrapParent] = useState<string>();
   const [showHistory, history] = useState(false),
     [error, report] = useState("");
   const [number, setNumber] = useState<string>(),
@@ -268,6 +288,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
     setDraft(blank);
     select(target);
     pick(undefined);
+    setWrapParent(undefined);
     history(false);
     setNumber(undefined);
     file(undefined);
@@ -948,7 +969,30 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                   >
                     + Add child
                   </button>
+                  <button
+                    type="button"
+                    disabled={
+                      !editing ||
+                      fresh ||
+                      !(children.get(item.id) ?? []).some(
+                        (i) => i.id !== draft?.id,
+                      )
+                    }
+                    onClick={() => setWrapParent(item.id)}
+                  >
+                    Move children into new item…
+                  </button>
                 </div>
+                {wrapParent && (
+                  <GroupDialog
+                    target={{ kind: "children", parentId: wrapParent }}
+                    tree={tree}
+                    sync={sync}
+                    draftId={draft?.id}
+                    close={() => setWrapParent(undefined)}
+                    onSuccess={() => reveal({ parentId: wrapParent })}
+                  />
+                )}
                 <h3>Links</h3>
                 {item.unresolved?.map((ref) => (
                   <div key={ref} className="line">

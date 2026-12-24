@@ -23,7 +23,17 @@ import { Auth } from "./auth";
 import { AccountModal } from "./account";
 import type { ExternalAuthLoss } from "./api-key-lifecycle";
 import { ApiKeysModal } from "./api-keys";
+import { ApiDocs } from "./api-docs";
 import "./style.css";
+
+function isDocsPath(pathname: string) {
+  return (
+    pathname === "/docs" ||
+    pathname === "/docs/" ||
+    pathname === "/docs/api" ||
+    pathname === "/docs/api/"
+  );
+}
 
 function Workspace({
   me,
@@ -386,6 +396,9 @@ function Workspace({
             Backup &amp; restore
           </button>
         )}
+        <a className="header-link" href="/docs">
+          API docs
+        </a>
         <button
           disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
           onClick={() => setShowApiKeys(true)}
@@ -644,6 +657,14 @@ function App() {
       </button>
     </div>
   );
+  if (isDocsPath(location.pathname)) {
+    return (
+      <>
+        {updateNotice}
+        <ApiDocs me={me ?? undefined} />
+      </>
+    );
+  }
   if (me === undefined) return <main>Opening Outline…</main>;
   if (!me)
     return (

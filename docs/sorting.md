@@ -1,10 +1,10 @@
 # Sorting and Moving Branches
 
-Open **Text tree** to sort lists or drag branches:
+Open **Text tree** to sort lists or rearrange branches:
 
 - The top sort button sets the **workspace default** (in **All items**) or the **focused branch's child order** (in **Edit branch**).
 - Click **…** on any saved row to override the sort order of **that item's children**.
-- Sort changes require editor access and sync to all workspace members. Temporary workspaces store the same settings locally.
+- Sort changes require editor access and sync to all workspace members. Temporary workspaces save the same settings locally.
 
 ## Sort modes
 
@@ -26,7 +26,7 @@ Open **Text tree** to sort lists or drag branches:
 - Select **Inherit** to clear an override on one item.
 - Check **Replace … custom settings below** before applying to clear all visible descendant overrides atomically (waits for earlier edits to sync; archived branches keep their own overrides).
 
-## Moving branches
+## Moving a branch
 
 Drag the six-dot handle on the left of any saved row (mouse or touch):
 
@@ -37,7 +37,7 @@ Drag the six-dot handle on the left of any saved row (mouse or touch):
 
 **Keyboard controls (with a drag handle focused):**
 
-- `Space` — pick up row
+- `Space` — pick up row (or all selected rows)
 - `↑` / `↓` — choose target row
 - `←` / `→` — switch placement (`before`, `inside`, `after`)
 - `Home` — target workspace root
@@ -45,9 +45,26 @@ Drag the six-dot handle on the left of any saved row (mouse or touch):
 
 Moving preserves the entire subtree, links, attachments, and explicit child overrides while inheriting the new parent's sort policy where unconfigured. Moving an item into itself or any descendant is rejected.
 
+## Move multiple branches
+
+Check the boxes on multiple saved rows in **Text tree** (or `Shift+click` checkboxes to select a range), then drag any selected six-dot handle—or press `Space` on a selected handle for keyboard placement—to move all selected branches together:
+
+- Selected items keep their current relative order at the destination (before a sibling, after a sibling, inside another parent item, or at the workspace root).
+- If both a parent item and one of its descendants are selected, the parent moves with its subtree intact rather than flattening descendants out of it.
+- Choose **Group into new item…** in the selection bar to create a new parent item and move the selected branches inside it, or **Clear** to reset the selection.
+
+## Move all children into a new parent item
+
+Because folders and categories in Outline are parent items, you can insert a new level under any item that already has children without moving them one by one:
+
+- In **Text tree**, open **…** on a saved item and choose **Move … children into new item…**.
+- In **Item** view, choose **Move children into new item…** under **Children**.
+- Enter non-empty text for the new parent item and choose **Create & move**. Outline creates the new child item and moves every active child into it atomically while preserving existing order and subtrees. Archived children stay archived under the original parent.
+
 ## Offline behavior & fractional positioning
 
-- Sorting and moves work offline from a prepared copy—wait for **Saved on this device** before reloading. If another device reordered the same list while disconnected, the server may reject a stale placement; cancel the move, sync, and re-place it (later queued edits stay available for review).
+- Sorting, single/multi-item moves, and new-parent groupings all work offline from a prepared copy and in Temporary workspaces—wait for **Saved on this device** before reloading.
+- Multi-item moves and new-parent groupings commit atomically in a single workspace transaction (`POST /api/v1/workspaces/:w/commands/batch`). If another device changed the destination or an item while disconnected, the server rejects the whole grouped change cleanly without half-moving the tree—cancel that operation, sync, and try again (later queued edits stay available for review).
 - **Manual positioning internals:** Initial positions use creation time in Unix milliseconds. End drops extend the range by `1,000` ms; interior drops take the exact midpoint using decimal strings (skipping hidden archived siblings). Only the moved item updates. Precision is capped at **1,024 fractional digits**—if a gap is exhausted (`409 position_exhausted`), move a neighboring item first to widen the gap.
 
 See [Sorting commands](api.md#sorting-commands) for the HTTP write contract and [Content backups](backups.md#sorting-preservation) for how ordering travels across ZIP exports and restores.

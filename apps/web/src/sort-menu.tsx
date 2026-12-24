@@ -41,11 +41,15 @@ export function SortMenu({
   tree,
   close,
   sync,
+  draftId,
+  onWrapChildren,
 }: {
   target: MenuTarget;
   tree: Tree;
   close: () => void;
   sync: Sync;
+  draftId?: string;
+  onWrapChildren?: (itemId: string) => void;
 }) {
   const item = id ? tree.visible.get(id) : undefined;
   const original = item
@@ -62,6 +66,9 @@ export function SortMenu({
     .filter(({ item: i }) => i.id !== id && i.childSort)
     .map(({ item: i }) => ({ id: i.id, version: i.version }));
   const custom = below.length;
+  const childCount = item
+    ? (tree.children.get(item.id) ?? []).filter((i) => i.id !== draftId).length
+    : 0;
   const busy = reset && !!sync.meta.queue.length;
   const direction =
     current === "name"
@@ -178,6 +185,31 @@ export function SortMenu({
               Apply
             </button>
           </div>
+          {item && onWrapChildren && (
+            <div className="sort-extra">
+              <button
+                type="button"
+                className="sort-action"
+                disabled={!sync.editable || childCount === 0}
+                title={
+                  childCount === 0
+                    ? "Add children to this item first"
+                    : "Create a new child item and move all children inside it"
+                }
+                onClick={() => {
+                  close();
+                  onWrapChildren(item.id);
+                }}
+              >
+                <span>
+                  {childCount > 0
+                    ? `Move ${childCount} ${childCount === 1 ? "child" : "children"} into new item…`
+                    : "Move children into new item…"}
+                </span>
+                {childCount === 0 && <small>No children</small>}
+              </button>
+            </div>
+          )}
         </div>
       </MenuPopup>
     </Suspense>
