@@ -45,13 +45,13 @@ function collectAnchors(markdown: string): Set<string> {
 
 function extractCommandJsonPayloads(markdown: string): string[] {
   const payloads: string[] = [];
-  const fenceRegex = /```(json|sh)\n([\s\S]*?)```/g;
+  const fenceRegex = /```(json|sh|bash|shell|zsh)\n([\s\S]*?)```/g;
   for (const match of markdown.matchAll(fenceRegex)) {
     const lang = match[1];
     const block = match[2];
     if (lang === "json") {
       payloads.push(block.trim());
-    } else if (lang === "sh") {
+    } else {
       for (const curlMatch of block.matchAll(/-d '(\{[\s\S]*?\})'/g)) {
         payloads.push(curlMatch[1].trim());
       }
@@ -117,10 +117,10 @@ test("buildAgentSkillMarkdown and buildLlmsTxt embed origin and valid command ex
   let validated = 0;
   for (const raw of payloads) {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if ("batchId" in parsed && "commands" in parsed) {
+    if ("batchId" in parsed) {
       batchCommandSchema.parse(parsed);
       validated++;
-    } else if ("op" in parsed && "mutationId" in parsed) {
+    } else if ("op" in parsed) {
       commandSchema.parse(parsed);
       validated++;
     }
@@ -189,10 +189,10 @@ test("repository Markdown docs have valid links, anchors, schemas, and no leaked
     if (rel === "docs/api.md" || rel === "docs/api-quickstart.md") {
       for (const raw of extractCommandJsonPayloads(text)) {
         const parsed = JSON.parse(raw) as Record<string, unknown>;
-        if ("batchId" in parsed && "commands" in parsed) {
+        if ("batchId" in parsed) {
           batchCommandSchema.parse(parsed);
           validatedCommandPayloads++;
-        } else if ("op" in parsed && "mutationId" in parsed) {
+        } else if ("op" in parsed) {
           commandSchema.parse(parsed);
           validatedCommandPayloads++;
         }

@@ -2,8 +2,6 @@ import { useEffect, useMemo, useState } from "react";
 import { buildAgentSkillMarkdown } from "@cms/core/docs";
 import type { Identity } from "@cms/core/model";
 
-export { buildAgentSkillMarkdown };
-
 type LangTab = "curl" | "ts" | "python";
 
 async function copyText(text: string): Promise<boolean> {
