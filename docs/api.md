@@ -138,7 +138,7 @@ On `409 stale_version`, the response includes `current` (the latest committed au
 - **`write` keys:** Additionally allowed on `W/commands`, `W/commands/batch`, attachment uploads, `W/archived`, `W/items/{id}?includeArchived=true`, unarchiving, history, and receipts within scope.
 - **Session-only isolation:** API keys never have owner or account-admin access (`/account/*`, `/sessions*`, `/api-keys*`, `POST /workspaces`, `W/members*`, `/transfers/*`, `/guest/*`, and `/logout` all return `403 session_required`).
 - **Subtree keys (`cms_s1_...`):**
-  - Setting `rootItemId` requires `allWorkspaces: false` and exactly one distinct workspace in `workspaceIds` (otherwise `422 invalid_root_scope`).
+  - Setting `rootItemId` requires `allWorkspaces: false` and exactly one distinct workspace in `workspaceIds` (an omitted or empty `workspaceIds` with `allWorkspaces: false` returns `422 workspaces_required`; `allWorkspaces: true` or multiple distinct workspace IDs with `rootItemId` returns `422 invalid_root_scope`).
   - The `cms_s1_...` prefix ensures pre-007 deployments reject subtree tokens (`401 invalid_token`) rather than widening them to full-workspace access.
   - `GET W/snapshot` defaults to `rootItemId`, masks `items[0].parentId` to `null`, and rejects `?root=` outside the subtree (`404`).
   - `W/items/{id}` filters `outgoing` and `backlinks` to endpoints inside the subtree.
@@ -168,7 +168,7 @@ On `409 stale_version`, the response includes `current` (the latest committed au
 - **Rate limits:**
   - Per API key (in-memory per server instance): **300 reads/min**, **60 writes/min** (one batch = one write).
   - Invalid Bearer attempts (in-memory per server instance): **30/min per IP**.
-  - Password & invite-code attempts (PostgreSQL-backed across instances over 15 minutes): **5 per account+IP**, **20 per account**, **25 per IP**.
+  - Password & invite-code attempts (PostgreSQL-backed across instances over 15 minutes): password checks allow **5 per account+IP** and **20 per account**; invite-code failures are keyed by client IP (**5 per IP** blocks further invite attempts from that IP); and a shared **25 per IP** cap applies across both.
   - Key `last_used_at` / `last_used_ip` update at most every 5 minutes, or immediately when the client IP changes.
 
 ### Key creation, rotation & interrupted-operation recovery
