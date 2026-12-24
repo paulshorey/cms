@@ -1,4 +1,9 @@
-import { body as bodySchema, wouldCycle, type Item } from "@cms/core/model";
+import {
+  MAX_BATCH_COMMANDS,
+  body as bodySchema,
+  wouldCycle,
+  type Item,
+} from "@cms/core/model";
 import { defaultSort, manual } from "@cms/core/order";
 import type { Edit } from "./sync";
 import { title, type Row, type Tree } from "./hierarchy";
@@ -295,4 +300,26 @@ export function planGroupIntoNewItem(
     }
   }
   return { edits };
+}
+
+/**
+ * Splits a list of prepared queue items into request chunks of at most
+ * `maxBatch` commands (default `MAX_BATCH_COMMANDS` = 250). Chunks with more
+ * than one command receive a shared `batchId` (submitted to
+ * `POST W/commands/batch`); a single-command chunk omits `batchId` (submitted
+ * to `POST W/commands`).
+ */
+export function chunkBatchCommands<T>(
+  prepared: readonly T[],
+  makeBatchId: () => string,
+  maxBatch = MAX_BATCH_COMMANDS,
+): Array<{ batchId?: string; items: T[] }> {
+  const chunks: Array<{ batchId?: string; items: T[] }> = [];
+  for (let i = 0; i < prepared.length; i += maxBatch) {
+    const items = prepared.slice(i, i + maxBatch);
+    chunks.push(
+      items.length > 1 ? { batchId: makeBatchId(), items } : { items },
+    );
+  }
+  return chunks;
 }

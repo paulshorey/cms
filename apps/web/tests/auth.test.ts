@@ -15,7 +15,7 @@ import {
   type SmsConfig,
 } from "../server/sms.ts";
 import { migrate, provision, SchemaError, verifySchema } from "@cms/core";
-import { hash, poolFor } from "../server/config.ts";
+import { hash, ownerUsername, poolFor } from "../server/config.ts";
 
 const sampleSmsConfig: SmsConfig = {
   accountSid: "AC" + "1".repeat(32),
@@ -780,4 +780,12 @@ test("verifySchema and server startup enforce required migrations, allow rollbac
       await stopChild(child);
     }
   }
+});
+
+test("ownerUsername defaults to paul, trims valid overrides, and rejects invalid usernames", () => {
+  assert.equal(ownerUsername({}), "paul");
+  assert.equal(ownerUsername({ OWNER_USERNAME: "   " }), "paul");
+  assert.equal(ownerUsername({ OWNER_USERNAME: " admin_1 " }), "admin_1");
+  assert.throws(() => ownerUsername({ OWNER_USERNAME: "bad\u0000name" }));
+  assert.throws(() => ownerUsername({ OWNER_USERNAME: "a".repeat(65) }));
 });

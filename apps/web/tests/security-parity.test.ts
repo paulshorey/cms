@@ -620,7 +620,58 @@ test("subtree-scoped API keys, atomic POST W/commands/batch, and archived-item d
     await paul.call(`${paul.path}/items/${secret1}/attachments`, privForm)
   ).attachment.id as string;
 
-  // Subtree validation: rootItemId requires single workspace (not allWorkspaces)
+  // Subtree validation: empty/omitted workspaceIds returns workspaces_required first,
+  // while allWorkspaces=true or multiple distinct workspaces returns invalid_root_scope.
+  assert.equal(
+    (
+      await paul.call(
+        "/api-keys",
+        {
+          name: "Missing Subtree Workspace",
+          scope: "read",
+          allWorkspaces: false,
+          rootItemId: pubId,
+          currentPassword: password,
+        },
+        422,
+      )
+    ).code,
+    "workspaces_required",
+  );
+  assert.equal(
+    (
+      await paul.call(
+        "/api-keys",
+        {
+          name: "Empty Subtree Workspaces",
+          scope: "read",
+          allWorkspaces: false,
+          workspaceIds: [],
+          rootItemId: pubId,
+          currentPassword: password,
+        },
+        422,
+      )
+    ).code,
+    "workspaces_required",
+  );
+  assert.equal(
+    (
+      await paul.call(
+        "/api-keys",
+        {
+          name: "Multi-Workspace Subtree",
+          scope: "read",
+          allWorkspaces: false,
+          workspaceIds: [w, randomUUID()],
+          rootItemId: pubId,
+          currentPassword: password,
+        },
+        422,
+      )
+    ).code,
+    "invalid_root_scope",
+  );
   assert.equal(
     (
       await paul.call(

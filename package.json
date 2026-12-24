@@ -11,12 +11,13 @@
     "dev": "pnpm --filter @cms/web dev",
     "start": "pnpm --filter @cms/web start",
     "test": "turbo run test",
-    "check": "turbo run check && tsc --noEmit",
+    "check": "turbo run check && tsc --noEmit && pnpm format:check",
     "verify": "pnpm check && pnpm build && pnpm test",
     "db:migrate": "pnpm --filter @cms/web db:migrate",
     "db:seed": "pnpm --filter @cms/web admin seed",
     "files:cleanup": "pnpm --filter @cms/web admin cleanup",
     "format": "prettier --write .",
+    "format:check": "prettier --check .",
     "railway:plan": "railway config plan --file .railway/railway.ts"
   },
   "devDependencies": {

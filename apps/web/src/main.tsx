@@ -23,8 +23,11 @@ import { Auth } from "./auth";
 import { AccountModal } from "./account";
 import type { ExternalAuthLoss } from "./api-key-lifecycle";
 import { ApiKeysModal } from "./api-keys";
-import { ApiDocs } from "./api-docs";
 import "./style.css";
+
+const ApiDocs = React.lazy(() =>
+  import("./api-docs").then((m) => ({ default: m.ApiDocs })),
+);
 
 function isDocsPath(pathname: string) {
   return (
@@ -661,7 +664,9 @@ function App() {
     return (
       <>
         {updateNotice}
-        <ApiDocs me={me ?? undefined} />
+        <React.Suspense fallback={<main>Loading API docs…</main>}>
+          <ApiDocs me={me ?? undefined} />
+        </React.Suspense>
       </>
     );
   }

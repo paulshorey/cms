@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { mutate, provision } from "@cms/core";
-import { install, hash, poolFor } from "./config.ts";
+import { install, hash, ownerUsername, poolFor } from "./config.ts";
 import { storage } from "./files.ts";
 const pool = poolFor();
 try {
@@ -35,11 +35,15 @@ try {
     )
       throw Error("Use local database only");
     await install(pool);
-    const { id, w } = (
+    const owner = ownerUsername();
+    const row = (
       await pool.query(
-        "SELECT a.id,w.id w FROM accounts a JOIN workspaces w ON w.owner_id=a.id WHERE auth_subject='paul' ORDER BY w.created_at LIMIT 1",
+        "SELECT a.id,w.id w FROM accounts a JOIN workspaces w ON w.owner_id=a.id WHERE lower(auth_subject)=lower($1) ORDER BY w.created_at LIMIT 1",
+        [owner],
       )
     ).rows[0];
+    if (!row) throw Error(`Owner account '${owner}' not found`);
+    const { id, w } = row;
     let parentId: string | null = null;
     for (const body of ["Japan trip", "Renew passport", "Take photo"]) {
       const itemId = randomUUID();

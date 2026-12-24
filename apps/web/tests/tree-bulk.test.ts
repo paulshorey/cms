@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { chromium, type Page } from "playwright";
 import {
+  MAX_BATCH_COMMANDS,
   emptyFields,
   type Item,
   type RequestCommand,
@@ -14,6 +15,7 @@ import { apply, indexTree } from "../src/tree.ts";
 import { treeRows } from "../src/hierarchy.ts";
 import {
   WORKSPACE_ROOT,
+  chunkBatchCommands,
   planGroupIntoNewItem,
   proposeMove,
   topLevelSelection,
@@ -632,4 +634,72 @@ test("T30 · guest/temporary multi-select drag and move children into new item p
   assert.deepEqual(await order(), [cat, subId, c2, c3, c1]);
   assert.equal(await row(p, subId).getAttribute("data-depth"), "1");
   assert.equal(await row(p, c2).getAttribute("data-depth"), "2");
+});
+
+test("T31 · batch chunking boundaries for 249 vs 250 wrapped children and 250 vs 251 moves", () => {
+  const parentId = randomUUID();
+  const childIds = Array.from({ length: MAX_BATCH_COMMANDS + 1 }, () =>
+    randomUUID(),
+  );
+  const snap = makeSnapshot([
+    { id: parentId, body: "Folder", sortDate: "100" },
+    ...childIds.map((id, i) => ({
+      id,
+      parentId,
+      body: `Item ${i + 1}`,
+      sortDate: String(1000 + i),
+    })),
+  ]);
+  const tree = indexTree(snap);
+
+  let nextId = 1;
+  const makeId = () => `batch-${nextId++}`;
+
+  // Wrapping 249 children -> 1 create + 249 moves = 250 commands -> 1 atomic batch
+  const wrap249 = planGroupIntoNewItem(
+    tree,
+    parentId,
+    childIds.slice(0, MAX_BATCH_COMMANDS - 1),
+    randomUUID(),
+    "Group 249",
+  );
+  assert.ok("edits" in wrap249);
+  assert.equal(wrap249.edits.length, MAX_BATCH_COMMANDS);
+  const chunks249 = chunkBatchCommands(wrap249.edits, makeId);
+  assert.equal(chunks249.length, 1);
+  assert.equal(chunks249[0].items.length, MAX_BATCH_COMMANDS);
+  assert.ok(chunks249[0].batchId);
+
+  // Wrapping 250 children -> 1 create + 250 moves = 251 commands -> 250-cmd batch + 1 single move
+  const wrap250 = planGroupIntoNewItem(
+    tree,
+    parentId,
+    childIds.slice(0, MAX_BATCH_COMMANDS),
+    randomUUID(),
+    "Group 250",
+  );
+  assert.ok("edits" in wrap250);
+  assert.equal(wrap250.edits.length, MAX_BATCH_COMMANDS + 1);
+  const chunks250 = chunkBatchCommands(wrap250.edits, makeId);
+  assert.equal(chunks250.length, 2);
+  assert.equal(chunks250[0].items.length, MAX_BATCH_COMMANDS);
+  assert.ok(chunks250[0].batchId);
+  assert.equal(chunks250[1].items.length, 1);
+  assert.equal(chunks250[1].batchId, undefined);
+  assert.equal(chunks250[1].items[0].op, "move");
+
+  // Moving 250 items -> 1 batch; moving 251 items -> 250-cmd batch + 1 single command
+  const move250 = chunkBatchCommands(
+    childIds.slice(0, MAX_BATCH_COMMANDS),
+    makeId,
+  );
+  assert.equal(move250.length, 1);
+  assert.ok(move250[0].batchId);
+
+  const move251 = chunkBatchCommands(childIds, makeId);
+  assert.equal(move251.length, 2);
+  assert.equal(move251[0].items.length, MAX_BATCH_COMMANDS);
+  assert.ok(move251[0].batchId);
+  assert.equal(move251[1].items.length, 1);
+  assert.equal(move251[1].batchId, undefined);
 });

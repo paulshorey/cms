@@ -8,7 +8,7 @@ import {
   migrate,
   provision,
 } from "@cms/core";
-import type { RegistrationMode } from "@cms/core/model";
+import { usernameSchema, type RegistrationMode } from "@cms/core/model";
 import { z } from "zod";
 
 const derive = promisify(scrypt);
@@ -130,11 +130,17 @@ export async function verifyAccountPassword(
   return checkPasswordHash(row, password);
 }
 
+export function ownerUsername(env: NodeJS.ProcessEnv = process.env) {
+  const raw = env.OWNER_USERNAME?.trim();
+  return raw ? usernameSchema.parse(raw) : "paul";
+}
+
 export async function install(pool: pg.Pool) {
   await migrate(pool);
   if (process.env.OWNER_PASSWORD) {
+    const owner = ownerUsername();
     const ownerPassword = z.string().min(16).parse(process.env.OWNER_PASSWORD);
-    if (!(await accountExists(pool, "paul")))
-      await provision(pool, "paul", await hash(ownerPassword));
+    if (!(await accountExists(pool, owner)))
+      await provision(pool, owner, await hash(ownerPassword));
   }
 }

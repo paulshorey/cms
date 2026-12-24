@@ -1,7 +1,35 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
+import { buildAgentSkillMarkdown, buildLlmsTxt } from "@cms/core/docs";
 import { fixture } from "./fixture.ts";
+
+test("GET /docs/skill.md and GET /llms.txt serve live-origin Markdown and plain text", async (t) => {
+  const f = await fixture(t);
+
+  const skillRes = await fetch(f.origin + "/docs/skill.md");
+  assert.equal(skillRes.status, 200);
+  assert.match(
+    skillRes.headers.get("content-type") ?? "",
+    /^text\/markdown\b/i,
+  );
+  assert.equal(skillRes.headers.get("cache-control"), "no-cache");
+  assert.equal(skillRes.headers.get("x-content-type-options"), "nosniff");
+  assert.match(skillRes.headers.get("vary") ?? "", /\bHost\b/i);
+  const skillBody = await skillRes.text();
+  assert.equal(skillBody, buildAgentSkillMarkdown(f.origin));
+  assert.ok(skillBody.includes("No separate folders or categories"));
+  assert.ok(skillBody.includes("attachment?: FileInfo"));
+  assert.ok(skillBody.includes('"manual-desc"'));
+
+  const llmsRes = await fetch(f.origin + "/llms.txt");
+  assert.equal(llmsRes.status, 200);
+  assert.match(llmsRes.headers.get("content-type") ?? "", /^text\/plain\b/i);
+  assert.equal(llmsRes.headers.get("cache-control"), "no-cache");
+  assert.equal(llmsRes.headers.get("x-content-type-options"), "nosniff");
+  assert.match(llmsRes.headers.get("vary") ?? "", /\bHost\b/i);
+  assert.equal(await llmsRes.text(), buildLlmsTxt(f.origin));
+});
 
 test("API docs page renders publicly, toggles collapsible AI agent skill, copies context, and works on mobile and signed-in", async (t) => {
   const f = await fixture(t);
@@ -56,8 +84,15 @@ test("API docs page renders publicly, toggles collapsible AI agent skill, copies
   const copied = await page.evaluate(() => navigator.clipboard.readText());
   assert.ok(copied.includes("name: outline-cms-api"));
   assert.ok(copied.includes(`${f.origin}/api/v1`));
+  assert.ok(copied.includes(`${f.origin}/docs/skill.md`));
   assert.ok(copied.includes("POST` | `W/commands/batch`"));
   assert.ok(copied.includes("cms_s1_..."));
+  assert.ok(copied.includes("attachment?: FileInfo"));
+  assert.equal(copied, buildAgentSkillMarkdown(f.origin));
+  assert.equal(
+    await page.locator('a[href="/docs/skill.md"]').first().getAttribute("href"),
+    "/docs/skill.md",
+  );
 
   // Expand on click reveals the full Markdown code block, then collapses cleanly
   await expandBtn.click();
@@ -104,4 +139,25 @@ test("API docs page renders publicly, toggles collapsible AI agent skill, copies
   await page
     .getByRole("link", { name: "Back to workspace", exact: true })
     .waitFor();
+
+  // 7. After the service worker is active, direct browser navigation to /docs/skill.md
+  //    and /llms.txt must bypass the SPA /index.html fallback and serve raw text.
+  await page.evaluate(async () => {
+    await navigator.serviceWorker?.ready;
+  });
+  const skillNav = await page.goto(f.origin + "/docs/skill.md");
+  assert.equal(skillNav?.status(), 200);
+  assert.match(skillNav?.headers()["content-type"] ?? "", /^text\/markdown\b/i);
+  assert.ok(
+    (await page.locator("body").innerText()).includes("name: outline-cms-api"),
+  );
+
+  const llmsNav = await page.goto(f.origin + "/llms.txt");
+  assert.equal(llmsNav?.status(), 200);
+  assert.match(llmsNav?.headers()["content-type"] ?? "", /^text\/plain\b/i);
+  assert.ok(
+    (await page.locator("body").innerText()).includes(
+      `${f.origin}/docs/skill.md`,
+    ),
+  );
 });
