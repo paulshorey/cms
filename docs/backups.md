@@ -1,38 +1,66 @@
-# Content backups
+# Content Backups
 
-Each download contains one workspace or one item and its descendants. You can restore into another account by signing in there and choosing the ZIP. A restore adds independent copies. Existing content, permissions, membership and edit history stay in place.
+Each ZIP export contains **one workspace** or **one item and its descendants**. Restoring a ZIP always creates **independent copies** (with fresh UUIDs, private files, and version 1)—existing items, permissions, memberships, and edit history are never overwritten or merged. You can also restore a ZIP into a different account by signing in there first.
 
-## Download
+## Download a backup
 
-1. Finish syncing on devices where you have edits. The backup captures the server version. The dialog warns about pending edits in this browser. Sync them in their original editor or choose **Export last server version**.
-2. To back up a workspace, open **Backup & restore** in the header, choose **Backup** and select a workspace you own. This includes archived branches and all current files. Empty workspaces are valid.
-3. To back up one item, click **Backup** on that item. The outline also has a compact down arrow. Any member can export a visible branch. Owners can include archived descendants. The selected item itself is included.
-4. Click **Prepare backup**. Check the revision, capture time, counts, tree and exclusions. Click **Download ZIP**. Keep the file somewhere private, preferably in encrypted storage. The ZIP itself is readable by anyone who has a copy. Links and personal details typed directly into text remain there.
+1. **Sync pending device edits first.** Backups capture the server's latest committed state. If this browser has unsent edits, the dialog warns you to sync them first or choose **Export last server version**.
+2. **Choose scope:**
+   - **Whole workspace (owner only):** Open **Backup & restore → Backup** in the header and pick a workspace. Includes archived branches and all active files (empty workspaces are valid).
+   - **Single branch (any member):** Click **Backup** on an item (or the down arrow in the outline). Owners may include archived descendants. The selected item itself is included.
+3. **Prepare and save:** Click **Prepare backup**, review the revision, timestamp, counts, tree, and exclusions, then click **Download ZIP**.
 
-Extract the ZIP into a new directory and open `index.html` offline. The index includes the hierarchy, links, backlinks, fields and file links. Each folder contains the exact text in `text.md`, metadata in `item.json` and original files under `files/`. Deep paths use a short `deep/` directory. The manifest and index retain the logical hierarchy. Only open offline HTML from a trusted source.
+> **Security note:** Downloaded ZIPs are unencrypted plaintext and readable by anyone who holds a copy (including personal details or URLs inside note text). Store them privately—ideally in encrypted storage.
 
-Keep an unchanged copy for restoration. The importer checks every entry against `checksums.sha256`, including the offline index. Checksums detect accidental edits and missing files. They cannot prove who created a ZIP.
+### Reading a backup offline
 
-## Restore
+Unzip into a fresh folder and open `index.html` (only open offline HTML from a trusted source). It shows the full hierarchy, fields, links, backlinks, and local file links without a server or network connection:
 
-1. To append to a workspace root, open **Backup & restore → Restore** and choose a writable workspace. Use **+ Workspace** first if you want an empty destination. To append beneath a particular item, click **Restore** on that item or the up arrow on its outline row. Even a leaf with content can receive children.
-2. Select an Outline ZIP. This uploads a private temporary copy for validation. A workspace restore can select a smaller source branch. The item action always takes the roots from the ZIP and uses the item you clicked. There is no location picker in the item flow.
-3. Click **Preview restore**. Check the full destination path, tree, archive visibility, attachment sizes, duplicate names and outside references. An omitted archived ancestor keeps the selection hidden by default. Explicitly archived nodes retain their own flags. A shared workspace requires confirmation that other members may see this content.
-4. Click **Restore a copy**. Manual destinations append items in source order without an extra folder. Automatic destinations sort incoming roots using the destination policy. Copies receive new IDs, private files and version 1. You can restore under an original descendant safely. Repeating an identical ZIP requires **Make another copy**. Similar titles and identical bytes never cause a merge.
-5. Open **View imported items** or expand **Imported roots** on the receipt. Hidden roots are excluded from the active outline. The workspace backup and offline index retain them. **Archive imported roots** is available while the workspace revision remains unchanged. After further edits review each root manually. Archive retains the data.
+- `text.md` — exact UTF-8 body text of the item
+- `item.json` — authoritative metadata, fields, timestamps, links, and attachment list
+- `files/` — original attachments (very deep branches use a short `deep/` directory while preserving logical structure in the manifest and index)
+- `checksums.sha256` — SHA-256 manifest verified in full on restore (keep an unmodified copy of the ZIP for restoring; checksums detect corruption or missing files, not tampering)
 
-**Outside this backup** marks an outgoing link whose target was excluded. The original target is private. In the item editor choose **Resolve** to link to a visible item or **Remove reference** if other content remains. An unresolved link can be a node's only content.
+## Restore a backup
 
-## Recovery and limits
+1. **Choose a destination:**
+   - **Workspace root:** Open **Backup & restore → Restore** and pick a writable workspace (create one with **+ Workspace** first if you want a clean target).
+   - **Under an existing item:** Click **Restore** on that item (or the up arrow on its outline row). Even a leaf item with content can accept children.
+2. **Upload & select:** Pick an Outline ZIP (uploaded privately for validation). Workspace restores let you select a smaller source branch; item restores always import the ZIP's roots under the clicked item.
+3. **Preview:** Click **Preview restore** and review the destination path, tree, archive visibility, attachment sizes, duplicate names, and outside references.
+   - An omitted archived ancestor keeps the imported root hidden by default. Explicitly archived items preserve their flags.
+   - Shared workspaces require explicit confirmation that other members will see the imported content.
+4. **Commit:** Click **Restore a copy**.
+   - Manual destinations append roots in source order (no wrapper folder); automatic destinations sort incoming roots using the destination's policy.
+   - Restoring a branch under one of its own original descendants is safe because every copy gets a new UUID.
+   - Re-importing an identical ZIP requires explicitly choosing **Make another copy**.
+5. **Inspect or undo:** Use **View imported items** or expand **Imported roots** on the receipt. **Archive imported roots** is available until the workspace revision changes again.
 
-- Close the dialog to work elsewhere. Reopen **Recent activity** to inspect progress, reopen a prepared download, cancel a transfer or find a receipt. Reloading after a lost response reopens the saved job. Check its result before uploading the ZIP again.
-- A changed destination, membership or pending operation requires another preview. A rejected ZIP makes no changes to the tree. Retry failed preparation with the intact original. Keep your local ZIP until you have verified the result.
-- Prepared data expires after two hours. The worker releases unclaimed objects after cancellation, failure or expiry. Receipts remain available to authorized users. Downloaded ZIPs remain yours.
-- One workspace per ZIP, 128 MiB compressed, 192 MiB expanded, 16 MiB total UTF-8 body text, 10,000 items, 50,000 outgoing and outside references, 1,000 files, 32,000 entries. The ordinary upload limit and allowed file formats apply. The server rejects oversize packages in full. For a large workspace, back up smaller branches. References between separate exports remain outside references.
-- These are current-content backups. They exclude unsent drafts, removed files, previous revisions, account information and grants. There is no account-wide ZIP or continuous cross-account sync. [Temporary workspaces](temporary.md) make local backups before sign-in. Operators still need coordinated [database and bucket backups](operations.md).
+### Outside references
 
-## Sorting
+Outgoing links whose target was excluded from the ZIP appear as **Outside this backup** (private targets are never leaked). Open the item editor and click **Resolve** to link it to a visible item, or **Remove reference** if the item still has other qualifying content.
 
-A backup writes the visible sibling order into the numbered directories and reading view. The manifest section includes the root sort mode. Each item's metadata can include its hidden manual date and an explicit child sort mode in `extensions`. The reader accepts earlier v1 packages without these fields and uses their sibling order. Unknown extensions are rejected.
+## Sorting preservation
 
-Existing destinations keep their settings, including an empty workspace created with **+ Workspace** before the restore. When a copied root used to inherit a different sort mode, its copy gets an explicit override to preserve the way its own children appear. Manual positions of imported roots can change to append them to an existing list. Inside a branch and in an empty automatically sorted destination, hidden manual positions survive a switch to another sort and back. A restore that creates its destination through the API uses the backup's workspace default. The creation and last modification dates used for sorting are carried over separately from database audit times. After a local change the modification sort uses the time of that change.
+- Numbered directories and `index.html` reflect visible sibling order. The manifest records `rootSort`, and item `extensions` store hidden manual `sortDate` values and explicit `childSort` overrides. Earlier v1 ZIPs without sort extensions still import using sibling order; unknown extensions are rejected.
+- Existing destinations keep their current sort settings (a restore that creates its destination through the API uses the backup's workspace default). If an imported root previously inherited a different mode, its copy receives an explicit override to preserve its child order. Manual positions of imported roots can adjust to append them to an existing list; hidden manual positions inside a branch survive switching sort modes and back.
+- Original creation and modification times used for sorting carry over separately from database audit timestamps until the copy is edited locally.
+
+## Recovery & limits
+
+- **Interrupted sessions:** Close the dialog freely and return via **Backup & restore → Recent activity** to monitor progress, download a ready ZIP, cancel a job, or view receipts. Reloading after a dropped response reopens the saved job—check its status before re-uploading. A changed destination, membership, or pending operation requires another preview.
+- **Expiry & rejection:** Prepared data expires after **2 hours** (unclaimed files are cleaned up automatically). A rejected ZIP makes no workspace changes. Keep your local ZIP until the restore is verified.
+- **What is excluded:** Unsent browser drafts, removed attachments, prior revision history, account profiles, and workspace grants. Operators still need coordinated [database and bucket backups](operations.md#storage-backup-and-restore).
+
+| Limit                         | Maximum per ZIP                                   |
+| ----------------------------- | ------------------------------------------------- |
+| Workspaces                    | 1                                                 |
+| Compressed size               | 128 MiB                                           |
+| Expanded size                 | 192 MiB                                           |
+| Total UTF-8 body text         | 16 MiB                                            |
+| Items                         | 10,000                                            |
+| Outgoing + outside references | 50,000                                            |
+| Files                         | 1,000 (standard 25 MiB/file & format rules apply) |
+| ZIP entries                   | 32,000                                            |
+
+For larger workspaces, export and restore smaller branches separately (cross-branch links become outside references).

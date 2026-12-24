@@ -1,33 +1,50 @@
-# Temporary editing, signup and sign-in merge
+# Temporary Editing, Signup & Sign-In Merge
 
-Open the site root while signed out and start typing. The editor starts with a focused blank item. A visitor has one **Temporary** workspace in this browser profile on this site. Empty rows don't count. Children, links, moving branches, files, tasks, dates, numbers, archive and undo all work locally. The other views are **Text tree** and **Preview**. You can paste an image into the item textarea or choose a file and click **Upload** to store it in the browser.
+Open the site root while signed out to start typing immediately in a focused blank item—no account required.
 
-The persistent banner counts saved items at every depth and each attachment, including archived branches. A file-only item counts as one item and one file. The same file attached twice counts twice. If a write fails, keep the tab open. Copy any unsaved text, make space and use **Retry save**. **Revert unsaved changes** returns to the last successful save after confirmation. Clearing site data, losing the browser profile, or closing private browsing can erase temporary work. Anyone using the same browser profile can see unsigned content. Use a trusted device.
+## How Temporary works
 
-**Download backup** saves the entire temporary workspace. **Backup** on an item saves its branch. Both run in this browser, including offline after **Available offline** appears. The [ZIP format and reading instructions](backups.md) are the same as for signed-in content. Keep these unencrypted files private. Restoring a ZIP requires sign-in. Use the **Temporary** menu to discard all saved guest content after reviewing counts and optionally downloading a backup.
+- Each browser profile gets one local **Temporary** workspace supporting nesting, **Text tree**, **Preview**, links, moving branches, sorting, tasks, dates, numbers, files (paste an image or click **Upload**), archive, and undo.
+- The persistent top banner tracks saved items (at all depths, including archived branches) and attached files. Blank placeholders don't count; a file-only item counts as 1 item and 1 file, and the same file attached twice counts twice.
+- **Local backups:** Click **Download backup** for the whole temporary workspace, or **Backup** on an item for a single branch (works offline once **Available offline** appears). Exports use the same unencrypted [ZIP format](backups.md); restoring a ZIP requires signing in.
+- **Discard:** Use the **Temporary** menu to clear all saved guest data after reviewing counts and optionally downloading a backup.
+- **Data durability warning:** Clearing site data, losing the browser profile, or closing private browsing erases temporary work. Anyone with access to the same browser profile can read it—use a trusted device. If a local save fails, keep the tab open, copy unsaved text, free space, and click **Retry save** (or **Revert unsaved changes** to return to the last saved state).
 
-## Create account and auto-merge
+## Create account & automatic merge
 
-1. Choose **Create account** from the header, banner or `/signup` and enter a username and password (at least 8 characters, any type of characters).
-2. The server creates the account together with its default **Personal** workspace and starts a new session. Because temporary content lives in a separate local **Temporary** workspace, it never collides with existing workspaces.
-3. Any saved temporary edits in this browser are associated with the new account and automatically merged into the new **Personal** workspace through the same single-claim transfer flow. Existing links, fields, tasks, archive flags, sort order and valid files transfer in one transaction.
-4. If the automatic merge is interrupted or a file is rejected (for example, an unsupported file or a network disconnect), the temporary content stays intact in the banner so you can **Resume merge**, open **Temporary edits** to repair or replace files, **Merge to Personal** again or **Discard anonymous content**.
+1. Click **Create account** (from the header, banner, or `/signup`) and enter a username and password (8–1,024 characters; whitespace-only passwords are rejected).
+2. The server creates your account and default **Personal** workspace first, then automatically merges your saved temporary edits into **Personal** in one atomic transaction (preserving hierarchy, links, fields, tasks, archive flags, sort order, and valid files).
+3. Account creation succeeds independently of the merge: if the merge is interrupted or a file is rejected (for example, an unsupported type or network drop), your new account stays ready and your temporary content remains safe in the banner so you can **Resume merge**, inspect **Temporary edits** to fix/remove rejected files, **Merge to Personal** again, or **Discard anonymous content**.
 
-## Sign in and choose
+## Sign in & choose a destination
 
-1. Sign in with an existing account. Direct account links and expired sessions show the sign-in screen. The app associates your saved edits with this account on this browser. They stay separate from synced workspaces until you choose to merge them.
-2. Use **Merge to Personal** to append to the active workspace root. The button follows the selected workspace. **Add to folder** lets you pick an item, including a leaf, in any writable workspace. A viewer can choose another destination. Review the signed-in account, full path, audience and counts. A shared workspace needs explicit consent.
-3. **Confirm merge** starts the upload. The entire temporary tree is copied with fresh IDs, links and files in one transaction. Manual lists append the roots in source order. Automatic lists apply their current order. There is no new wrapper item. A changed destination or membership requires a fresh review. You can check **View imported items** or the receipt in **Backup & restore → Recent activity**.
-4. The item and file count opens a local preview and backup. If a file is rejected, expand its name to replace it or remove it. Supply text to preserve a file-only item and its children. **Discard anonymous content** clears only the reviewed local copy after confirmation.
+1. Sign in (`/login`). Your temporary edits stay separate from synced workspaces until you decide what to do.
+2. Choose an action from the banner:
+   - **Merge to {active workspace}:** Appends temporary roots to the active workspace's root (follows whichever writable workspace you switch to).
+   - **Add to folder:** Pick any visible item (including a leaf) in any writable workspace. Viewer-only workspaces disable direct merge so you can pick another destination.
+   - **Preview / repair:** Click the item/file count to preview the local tree, download a backup, or replace/remove rejected files (if removing the only file on a file-only item, add text to keep the item and its children).
+   - **Discard anonymous content:** Permanently clears only the reviewed local copy on this device after confirmation.
+3. Click **Confirm merge** after checking the account, destination path, audience (shared workspaces require explicit consent), and counts.
+   - Everything copies with fresh IDs and files in one transaction with no extra wrapper folder. Manual lists append roots in source order; automatic lists apply destination sorting.
+   - A cancelled or rejected merge leaves temporary content intact.
+   - Check the result via **View imported items** or **Backup & restore → Recent activity**.
 
-Sign-out hides account-bound temporary work. Sign back into that account in the same browser to continue. If you captured more work between visits, unfinished transfers appear first, followed by the most recent set. Each set has its own decision. A cancelled or rejected merge leaves the temporary content intact.
+## Interrupted merges, multiple sets & account isolation
 
-If sign-in is interrupted and you keep editing, those edits stay in Temporary. If a later reload opens your account, sign out and return to Temporary to continue or try signing in again.
-
-**Resume merge** reuses the original request and uploads missing files. If confirmation was interrupted, the app checks the saved receipt first. **Cancel merge** closes the attempt or returns an already committed result. Keep your browser data until recovery completes. You cannot discard or repair a set while the commit is uncertain. If access to the destination has been revoked, keep a backup and ask its owner to restore access before checking the receipt.
+- **Account isolation:** Signing out hides account-bound temporary edits from other users; signing back into the same account in the same browser restores the banner.
+- **Multiple pending sets:** If more work was captured between sign-ins, unfinished transfers appear first, followed by the most recent set—each resolved independently.
+- **Interrupted sign-in:** If sign-in fails or is interrupted while you keep typing, edits stay in Temporary. If a reload later opens your account, sign out and return to Temporary to continue or retry sign-in.
+- **Recovery:** **Resume merge** reuses the original request, checks the server receipt first if confirmation was dropped, and uploads only missing files. **Cancel merge** closes an unfinished attempt (or returns the receipt if commit already succeeded). You cannot discard or edit a set while commit outcome is uncertain. If destination access was revoked mid-merge, download a backup and ask the workspace owner to restore access before checking the receipt.
 
 ## Limits
 
-- Up to 1,000 items, 5,000 links, 4 MiB of text, 100 files, 10 MiB per file and 50 MiB of files in a temporary workspace. The device may have less capacity. The server checks file type, size and SHA-256 during merge. Use JPEG, PNG, GIF, WebP, AVIF, PDF, TXT, Markdown or CSV.
-- Browser storage and Web Locks are required for editing. One temporary tab writes at a time. **Switch editing to this tab** waits for the writer to save and release its lock. Preview is always read-only.
-- Signing in or creating an account requires a connection. There is no anonymous server account, guest history service or automatic cross-device recovery. Existing authenticated edits and their offline queue remain separate.
+| Constraint         | Limit                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------- |
+| Items              | 1,000                                                                                       |
+| Links              | 5,000                                                                                       |
+| Total text         | 4 MiB                                                                                       |
+| Files              | 100 files total · 10 MiB per file · 50 MiB total (subject to browser quota)                 |
+| Allowed file types | JPEG, PNG, GIF, WebP, AVIF, PDF, UTF-8 TXT, Markdown, CSV (validated with SHA-256 on merge) |
+
+- Requires browser storage and Web Locks. Only one temporary tab edits at a time (**Switch editing to this tab** hands off after saving); Preview is always read-only.
+- Sign-in and account creation require connectivity. There is no server-side anonymous account, guest revision history, or automatic cross-device guest sync. Signed-in offline queues remain completely separate from temporary data.
