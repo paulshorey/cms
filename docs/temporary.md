@@ -12,9 +12,9 @@ Open the site root while signed out to start typing immediately in a focused bla
 
 ## Create account & automatic merge
 
-1. Click **Create account** (from the header, banner, or `/signup`) and enter a username and password (8–1,024 characters of any kind).
-2. The server creates your account and default **Personal** workspace, then automatically merges your saved temporary edits into **Personal** in one atomic transaction (preserving hierarchy, links, fields, tasks, archive flags, sort order, and valid files).
-3. If the merge is interrupted or a file is rejected (for example, an unsupported type or network drop), your temporary content remains safe in the banner so you can **Resume merge**, inspect **Temporary edits** to fix/remove rejected files, **Merge to Personal** again, or **Discard anonymous content**.
+1. Click **Create account** (from the header, banner, or `/signup`) and enter a username and password (8–1,024 characters; whitespace-only passwords are rejected).
+2. The server creates your account and default **Personal** workspace first, then automatically merges your saved temporary edits into **Personal** in one atomic transaction (preserving hierarchy, links, fields, tasks, archive flags, sort order, and valid files).
+3. Account creation succeeds independently of the merge: if the merge is interrupted or a file is rejected (for example, an unsupported type or network drop), your new account stays ready and your temporary content remains safe in the banner so you can **Resume merge**, inspect **Temporary edits** to fix/remove rejected files, **Merge to Personal** again, or **Discard anonymous content**.
 
 ## Sign in & choose a destination
 

@@ -55,7 +55,7 @@ The outline opens expanded with one indent per nesting level (search results kee
 
 ### Sorting & moving branches
 
-In **Text tree**, use the top sort button for the workspace default and **…** on any saved row to override sort order for its children (`manual`, `created`, `modified`, or `name`, ascending or descending). Drag the six-dot handle to reorder or nest a branch—drop on the middle of a row to nest under it, or near the top/bottom edge to place before/after. Check multiple rows (`Shift+click` for a range) to drag several branches together or choose **Group into new item…** to wrap them under a new parent item. Use **… → Move … children into new item…** on any saved row (or **Move children into new item…** under **Children** in **Item** view) to create a new child item and move all active children inside it atomically. See [Sorting and Moving Branches](docs/sorting.md).
+In **Text tree**, use the top sort button for the workspace default and **…** on any saved row to override sort order for its children (`manual`, `created`, `modified`, or `name`, ascending or descending). Drag the six-dot handle to reorder or nest a branch—drop on the middle of a row to nest under it, or near the top/bottom edge to place before/after. Check multiple rows (`Shift+click` for a range) to drag several branches together or choose **Group into new item…** to wrap them under a new parent item. Use **… → Move … children into new item…** on any saved row (or **Move children into new item…** under **Children** in **Item** view) to create a new child item and move all active children inside it (submitted in one atomic batch for up to 249 children). See [Sorting and Moving Branches](docs/sorting.md).
 
 ### Offline editing
 

@@ -30,15 +30,16 @@ Do **not** send browser cookies or `X-CMS: 1` with a Bearer token—any request 
 
 ### Loading `CMS_API_KEY` safely in a shell
 
-Load `~/.secrets.sh` under `bash --noprofile --norc` (zsh can echo re-declared values) and never print the token:
+Start a clean Bash session (`bash --noprofile --norc`, since zsh can echo re-declared values) and keep your `curl` commands in that same session so `CMS_API_KEY`, `BASE`, and `WORKSPACE_ID` stay in scope. Never print the token:
 
 ```sh
-bash --noprofile --norc -c '
-  source ~/.secrets.sh
-  BASE="${CMS_API_URL:-http://127.0.0.1:5300}"
-  curl -sS -H "Authorization: Bearer $CMS_API_KEY" "$BASE/api/v1/me"
-'
+bash --noprofile --norc
+source ~/.secrets.sh
+BASE="${CMS_API_URL:-http://127.0.0.1:5300}"
+curl -sS -H "Authorization: Bearer $CMS_API_KEY" "$BASE/api/v1/me"
 ```
+
+(Or wrap your full sequence of commands inside a single `bash --noprofile --norc -c '...'` invocation.)
 
 If `GET /api/v1/me` returns `401 {"code":"invalid_token"}`, you are likely targeting a different environment than the one where the key was minted.
 
@@ -49,10 +50,10 @@ If `GET /api/v1/me` returns `401 {"code":"invalid_token"}`, you are likely targe
 Following these six rules prevents almost every formatting or API error:
 
 1. **No separate folders or categories:** Every item can hold normal content and have children, so parent items serve as folders, categories, and sections.
-2. **First line = label:** Items have no separate `title` field. The outline sidebar uses the **first non-blank line of `body` (up to 90 characters)**, falling back to the first filename or `"Untitled"`. Keep line 1 short and descriptive.
+2. **First line = label:** Items have no separate `title` field. The outline sidebar uses the **first non-blank line of `body` (up to 90 characters)**. Textless items fall back to a filename, scalar value (including `"0"`), date/due date, `"Task"`, link label, or `"Untitled"`. Keep line 1 short and descriptive.
 3. **Plain text, not Markdown:** The built-in editor and `Preview` render `body` as plain text with preserved line breaks (`white-space: pre-wrap`). Use clean plain-text headings and `-` bullets rather than heavy Markdown (`###`, `**bold**`).
 4. **Every item needs qualifying content:** A `create` or edit fails with `422 content_required` unless the item keeps at least one of: non-empty `body`, a scalar/task field (`numberValue` including `"0"`, `dateValue`, `taskStatus`, `dueOn`), an outgoing/unresolved link, or an active attachment. Children, backlinks, and sort policies do **not** count.
-5. **Versions and numbers are strings:** Send `baseVersion` as `"0"` (not `0`), revisions, sort keys/dates, byte sizes, and exact decimals as strings (`"12.50"`), calendar dates as `"YYYY-MM-DD"`, and timestamps as ISO UTC.
+5. **Versions and numbers are strings:** Send `baseVersion` as a string (`"0"` on `create`, the item's current `version` on edits, or the workspace's `sortVersion` on `setRootSort`), and send revisions, sort keys/dates, byte sizes, and exact decimals as strings (`"12.50"`), calendar dates as `"YYYY-MM-DD"`, and timestamps as ISO UTC.
 6. **Sort order inherits from ancestors:** Check `rootSort` on the snapshot. If a workspace uses `manual-desc`, newly created children appear newest-first unless you set `childSort: "manual"` on the parent container via `setSort`.
 
 ---
@@ -232,23 +233,25 @@ Fetch the item's current `version` first, then send it as `baseVersion` (see [Co
 
 ### Step 6: Upload attachments (`POST W/items/{id}/attachments`)
 
-Supported formats: JPEG, PNG, GIF, WebP, AVIF, PDF, and UTF-8 TXT, Markdown, or CSV (default 25 MiB limit):
+Supported formats: JPEG, PNG, GIF, WebP, AVIF, PDF, and UTF-8 TXT, Markdown, or CSV (default 25 MiB limit). Use a **fresh `mutationId` per distinct upload**—keep the same `mutationId` and original `baseVersion` only when retrying that exact upload after an ambiguous response:
 
 ```sh
 # File-first item creation (baseVersion=0 requires parentId=root or a parent UUID; subtree keys require a parent UUID)
+CREATE_UPLOAD_MUTATION_ID="$(uuidgen)"
 curl -sS -X POST "$BASE/api/v1/workspaces/$WORKSPACE_ID/items/$NEW_ITEM_ID/attachments" \
   -H "Authorization: Bearer $CMS_API_KEY" \
   -F "file=@./diagram.png" \
-  -F "mutationId=$MUTATION_UUID" \
+  -F "mutationId=$CREATE_UPLOAD_MUTATION_ID" \
   -F "baseVersion=0" \
   -F "parentId=root"
 
-# Attach to an existing item (omit parentId; pass current item.version)
+# Attach to an existing item (omit parentId; pass the item's current version and a fresh mutationId)
+ATTACH_MUTATION_ID="$(uuidgen)"
 curl -sS -X POST "$BASE/api/v1/workspaces/$WORKSPACE_ID/items/$ITEM_ID/attachments" \
   -H "Authorization: Bearer $CMS_API_KEY" \
   -F "file=@./report.pdf" \
-  -F "mutationId=$MUTATION_UUID" \
-  -F "baseVersion=1"
+  -F "mutationId=$ATTACH_MUTATION_ID" \
+  -F "baseVersion=$CURRENT_VERSION"
 ```
 
 ### Step 7: Inspect archived items, history, and receipts

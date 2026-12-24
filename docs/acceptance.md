@@ -76,7 +76,7 @@ Suites: [sorting.test.ts](../apps/web/tests/sorting.test.ts), [tree-bulk.test.ts
 
 Suites: [auth.test.ts](../apps/web/tests/auth.test.ts), [auth-ui.test.ts](../apps/web/tests/auth-ui.test.ts) (with fake Twilio SMS sink).
 
-- **Registration & login:** CSRF enforcement, username/password bounds (8–1,024 chars, rejecting whitespace-only and control chars), concurrent case-insensitive username uniqueness, atomic `Personal` workspace creation, `captureAttempt` handoff, and case-insensitive sign-in.
+- **Registration & login:** CSRF enforcement, username validation (trimmed 1–64 chars, rejecting control/format chars) and password bounds (8–1,024 chars, rejecting whitespace-only and ill-formed strings), concurrent case-insensitive username uniqueness, atomic `Personal` workspace creation, `captureAttempt` handoff, and case-insensitive sign-in.
 - **Auth UI & service worker:** Standalone `/signup` and `/login`, keyboard-accessible tab switcher, 390 px Temporary signup with automatic merge (preserving links, numbers, files, nesting), duplicate-username preservation, failed-signup recovery, `CMS_GUEST=off` / rejected-file fallback, dropped `/register` ack recovery, and service-worker update/reload lifecycle (`Update now`, cache pruning, no first-install reload).
 - **SMS password recovery:** `503 recovery_unavailable` when unconfigured, uniform `200 { requestId }` responses, SHA-256 code storage, PostgreSQL rate caps (5 min/account, 5 per 15 min global, 20/day global), 30-min expiry, concurrent single-use redemption, live revocation of other browser sessions, and Chromium reload/paste/manual-reference flows.
 
@@ -103,7 +103,7 @@ Suites: [api-keys.test.ts](../apps/web/tests/api-keys.test.ts), [api-keys-ui.tes
 
 ### Subtree isolation, atomic batches & transactional revalidation
 
-- `ETag` / `304`, distinct validators across `?root=` vs `cms_s1_...` subtree keys, inherited boundary `rootSort`, `404` on archived roots even with matching `If-None-Match`, `cms_s1_...` rejection on pre-007 validators, archived-subtree `rootItemLabel` omission, internal-only links, and redacted outside history references.
+- `ETag` / `304`, distinct validators across `?root=` vs `cms_s1_...` subtree keys, inherited boundary `rootSort`, `404` on archived roots even with matching `If-None-Match`, `cms_s1_...` rejection on pre-007 validators, archived-subtree `rootItemLabel: null`, internal-only links, and redacted outside history references.
 - `POST W/commands/batch` (1–250 commands): sequential intra-batch visibility, `007 <-> pre-007` single-command `reset` receipt compatibility, per-command error attribution (`commandIndex`, `mutationId`), `changed: false` vs `changed: true` revision semantics, post-rollback committed `stale_version.current`, deferred `content_required` attribution, and idempotent `batchId` retry.
 - `withLiveWriteCredential` / `finalizeLiveWriteCredential`: locks workspace, re-checks authorizing API key or session (`FOR SHARE`) against `clock_timestamp()` both after locking and immediately before `COMMIT` across single/batch commands, uploads, workspace creation, membership changes, transfer commits, guest merges, and transfer archive undo.
 - Archived discovery (`GET W/archived`, `?includeArchived=true`, `canUnarchive`, `hiddenByAncestor`), subtree-bounded SQL filtering, stale unarchive conflict detail, and browser offline sync retiring stale `meta.undo` entries after conflict resolution.
@@ -112,6 +112,6 @@ Suites: [api-keys.test.ts](../apps/web/tests/api-keys.test.ts), [api-keys-ui.tes
 
 ## Known Verification Gaps
 
-- **Unverified in CI / locally:** Real Safari, physical iOS/Android touch devices, browser storage eviction under pressure, live Twilio SMS delivery, live Railway volume/bucket restore drills, sustained multi-user concurrency, simultaneous max-size archive transfers, and cross-region object-store failures.
+- **Unverified in CI / locally:** Real Safari, physical iOS/Android touch devices, browser storage eviction under pressure, live Twilio SMS delivery, live Railway volume/bucket restore drills, sustained multi-user concurrency, simultaneous max-size archive transfers, multi-chunk (>250-command) bulk tree moves/groupings, and cross-region object-store failures.
 - **Intentional product exclusions (not implemented):** Background sync, public invitations, permanent item deletion, rich Markdown editor, UI for managing workspace member grants.
 - **Post-deploy operational checks (per release):** Live `TRUST_PROXY_HOPS` and client IP verification across Cloudflare/Railway hostnames, `GET /api/health` SHA check, `agent_readonly` grant refresh, and live 250-command batch latency checks—tracked in [Operations](operations.md#security-hardening-and-agent-parity-rollout).

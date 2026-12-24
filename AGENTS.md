@@ -42,7 +42,7 @@ Start with [README](README.md), [API Reference](docs/api.md), and [Operations](d
 
 ### Tree ordering
 
-Read [Sorting](docs/sorting.md). Resolve inherited child policies iteratively with the shared order module. Keep exact sort dates as strings. Commit the parent and manual slot together under the workspace lock, verifying both anchors. Multi-item moves and wrapping children into a new parent item normalize nested selections to top-level roots and commit atomically through `POST W/commands/batch` (and atomically in guest mode). Keep signed-in, guest, offline projection, and portable order consistent. A sort policy never counts as content.
+Read [Sorting](docs/sorting.md). Resolve inherited child policies iteratively with the shared order module. Keep exact sort dates as strings. Commit the parent and manual slot together under the workspace lock, verifying both anchors. Multi-item moves and wrapping children into a new parent item normalize nested selections to top-level roots and submit via `POST W/commands/batch` (atomic per request up to `MAX_BATCH_COMMANDS` = 250 commands, i.e., up to 250 moves or 249 wrapped children; larger signed-in operations split across sequential requests, while guest mode persists the full operation locally). Keep signed-in, guest, offline projection, and portable order consistent. A sort policy never counts as content.
 
 ### Portable backups & temporary editing
 

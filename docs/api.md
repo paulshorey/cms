@@ -57,15 +57,15 @@ All authenticated routes below except `GET /me` are **session-only** (API keys r
 
 ### API key administration (session-only)
 
-| Request                                   | Description                                                                                                                                                    |
-| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api-keys`                           | List account API keys (metadata, prefix, `rootItemLabel`, `lastUsedIp`, and `inaccessibleWorkspaces` count)                                                    |
-| `POST /api-keys`                          | Mint key: `name`, `scope` (`read` \| `write`), `allWorkspaces`, `workspaceIds`, optional `rootItemId`/`expiresInDays`/`operationId`, `currentPassword` (`201`) |
-| `POST /api-keys/{keyId}/rotate`           | Revoke key and mint replacement atomically: `currentPassword`, optional `expiresInDays`, `operationId`, and `expected*` grant assertions (`201`)               |
-| `DELETE /api-keys/{keyId}`                | Soft-revoke one owned API key (optional `?operationId=`)                                                                                                       |
-| `POST /api-keys/revoke-all`               | Soft-revoke all active API keys (optional `{ operationId }`)                                                                                                   |
-| `GET /api-keys/operations/{operationId}`  | Read-only status of a tracked key operation (`pending`, `committed`, `cancelled`, or `unknown`; never returns plaintext tokens)                                |
-| `POST /api-keys/operations/{operationId}` | Reconcile an interrupted operation (`{ kind, targetKeyId }`): returns live status or tombstones an unadmitted/expired attempt as `cancelled`                   |
+| Request                                   | Description                                                                                                                                                                                                                       |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api-keys`                           | List account API keys (metadata, prefix, `rootItemLabel`, `lastUsedIp`, and `inaccessibleWorkspaces` count)                                                                                                                       |
+| `POST /api-keys`                          | Mint key: `name`, `scope` (`read` \| `write`), `allWorkspaces`, `workspaceIds`, optional `rootItemId` (requires `allWorkspaces: false` and exactly one workspace ID) / `expiresInDays` / `operationId`, `currentPassword` (`201`) |
+| `POST /api-keys/{keyId}/rotate`           | Revoke key and mint replacement atomically: `currentPassword`, optional `expiresInDays`, `operationId`, and `expected*` grant assertions (`201`)                                                                                  |
+| `DELETE /api-keys/{keyId}`                | Soft-revoke one owned API key (optional `?operationId=`)                                                                                                                                                                          |
+| `POST /api-keys/revoke-all`               | Soft-revoke all active API keys (optional `{ operationId }`)                                                                                                                                                                      |
+| `GET /api-keys/operations/{operationId}`  | Read-only status of a tracked key operation (`pending`, `committed`, `cancelled`, or `unknown`; never returns plaintext tokens)                                                                                                   |
+| `POST /api-keys/operations/{operationId}` | Reconcile an interrupted operation (`{ kind, targetKeyId }`): returns live status or tombstones an unadmitted/expired attempt as `cancelled`                                                                                      |
 
 ---
 
@@ -138,21 +138,21 @@ On `409 stale_version`, the response includes `current` (the latest committed au
 - **`write` keys:** Additionally allowed on `W/commands`, `W/commands/batch`, attachment uploads, `W/archived`, `W/items/{id}?includeArchived=true`, unarchiving, history, and receipts within scope.
 - **Session-only isolation:** API keys never have owner or account-admin access (`/account/*`, `/sessions*`, `/api-keys*`, `POST /workspaces`, `W/members*`, `/transfers/*`, `/guest/*`, and `/logout` all return `403 session_required`).
 - **Subtree keys (`cms_s1_...`):**
+  - Setting `rootItemId` requires `allWorkspaces: false` and exactly one distinct workspace in `workspaceIds` (otherwise `422 invalid_root_scope`).
   - The `cms_s1_...` prefix ensures pre-007 deployments reject subtree tokens (`401 invalid_token`) rather than widening them to full-workspace access.
   - `GET W/snapshot` defaults to `rootItemId`, masks `items[0].parentId` to `null`, and rejects `?root=` outside the subtree (`404`).
   - `W/items/{id}` filters `outgoing` and `backlinks` to endpoints inside the subtree.
   - Writes cannot create root-level siblings (`parentId: null`), move or archive `rootItemId` itself, link outside the subtree, or run `setRootSort` (`403 insufficient_scope` / `404 unavailable`).
   - Moving an item into a scoped subtree grants its `write` keys access to the item's text revision timeline (matching `restoreText`), while `GET W/items/{id}/history/{version}` redacts outside `parentId`, `previousParent`, and `targetId` references to `null`.
-  - Archiving `rootItemId` from a full-workspace session immediately hides the subtree (`404`) and omits `rootItemLabel` from `GET /api-keys`.
+  - Archiving `rootItemId` from a full-workspace session immediately hides the subtree (`404`), and `GET /api-keys` returns `rootItemLabel: null` whenever `rootItemId` is archived or hidden by an archived ancestor.
 - **Transactional credential revalidation:** Every workspace write (`W/commands`, `W/commands/batch`, uploads, membership changes, and transfer/guest commits) re-checks the authorizing API key or browser session against `clock_timestamp()` both after acquiring the lock and immediately before commit so revoked, rotated, or expired credentials cannot commit in-flight writes.
 
 ### Atomic batch writes (`POST W/commands/batch`)
 
 - Accepts `{ batchId, commands }` with 1–250 commands, distinct `mutationId`s (none matching `batchId`), and a 2 MiB JSON request-body ceiling (oversized requests return `413 too_large` before execution).
 - Runs all commands sequentially inside one workspace lock and database transaction. Earlier commands (such as creating a parent) are immediately visible to later commands in the same batch.
-- Any failure rolls back the entire batch and reports `commandIndex` (and `mutationId` when valid):
-  - Includes schema errors, `duplicate_mutation`, inner `mutation_reused`, and deferred `content_required` (attributed to the last content-modifying command on the first item left empty, ignoring structural `move`, `setSort`, and `setArchived`).
-  - On `409 stale_version`, `current` reflects the committed post-rollback state (using active detail first, falling back to archived-inclusive detail for unarchive conflicts, or omitted if the item only existed inside the rolled-back batch).
+- A failed batch rolls back completely with no partial changes. Failures attributable to an individual command report `commandIndex` (and `mutationId` when valid)—including per-command schema errors, `duplicate_mutation`, inner `mutation_reused`, and deferred `content_required` (attributed to the last content-modifying command on the first item left empty, ignoring structural `move`, `setSort`, and `setArchived`). Envelope, authentication, request-size (`413`), and batch-level receipt (`batchId` reuse) failures may omit both fields.
+  - On `409 stale_version`, `current` reflects the committed post-rollback state (using active detail first, falling back to archived-inclusive detail for unarchive conflicts, or omitted if the item only existed inside the rolled-back batch or is inaccessible).
 - A batch with `changed: true` advances `workspaces.revision` once. An all-no-op batch (`changed: false`) records both individual and `batchId` receipts without bumping `workspaces.revision` (preserving `ETag` caches).
 
 ### Archived discovery & recovery
@@ -194,7 +194,7 @@ Snapshots include `rootSort`, `sortVersion`, and preorder `items` (each with nul
 - **Allowed modes:** `manual`, `created`, `modified`, `name`, and their `-desc` variants.
 - **`setSort`:** Targets a parent item's `id` and `version`. Pass `mode: null` to inherit.
 - **`setRootSort`:** Targets the workspace UUID as `itemId` and `sortVersion` as `baseVersion` (creates no item).
-- **`reset`:** Optional list of reviewed active descendants (`[{ id, version }]`) whose explicit `childSort` overrides are cleared atomically in the same revision bump.
+- **`reset`:** Optional list (`[{ id, version }]`, max 10,000 entries) that must match the **complete** set of active descendants with explicit `childSort` overrides; missing, extra, duplicate, or stale entries fail with `409 sorting_changed`, otherwise all overrides clear atomically in one revision bump.
 - **Ordered `move`:** Exclude the moving row from the destination first. In manual modes (`"manual"` or `"manual-desc"`), pass the adjacent display-order siblings as `afterId` (preceding) and `beforeId` (following), using `null` at boundaries:
 
 ```json

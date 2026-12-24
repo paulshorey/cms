@@ -49,9 +49,9 @@ Moving preserves the entire subtree, links, attachments, and explicit child over
 
 Check the boxes on multiple saved rows in **Text tree** (or `Shift+click` checkboxes to select a range), then drag any selected six-dot handle—or press `Space` on a selected handle for keyboard placement—to move all selected branches together:
 
-- Selected items keep their current relative order at the destination (before a sibling, after a sibling, inside another parent item, or at the workspace root).
+- **Manual destinations** preserve the selected branches' relative display order (before a sibling, after a sibling, inside another parent item, or at the workspace root). **Automatically sorted destinations** apply their own sort policy (skipping selected items already under that parent).
 - If both a parent item and one of its descendants are selected, the parent moves with its subtree intact rather than flattening descendants out of it.
-- Choose **Group into new item…** in the selection bar to create a new parent item and move the selected branches inside it, or **Clear** to reset the selection.
+- Choose **Group into new item…** in the selection bar to create a new parent item under the **first selected top-level item's parent** and move the selected branches inside it, or **Clear** to reset the selection.
 
 ## Move all children into a new parent item
 
@@ -59,12 +59,12 @@ Because folders and categories in Outline are parent items, you can insert a new
 
 - In **Text tree**, open **…** on a saved item and choose **Move … children into new item…**.
 - In **Item** view, choose **Move children into new item…** under **Children**.
-- Enter non-empty text for the new parent item and choose **Create & move**. Outline creates the new child item and moves every active child into it atomically while preserving existing order and subtrees. Archived children stay archived under the original parent.
+- Enter non-empty text for the new parent item and choose **Create & move**. Outline creates the new child item and moves every active child into it while preserving subtrees (and existing order in manual mode). Archived children stay archived under the original parent.
 
 ## Offline behavior & fractional positioning
 
 - Sorting, single/multi-item moves, and new-parent groupings all work offline from a prepared copy and in Temporary workspaces—wait for **Saved on this device** before reloading.
-- Multi-item moves and new-parent groupings commit atomically in a single workspace transaction (`POST /api/v1/workspaces/:w/commands/batch`). If another device changed the destination or an item while disconnected, the server rejects the whole grouped change cleanly without half-moving the tree—cancel that operation, sync, and try again (later queued edits stay available for review).
+- **Batch atomicity in signed-in workspaces:** Multi-item moves and new-parent groupings submit through `POST /api/v1/workspaces/:w/commands/batch`. Each request commits atomically: up to **250** moved items, or a new-parent grouping of up to **249** children (1 `create` + 249 `move` commands), fits in a single workspace transaction. Larger signed-in operations are split into multiple sequential requests, so earlier batches can remain committed if a later batch conflicts (`409`). When a conflict occurs, cancel the failed operation, sync, and review the refreshed tree before retrying (later queued edits remain available for review). Temporary workspaces apply and persist the full operation locally in IndexedDB.
 - **Manual positioning internals:** Initial positions use creation time in Unix milliseconds. End drops extend the range by `1,000` ms; interior drops take the exact midpoint using decimal strings (skipping hidden archived siblings). Only the moved item updates. Precision is capped at **1,024 fractional digits**—if a gap is exhausted (`409 position_exhausted`), move a neighboring item first to widen the gap.
 
 See [Sorting commands](api.md#sorting-commands) for the HTTP write contract and [Content backups](backups.md#sorting-preservation) for how ordering travels across ZIP exports and restores.
