@@ -23,8 +23,37 @@ import { Auth } from "./auth";
 import { AccountModal } from "./account";
 import type { ExternalAuthLoss } from "./api-key-lifecycle";
 import { ApiKeysModal } from "./api-keys";
-import { ApiDocs } from "./api-docs";
 import "./style.css";
+
+const ApiDocs = React.lazy(() =>
+  import("./api-docs").then((m) => ({ default: m.ApiDocs })),
+);
+
+class DocsBoundary extends React.Component<
+  { children: React.ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (this.state.failed)
+      return (
+        <main className="docs-main">
+          <h1>Couldn’t load API docs</h1>
+          <p>
+            A newer version of Outline may have deployed. Reload to fetch the
+            latest bundle, or open <a href="/docs/skill.md">/docs/skill.md</a>.
+          </p>
+          <button type="button" onClick={() => location.reload()}>
+            Reload
+          </button>
+        </main>
+      );
+    return this.props.children;
+  }
+}
 
 function isDocsPath(pathname: string) {
   return (
@@ -661,7 +690,11 @@ function App() {
     return (
       <>
         {updateNotice}
-        <ApiDocs me={me ?? undefined} />
+        <DocsBoundary>
+          <React.Suspense fallback={<main>Loading API docs…</main>}>
+            <ApiDocs me={me ?? undefined} />
+          </React.Suspense>
+        </DocsBoundary>
       </>
     );
   }

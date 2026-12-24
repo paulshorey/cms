@@ -71,6 +71,11 @@ import {
   type WriteCredentialGuard,
 } from "@cms/core";
 import {
+  buildAgentSkillMarkdown,
+  buildLlmsTxt,
+  safeOriginFromHost,
+} from "@cms/core/docs";
+import {
   apiKeyNameSchema,
   apiKeyScopeSchema,
   base,
@@ -1832,6 +1837,30 @@ export function application({
   }
   app.use("/api", () => {
     throw new Fault(404, "unavailable");
+  });
+  function publicOrigin(req: Request) {
+    const host = req.get("host");
+    const https = Boolean(
+      secure ||
+      (privateHost && host && isTailscaleHostHeader(host, privateHost)),
+    );
+    return safeOriginFromHost(host, https);
+  }
+  app.get("/docs/skill.md", (req, res) => {
+    res
+      .type("text/markdown; charset=utf-8")
+      .set("Cache-Control", "no-cache")
+      .set("X-Content-Type-Options", "nosniff")
+      .vary("Host")
+      .send(buildAgentSkillMarkdown(publicOrigin(req)));
+  });
+  app.get("/llms.txt", (req, res) => {
+    res
+      .type("text/plain; charset=utf-8")
+      .set("Cache-Control", "no-cache")
+      .set("X-Content-Type-Options", "nosniff")
+      .vary("Host")
+      .send(buildLlmsTxt(publicOrigin(req)));
   });
   app.use(express.static("dist", { index: false }));
   app.get("/{*path}", (_req, res) =>

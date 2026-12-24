@@ -1,6 +1,6 @@
 # HTTP API v1
 
-> **Using this API as an AI agent or backend script?** Start with the **[API Quickstart](api-quickstart.md)** for base URLs, copy-paste `curl` recipes, and content conventions—or open `/docs` (`/docs/api`) on any running Outline server for interactive snippets and a downloadable `SKILL.md`. Authenticate automated clients with a scoped Bearer token (e.g., `CMS_API_KEY`) against your deployment URL (`CMS_API_URL`).
+> **Using this API as an AI agent or backend script?** Start with the **[API Quickstart](api-quickstart.md)** for base URLs, copy-paste `curl` recipes, and content conventions—or open `/docs` (`/docs/api`) on any running Outline server for interactive snippets, or fetch raw Markdown directly from `GET /docs/skill.md` (indexed at `GET /llms.txt`). Authenticate automated clients with a scoped Bearer token (e.g., `CMS_API_KEY`) against your deployment URL (`CMS_API_URL`).
 
 ---
 

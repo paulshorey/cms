@@ -34,7 +34,7 @@ The [CMS Railway project](https://railway.com/project/4aca05eb-4793-4607-b6d1-fb
 
 ### Account provisioning & registration
 
-- The initial migration with `OWNER_PASSWORD` provisions `paul` and a `Personal` workspace once. Passwords use salted `scrypt` hashes; usernames are case-insensitively unique.
+- The initial migration with `OWNER_PASSWORD` provisions `OWNER_USERNAME` (default `paul`) and a `Personal` workspace once. Passwords use salted `scrypt` hashes; usernames are case-insensitively unique.
 - **Public signup (`POST /api/v1/register`):** Controlled by `CMS_REGISTRATION`:
   - `open` (default): anyone can register with an 8–1,024 char password.
   - `invite`: requires `CMS_SIGNUP_CODE` (8+ chars, constant-time checked).

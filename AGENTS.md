@@ -6,7 +6,7 @@ Choose the track that matches your task.
 
 If you are reading, organizing, or writing CMS notes—or troubleshooting the UI as a user—rather than changing code:
 
-1. Read **[API Quickstart](docs/api-quickstart.md)** for base URLs, Bearer auth (`$CMS_API_URL` and `$CMS_API_KEY`), copy-paste `curl` recipes, and response shapes. A live browser reference with a copyable `SKILL.md` is also served at `/docs`.
+1. Read **[API Quickstart](docs/api-quickstart.md)** for base URLs, Bearer auth (`$CMS_API_URL` and `$CMS_API_KEY`), copy-paste `curl` recipes, and response shapes. Any running server also exposes live interactive docs at `/docs`, raw agent skill Markdown at `GET /docs/skill.md`, and an index at `GET /llms.txt`.
 2. For browser UI testing against a shared test account, use `$CMS_TEST_USERNAME` and `$CMS_TEST_PASSWORD` (at `$CMS_TEST_URL`, falling back to `$CMS_API_URL`) rather than hardcoding credentials. On local dev machines that store env vars in `~/.secrets.sh`, load them under `bash --noprofile --norc` and never print API keys or production secrets.
 3. Skip dependency installs, builds, migrations, and Playwright tests.
 4. Follow the content conventions:
@@ -27,9 +27,9 @@ Start with [README](README.md), [API Reference](docs/api.md), and [Operations](d
 
 ### Where changes belong
 
-- **`apps/`** — Deployable entry points. Today this is only `apps/web`, where Express serves the built React shell, same-origin session, `/docs` API docs page, and `/api/v1`. The plain `<textarea>` is replaceable; keep durable edits in the sync layer when adding a richer editor.
-- **`lib/*`** — Reusable workspace packages with their own manifest, TypeScript config, and workspace dependencies. Browser code imports only pure `@cms/core/model` and `@cms/core/portable`. Server code imports domain logic, SQL, locking, and history from `@cms/core`. Never import a sibling checkout by path.
-- **`docs/`** — Documentation. Update API examples (`docs/api.md`, `docs/api-quickstart.md`, and the live `/docs` page in `apps/web/src/api-docs.tsx`), recovery behavior, deployed configuration, and `docs/acceptance.md` alongside code changes.
+- **`apps/`** — Deployable entry points. Today this is only `apps/web`, where Express serves the built React shell, same-origin session, `/docs` (plus raw `/docs/skill.md` and `/llms.txt`), and `/api/v1`. The plain `<textarea>` is replaceable; keep durable edits in the sync layer when adding a richer editor.
+- **`lib/*`** — Reusable workspace packages with their own manifest, TypeScript config, and workspace dependencies. Browser code imports only pure entry points (`@cms/core/model`, `@cms/core/order`, `@cms/core/layout`, `@cms/core/portable`, `@cms/core/docs`). Server code imports domain logic, SQL, locking, and history from `@cms/core`. Never import a sibling checkout by path.
+- **`docs/`** — Documentation. Update API examples (`docs/api.md`, `docs/api-quickstart.md`, `lib/core/src/docs.ts`, and `apps/web/src/api-docs.tsx`), recovery behavior, deployed configuration, and `docs/acceptance.md` alongside code changes. `lib/core/src/docs.test.ts` checks Markdown links/anchors and validates documented JSON commands against live Zod schemas, and `pnpm check` enforces `prettier --check .`.
 - Update root `turbo.json` tasks and `.railway/railway.ts` watch paths when adding packages.
 
 ### Core invariants

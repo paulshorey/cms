@@ -3,7 +3,7 @@
 Outline's HTTP API v1 is designed to be used directly by AI agents and automated scripts (such as website backends). Configure `CMS_API_URL` and a scoped Bearer token in `CMS_API_KEY` to get started.
 
 - **Full specification:** [HTTP API v1 Reference](api.md) (all endpoints, exact schemas, error codes, and browser-session routes).
-- **Interactive web docs & copyable `SKILL.md`:** Open `/docs` (or `/docs/api`) on any running Outline server for cURL / TypeScript / Python snippets and a pre-filled AI agent skill.
+- **Interactive web docs & raw `SKILL.md`:** Open `/docs` (or `/docs/api`) on any running Outline server for cURL / TypeScript / Python snippets, or fetch the pre-filled AI agent skill directly with `curl -sS "$BASE/docs/skill.md"` (indexed at `/llms.txt`).
 
 ---
 

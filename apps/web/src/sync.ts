@@ -12,6 +12,7 @@ import {
   type Space,
 } from "@cms/core/model";
 import { apply, affected, createsItem, indexTree } from "./tree";
+import { chunkBatchCommands } from "./tree-ops";
 import { request, HttpError, uuid, digest } from "./http";
 
 type Entry = {
@@ -503,10 +504,8 @@ export class Sync {
       }
       sim = next;
     }
-    for (let i = 0; i < prepared.length; i += MAX_BATCH_COMMANDS) {
-      const chunk = prepared.slice(i, i + MAX_BATCH_COMMANDS);
-      const batchId = chunk.length > 1 ? uuid() : undefined;
-      for (const item of chunk) {
+    for (const { batchId, items } of chunkBatchCommands(prepared, uuid)) {
+      for (const item of items) {
         queue.push({
           ...item,
           seq: this.meta.next++,

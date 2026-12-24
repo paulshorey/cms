@@ -8,7 +8,7 @@ Run `pnpm verify` after installing Chromium (`pnpm --filter @cms/web exec playwr
 
 ## Core Workspace, Sync & Offline (`T01–T20`)
 
-Suites: [domain.test.ts](../apps/web/tests/domain.test.ts), [browser.test.ts](../apps/web/tests/browser.test.ts), [tree-views.test.ts](../apps/web/tests/tree-views.test.ts), [restore.test.ts](../apps/web/tests/restore.test.ts), [model.test.ts](../lib/core/src/model.test.ts).
+Suites: [domain.test.ts](../apps/web/tests/domain.test.ts), [browser.test.ts](../apps/web/tests/browser.test.ts), [tree-views.test.ts](../apps/web/tests/tree-views.test.ts), [restore.test.ts](../apps/web/tests/restore.test.ts), [model.test.ts](../lib/core/src/model.test.ts), [docs.test.ts](../lib/core/src/docs.test.ts).
 
 | Scenario  | Verified behavior                                                                                                                                                                                                                                       |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -59,7 +59,7 @@ Suites: [guest-api.test.ts](../apps/web/tests/guest-api.test.ts), [guest-ui.test
 
 ---
 
-## Nested Sorting, Multi-Select & Movement (`T21–T30`)
+## Nested Sorting, Multi-Select & Movement (`T21–T31`)
 
 Suites: [sorting.test.ts](../apps/web/tests/sorting.test.ts), [tree-bulk.test.ts](../apps/web/tests/tree-bulk.test.ts).
 
@@ -68,6 +68,7 @@ Suites: [sorting.test.ts](../apps/web/tests/sorting.test.ts), [tree-bulk.test.ts
 - `T25–T26`: Migration `004` upgrade on populated pre-004 schema; 390 px touch emulation typing smoothly across name-sorted reordering.
 - `T27`: Racing two insertions in one gap and 40 successive narrow placements without rewriting neighbors; verified hidden manual order survives restore into another account.
 - `T28–T30`: Pure multi-move and grouping planners across `manual`, `manual-desc`, and automatic sort modes (non-contiguous reorders, parent+descendant normalization, cycle rejection, empty-text validation), plus Chromium desktop and 390 px mobile flows: checkbox and `Shift+click` range selection, dragging multiple branches into a parent/sibling/root, keyboard multi-move, **Group into new item…**, **Move children into new item…** (from Text tree **…** and Item view), atomic `POST W/commands/batch` single-revision sync, offline reload + replay, batch conflict recovery without losing later drafts, and Temporary/guest persistence.
+- `T31`: Pure chunking boundary tests verifying 249 wrapped children fit in one 250-command batch while 250 wrapped children (and 251 moves) split into a 250-command batch plus a trailing single-command request (`batchId` omitted).
 - **Local scale observation:** On 5,000 items / 100 levels / 10,000 links in Chromium, sign-in to ready took 1.1 s, drag-to-sync 647 ms, and descending name sort 736 ms.
 
 ---
@@ -99,7 +100,7 @@ Suites: [api-keys.test.ts](../apps/web/tests/api-keys.test.ts), [api-keys-ui.tes
 - Password step-up confirmation, `FOR SHARE` membership/ancestor locking alongside unrelated workspace writes, account-level `FOR NO KEY UPDATE` serialization, execution-leased `operationId` tracking (5-min `pending` lease, 24-hour `committed`/`cancelled` retention, `POST /api-keys/operations/:operationId` tombstoning, replayed `revoke-all` receipts), expired-key rotation/TTL renewal, `inaccessibleWorkspaces` counts, and `409 scope_changed` / `409 scope_unavailable` rollbacks.
 - Account & API-key admin transaction guards: `withVerifiedAccount` (`accounts` `FOR NO KEY UPDATE` + `session` `FOR SHARE` + `SET CONSTRAINTS ALL IMMEDIATE` + pre-commit `clock_timestamp()` check), atomic `DELETE ... RETURNING` checks in `changeAccountPassword` and `revokeOtherAccountSessions`, and pre/post-delete session checks in `revokeAccountSession`.
 - 390 px **API keys** modal: per-workspace subtree preservation, draft-generation guards against stale `201` responses and live `/me` scope changes, ancestor-path disambiguation, fail-closed subtree discovery, one-time token copy confirmation across all dismiss/switch paths, generation-ordered inventory reconciliation (`Last known keys` / `Locally updated keys` labeling), and `$CMS_API_KEY` curl usage snippet.
-- 390 px **Interactive `/docs` & `/docs/api` page** (`api-docs-ui.test.ts`): public access without sign-in, dynamic live origin display, zero horizontal overflow on mobile, cURL/TypeScript/Python tab switching, collapsed-by-default AI Agent Skill Markdown copy/expand/collapse, and navigation links from `/login`, workspace header **API docs**, and the **API keys** modal.
+- 390 px **Interactive `/docs`, `/docs/skill.md` & `/llms.txt`** (`api-docs-ui.test.ts`, `docs.test.ts`): public access without sign-in, dynamic live origin display with safe `Host` validation, zero horizontal overflow on mobile, lazy-loaded `/docs` route, cURL/TypeScript/Python tab switching, shared `@cms/core/docs` AI Agent Skill served identically via `/docs` and `GET /docs/skill.md` (with `GET /llms.txt` index and service-worker navigation bypass), navigation links from `/login`, workspace header **API docs**, and the **API keys** modal, plus automated Markdown link/anchor and Zod command-payload validation.
 
 ### Subtree isolation, atomic batches & transactional revalidation
 
@@ -112,6 +113,6 @@ Suites: [api-keys.test.ts](../apps/web/tests/api-keys.test.ts), [api-keys-ui.tes
 
 ## Known Verification Gaps
 
-- **Unverified in CI / locally:** Real Safari, physical iOS/Android touch devices, browser storage eviction under pressure, live Twilio SMS delivery, live Railway volume/bucket restore drills, sustained multi-user concurrency, simultaneous max-size archive transfers, multi-chunk (>250-command) bulk tree moves/groupings, and cross-region object-store failures.
+- **Unverified in CI / locally:** Real Safari, physical iOS/Android touch devices, browser storage eviction under pressure, live Twilio SMS delivery, live Railway volume/bucket restore drills, sustained multi-user concurrency, simultaneous max-size archive transfers, end-to-end browser multi-chunk (>250-command) conflict recovery, and cross-region object-store failures.
 - **Intentional product exclusions (not implemented):** Background sync, public invitations, permanent item deletion, rich Markdown editor, UI for managing workspace member grants.
 - **Post-deploy operational checks (per release):** Live `TRUST_PROXY_HOPS` and client IP verification across Cloudflare/Railway hostnames, `GET /api/health` SHA check, `agent_readonly` grant refresh, and live 250-command batch latency checks—tracked in [Operations](operations.md#security-hardening-and-agent-parity-rollout).

@@ -29,8 +29,8 @@ pnpm dev
 
 - `pnpm dev` applies pending migrations (`pnpm db:migrate`), builds the client shell, and starts the server.
 - `pnpm start` checks `schema_migrations` before listening and exits non-zero if required migrations are missing.
-- Open [http://localhost:4380](http://localhost:4380) (or `:5300` under `local-dev`) to type immediately in **Temporary**, or sign in as `paul` with the initial `OWNER_PASSWORD` (provisioned once during the first migration; changing it later leaves the existing account unchanged).
-- Optional: run `pnpm db:seed` to add a three-level example branch to `paul`'s Personal workspace.
+- Open [http://localhost:4380](http://localhost:4380) (or `:5300` under `local-dev`) to type immediately in **Temporary**, or sign in as `OWNER_USERNAME` (default `paul`) with the initial `OWNER_PASSWORD` (provisioned once during the first migration; changing it later leaves the existing account unchanged).
+- Optional: run `pnpm db:seed` to add a three-level example branch to the owner's Personal workspace.
 - Development serves the same offline service worker as production. Rebuild after frontend edits and click **Update now** (or close and reopen all tabs) to activate the waiting shell.
 
 ## Start without an account
@@ -67,7 +67,7 @@ Use **Backup & restore** in the header for a whole workspace, or **Backup** / **
 
 ## API keys, interactive docs & account security
 
-- **Interactive API & AI Agent docs (`/docs` or `/docs/api`):** Public web guide linked from the workspace header (**API docs**), `/login`, and the **API keys** modal. Shows the live server base URL, cURL / TypeScript / Python examples, and a one-click copyable/downloadable AI agent `SKILL.md`.
+- **Interactive API & AI Agent docs (`/docs`, `/docs/api`, `/docs/skill.md`, `/llms.txt`):** Public web guide linked from the workspace header (**API docs**), `/login`, and the **API keys** modal. Shows the live server base URL, cURL / TypeScript / Python examples, and a one-click copyable/downloadable AI agent `SKILL.md`—also fetchable directly as raw Markdown at `GET /docs/skill.md` and indexed at `GET /llms.txt`.
 - **API keys (workspace header → API keys):** Confirm your password to mint or rotate scoped Bearer tokens for AI agents and website backends:
   - `cms_k1_...` — workspace-level keys (`allWorkspaces` or explicit workspace allowlist)
   - `cms_s1_...` — subtree-scoped keys pinned to one `rootItemId`
