@@ -1,4 +1,4 @@
-import { useContext, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowSquareOut,
@@ -61,7 +61,18 @@ export function ItemMenu({
 }) {
   const [panel, setPanel] = useState<SubPanel>("actions");
   const [term, setTerm] = useState("");
+  const actionsRef = useRef<HTMLDivElement>(null);
+  const previousPanelRef = useRef<SubPanel>("actions");
   const transfers = useContext(TransferContext);
+  useEffect(() => {
+    const prev = previousPanelRef.current;
+    previousPanelRef.current = panel;
+    if (panel === "actions" && prev !== "actions") {
+      actionsRef.current
+        ?.querySelector<HTMLElement>("button:not(:disabled), a[href]")
+        ?.focus();
+    }
+  }, [panel]);
   const item = tree.visible.get(id);
   if (!item || !anchor.isConnected) return null;
 
@@ -159,15 +170,18 @@ export function ItemMenu({
                   disabled={!editing}
                   onClick={() => {
                     const targetId = uuid();
-                    sync.enqueue({
-                      op: "create",
-                      itemId: targetId,
-                      data: {
-                        body: term.trim(),
-                        parentId: item.parentId,
-                      },
-                    });
-                    onLink(item.id, targetId);
+                    if (
+                      sync.enqueue({
+                        op: "create",
+                        itemId: targetId,
+                        data: {
+                          body: term.trim(),
+                          parentId: item.parentId,
+                        },
+                      })
+                    ) {
+                      onLink(item.id, targetId);
+                    }
                     onClose();
                   }}
                 >
@@ -206,6 +220,7 @@ export function ItemMenu({
         </div>
       ) : (
         <div
+          ref={actionsRef}
           className="item-menu-panel"
           role="dialog"
           aria-label={"Options for " + itemName}

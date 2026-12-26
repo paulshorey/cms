@@ -296,7 +296,7 @@ export function Sidebar({
   onSelectItem: (id: string) => void;
   onAdd: (parentId: string | null, inlineSidebar?: boolean) => void;
   onEditText: (item: Item, body: string) => void;
-  onDiscardBlankDraft: (id: string) => void;
+  onDiscardBlankDraft: (id: string) => string | undefined;
   onOpenItemMenu: (target: ItemMenuTarget) => void;
   onOpenSortMenu: (target: MenuTarget) => void;
   onGroupSelected: (itemIds: string[], clear: () => void) => void;
@@ -380,8 +380,10 @@ export function Sidebar({
     if (!el) return;
     const box = list.getBoundingClientRect();
     const rowBox = el.getBoundingClientRect();
-    if (rowBox.top < box.top || rowBox.bottom > box.bottom) {
-      el.scrollIntoView({ block: "nearest" });
+    if (rowBox.top < box.top) {
+      list.scrollTop -= box.top - rowBox.top;
+    } else if (rowBox.bottom > box.bottom) {
+      list.scrollTop += rowBox.bottom - box.bottom;
     }
   }, [activeId, draftId, searchActive]);
 
@@ -391,6 +393,7 @@ export function Sidebar({
     savedSet,
     editing,
     restoring,
+    activeId,
     armedSidebarId,
     draftId,
     sync,
@@ -409,6 +412,7 @@ export function Sidebar({
     savedSet,
     editing,
     restoring,
+    activeId,
     armedSidebarId,
     draftId,
     sync,
@@ -457,7 +461,12 @@ export function Sidebar({
     },
     clickTitle: (id) => {
       const cur = latestRef.current;
-      if (cur.armedSidebarId === id && cur.editing && !cur.restoring.has(id)) {
+      if (
+        cur.armedSidebarId === id &&
+        cur.activeId === id &&
+        cur.editing &&
+        !cur.restoring.has(id)
+      ) {
         cur.setEditingSidebarId(id);
         return;
       }
@@ -471,16 +480,17 @@ export function Sidebar({
     finishInlineEdit: (id, focusTitle) => {
       const cur = latestRef.current;
       cur.setEditingSidebarId((prev) => (prev === id ? undefined : prev));
+      let focusId: string | undefined = id;
       if (cur.draftId === id) {
-        cur.onDiscardBlankDraft(id);
+        focusId = cur.onDiscardBlankDraft(id);
       } else if (cur.sync.meta.queue.length && cur.sync.online) {
         void cur.sync.sync();
       }
-      if (focusTitle) {
+      if (focusTitle && focusId) {
         requestAnimationFrame(() => {
           canvas.current
             ?.querySelector<HTMLButtonElement>(
-              '[data-item-id="' + id + '"] button.title',
+              '[data-item-id="' + focusId + '"] button.title',
             )
             ?.focus();
         });
@@ -757,7 +767,7 @@ export function Sidebar({
                 depth={depth}
                 name={itemName}
                 active={i.id === activeId}
-                armed={i.id === armedSidebarId}
+                armed={i.id === armedSidebarId && i.id === activeId}
                 inlineEditing={editingSidebarId === i.id}
                 fresh={i.id === draftId}
                 disabled={!editing || restoring.has(i.id)}

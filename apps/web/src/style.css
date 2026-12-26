@@ -539,6 +539,27 @@ button.quiet:hover:not(:disabled) {
     width: 65%;
   }
 }
+@media (max-width: 730px), (pointer: coarse) {
+  .row {
+    min-height: 34px;
+    gap: 4px;
+  }
+  .row .toggle,
+  .row .move-grip,
+  .row .item-options {
+    width: 28px;
+    min-width: 28px;
+    height: 30px;
+  }
+  .row .select-item {
+    width: 18px;
+    height: 18px;
+    margin: 6px 3px 0;
+  }
+  .row .title {
+    padding: 0.3rem 0.25rem;
+  }
+}
 .view-switch {
   display: flex;
   padding: 3px;
@@ -621,12 +642,6 @@ button.quiet:hover:not(:disabled) {
   scroll-margin-top: 0.75rem;
   border-bottom: 1px solid #e4eae2;
 }
-.preview-item.selected {
-  background: #f4f9f1;
-}
-.preview-item:target {
-  background: #f9f3db;
-}
 .preview-item[data-depth="0"] {
   margin-top: 0.55rem;
   border-top: 2px solid var(--green);
@@ -638,6 +653,13 @@ button.quiet:hover:not(:disabled) {
     1.08rem Georgia,
     serif;
   line-height: 1.45;
+}
+.preview-item.selected {
+  background: #e5f1e7;
+  box-shadow: inset 2px 0 0 var(--green);
+}
+.preview-item:target {
+  background: #f9f3db;
 }
 .preview-item:first-child {
   margin-top: 0;
@@ -697,6 +719,11 @@ button.quiet:hover:not(:disabled) {
 }
 .preview-textarea:focus-visible {
   outline-offset: 0;
+}
+@supports not (field-sizing: content) {
+  .preview-textarea {
+    overflow-y: auto;
+  }
 }
 .preview-save {
   position: absolute;

@@ -86,6 +86,12 @@ export function SortPanel({
       className="sort-panel"
       role="dialog"
       aria-label={item ? "Sort children" : "Sort workspace"}
+      onKeyDown={(e) => {
+        if (onBack && e.key === "Escape") {
+          e.stopPropagation();
+          onBack();
+        }
+      }}
     >
       <div className="sort-heading">
         {onBack && (

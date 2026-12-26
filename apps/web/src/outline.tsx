@@ -239,6 +239,7 @@ export function Outline({
     id: string;
     parentId: string | null;
     body: string;
+    previousId?: string;
   }>();
   const [collapsed, setCollapsed] = useState(new Set<string>());
   const [branchRoot, setBranchRoot] = useState<string>();
@@ -275,7 +276,11 @@ export function Outline({
   const snapshot = sync.view!;
   const tree = indexTree(
     draft
-      ? apply(snapshot, { op: "draft", itemId: draft.id, data: draft })
+      ? apply(snapshot, {
+          op: "draft",
+          itemId: draft.id,
+          data: { parentId: draft.parentId, body: draft.body },
+        })
       : snapshot,
   );
   const { visible, children, files, outgoing, incoming } = tree;
@@ -319,6 +324,8 @@ export function Outline({
       const nextMode: ViewMode = location.pathname.endsWith("/preview")
         ? "preview"
         : "item";
+      setEditingSidebarId(undefined);
+      setArmedSidebarId(undefined);
       select(currentItemFromLocation(nextMode));
     };
     window.addEventListener("popstate", onPopState);
@@ -391,6 +398,8 @@ export function Outline({
     if (sync.failed) return;
     setDraft(blank);
     select(target);
+    setEditingSidebarId(undefined);
+    setArmedSidebarId(undefined);
     pick(undefined);
     history(false);
     setNumber(undefined);
@@ -428,7 +437,13 @@ export function Outline({
 
   function add(parentId: string | null, inlineSidebar = false) {
     if (!editing) return;
-    const blank = { id: uuid(), parentId, body: "" };
+    const previousId =
+      id && id !== draft?.id && visible.has(id)
+        ? id
+        : parentId && visible.has(parentId)
+          ? parentId
+          : undefined;
+    const blank = { id: uuid(), parentId, body: "", previousId };
     filter("");
     if (parentId) expandParent(parentId);
     if (branchRoot && (!parentId || !isWithinBranch(parentId, branchRoot))) {
@@ -436,17 +451,16 @@ export function Outline({
     }
     if (inlineSidebar) {
       focus.current = false;
+      go(blank.id, blank);
       setArmedSidebarId(blank.id);
       setEditingSidebarId(blank.id);
-      go(blank.id, blank);
       return;
     }
-    setEditingSidebarId(undefined);
     if (mode === "preview") {
       focus.current = false;
+      go(blank.id, blank, "preview");
       setArmedSidebarId(blank.id);
       setEditingPreviewIds((prev) => new Set(prev).add(blank.id));
-      go(blank.id, blank, "preview");
       requestAnimationFrame(() => {
         document
           .getElementById("item-" + blank.id)
@@ -455,20 +469,30 @@ export function Outline({
       return;
     }
     focus.current = true;
-    setArmedSidebarId(undefined);
     go(blank.id, blank, "item");
   }
 
-  function discardBlankDraft(draftItemId: string) {
-    setDraft((prev) =>
-      prev && prev.id === draftItemId && !prev.body.trim() ? undefined : prev,
-    );
+  function discardBlankDraft(draftItemId: string): string | undefined {
+    if (!draft || draft.id !== draftItemId || draft.body.trim()) return;
+    const fallback =
+      draft.previousId && visible.has(draft.previousId)
+        ? draft.previousId
+        : draft.parentId && visible.has(draft.parentId)
+          ? draft.parentId
+          : undefined;
+    setDraft(undefined);
     setEditingPreviewIds((prev) => {
       if (!prev.has(draftItemId)) return prev;
       const next = new Set(prev);
       next.delete(draftItemId);
       return next;
     });
+    if (id === draftItemId) {
+      select(fallback);
+      setArmedSidebarId(undefined);
+      replaceUrl(fallback, mode);
+    }
+    return fallback;
   }
 
   function editText(row: Item, body: string) {
@@ -510,7 +534,7 @@ export function Outline({
       return next;
     });
     if (draft?.id === itemId && !draft.body.trim()) {
-      setDraft(undefined);
+      discardBlankDraft(itemId);
       return;
     }
     if (sync.meta.queue.length && sync.online) void sync.sync();
@@ -643,6 +667,7 @@ export function Outline({
 
   function focusBranch(targetId?: string) {
     setBranchRoot(targetId);
+    setEditingSidebarId(undefined);
     if (targetId) {
       expandParent(targetId);
       select(targetId);
@@ -783,7 +808,11 @@ export function Outline({
               setSortMenu(undefined);
               setItemMenu(target);
             }}
-            onSelectItem={selectFromSidebar}
+            onSelectItem={(targetId) => {
+              setEditingSidebarId(undefined);
+              setArmedSidebarId(undefined);
+              selectFromSidebar(targetId);
+            }}
           />
         ) : (
           <main>
@@ -934,15 +963,18 @@ export function Outline({
                         <button
                           onClick={() => {
                             const target = uuid();
-                            sync.enqueue({
-                              op: "create",
-                              itemId: target,
-                              data: {
-                                body: term.trim(),
-                                parentId: item.parentId,
-                              },
-                            });
-                            linkItem(item.id, target);
+                            if (
+                              sync.enqueue({
+                                op: "create",
+                                itemId: target,
+                                data: {
+                                  body: term.trim(),
+                                  parentId: item.parentId,
+                                },
+                              })
+                            ) {
+                              linkItem(item.id, target);
+                            }
                           }}
                         >
                           Create and link “{term}”
@@ -1230,8 +1262,8 @@ export function Outline({
           }
           onFocusBranch={focusBranch}
           onOpenItem={(targetId) => {
-            select(targetId);
             onChangeMode("item", targetId);
+            go(targetId, undefined, "item");
           }}
           onArchive={archiveItem}
         />

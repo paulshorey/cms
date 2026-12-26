@@ -124,8 +124,34 @@ test("T17 · global sidebar on Preview, 1-click unbounded Preview edit, item men
   assert.equal(page.url(), url + "/preview#item-" + leaf);
   assert.equal(await rows.nth(13).getAttribute("data-depth"), "13");
 
-  // 1st click in sidebar while on Preview highlights item and stays on Preview.
+  // 1st click in sidebar while on Preview highlights depth-0 item visibly and stays on Preview.
+  const unselectedDepth0Bg = await rows
+    .last()
+    .evaluate((el) => getComputedStyle(el).backgroundColor);
   await sidebarRow(page, root).locator("button.title").click();
+  assert.equal(page.url(), url + "/preview#item-" + root);
+  const selectedDepth0Bg = await rows
+    .first()
+    .evaluate((el) => getComputedStyle(el).backgroundColor);
+  assert.notEqual(
+    selectedDepth0Bg,
+    unselectedDepth0Bg,
+    "Depth-0 selected Preview item must override base depth-0 background",
+  );
+
+  // Clicking a Preview reference link clears stale sidebar arming so the next 1st click selects without inline-editing.
+  await rows.first().locator(".references a").first().click();
+  assert.equal(page.url(), url + "/preview#item-" + leaf);
+  await sidebarRow(page, root).locator("button.title").click();
+  assert.equal(page.url(), url + "/preview#item-" + root);
+  assert.equal(await page.locator("aside textarea.sidebar-edit").count(), 0);
+
+  // Creating and discarding a blank draft in Preview restores the previous item & URL.
+  await button(page, "+ New item").click();
+  const blankPreview = page.locator(".preview-item textarea.preview-textarea");
+  await blankPreview.waitFor();
+  await page.locator(".preview-item .preview-save").click();
+  assert.equal(await blankPreview.count(), 0);
   assert.equal(page.url(), url + "/preview#item-" + root);
 
   // 1-click-to-edit in Preview with unbounded height and floating Save button.
@@ -243,6 +269,33 @@ test("T18 · sidebar 2-click inline edit, 2-line height limit, shortcuts, branch
     Math.abs(persistedWidth - resizedWidth) <= 2,
     `Expected sidebar width ${resizedWidth} to persist after reload, got ${persistedWidth}`,
   );
+  // Keyboard resize steps immediately from clamped width on narrower viewports and doesn't drift past the cap.
+  await p.evaluate(() => localStorage.setItem("cms.sidebarWidth", "760"));
+  await p.reload();
+  await status(p, "Synced · Available offline");
+  await p.setViewportSize({ width: 900, height: 900 });
+  await p.waitForFunction(
+    () => document.querySelector("aside")!.getBoundingClientRect().width < 600,
+  );
+  const clampedWidth = (await aside.boundingBox())!.width;
+  assert(
+    clampedWidth < 600,
+    `Expected clamped sidebar width < 600px at 900px viewport, got ${clampedWidth}`,
+  );
+  await handle.focus();
+  await handle.press("ArrowRight");
+  assert(
+    Number(await p.evaluate(() => localStorage.getItem("cms.sidebarWidth"))) <=
+      clampedWidth + 2,
+    "ArrowRight at viewport cap must not inflate stored sidebarWidth",
+  );
+  await handle.press("ArrowLeft");
+  const steppedWidth = (await aside.boundingBox())!.width;
+  assert(
+    steppedWidth < clampedWidth - 8,
+    `Expected single ArrowLeft from clamped width ${clampedWidth} to shrink immediately, got ${steppedWidth}`,
+  );
+  await p.setViewportSize({ width: 1280, height: 900 });
   await handle.focus();
   await handle.press("Home");
   const resetWidth = (await aside.boundingBox())!.width;
@@ -318,6 +371,40 @@ test("T18 · sidebar 2-click inline edit, 2-line height limit, shortcuts, branch
   await p.locator("aside textarea.sidebar-edit").press("Escape");
   assert.equal(await p.locator("aside textarea.sidebar-edit").count(), 0);
 
+  // Creating a blank sibling draft via Cmd/Ctrl+Enter and pressing Escape restores the previous item, URL, and focus.
+  const chargerRow = p
+    .locator("aside nav .row")
+    .filter({ hasText: "Charger, USB-C" });
+  const chargerItemId = (await chargerRow.getAttribute("data-item-id"))!;
+  await chargerRow.locator("button.title").click();
+  await chargerRow.locator("textarea.sidebar-edit").press("Control+Enter");
+  const blankSidebar = p.locator("aside textarea.sidebar-edit");
+  await blankSidebar.waitFor();
+  assert.notEqual(p.url(), url + "/i/" + chargerItemId);
+  await blankSidebar.press("Escape");
+  assert.equal(await p.locator("aside textarea.sidebar-edit").count(), 0);
+  assert.equal(p.url(), url + "/i/" + chargerItemId);
+  await p.waitForFunction(
+    (expected) =>
+      document.activeElement?.closest<HTMLElement>("[data-item-id]")?.dataset
+        .itemId === expected,
+    chargerItemId,
+  );
+
+  // External Item view navigation clears stale sidebar arming (1st click selects without inline-editing).
+  await sidebarRow(p, child).locator("button.title").click();
+  assert.equal(p.url(), url + "/i/" + child);
+  // Navigate to Charger, USB-C via Item view's Children button (clears armedSidebarId on child).
+  await p
+    .locator("main")
+    .getByRole("button", { name: "Charger, USB-C", exact: true })
+    .click();
+  assert.equal(p.url(), url + "/i/" + chargerItemId);
+  // 1st click back on child in sidebar must select it without entering inline edit.
+  await sidebarRow(p, child).locator("button.title").click();
+  assert.equal(p.url(), url + "/i/" + child);
+  assert.equal(await p.locator("aside textarea.sidebar-edit").count(), 0);
+
   // Edit root via 2 clicks in sidebar.
   await sidebarRow(p, root).locator("button.title").click();
   await sidebarRow(p, root).locator("button.title").click();
@@ -384,6 +471,18 @@ test("T18 · sidebar 2-click inline edit, 2-line height limit, shortcuts, branch
     .getByRole("button", { name: "Move under…" })
     .click();
   const moveDialog = p.getByRole("dialog", { name: "Move under" });
+  await moveDialog.waitFor();
+  // Escape from a sub-panel returns to the main item options panel with focus kept inside the dialog.
+  await p.keyboard.press("Escape");
+  const siblingMenu = p.getByRole("dialog", {
+    name: "Options for Sibling note",
+  });
+  await siblingMenu.waitFor();
+  assert(
+    await siblingMenu.evaluate((el) => el.contains(document.activeElement)),
+    "Expected focus to return inside item options dialog after backing out of sub-panel",
+  );
+  await siblingMenu.getByRole("button", { name: "Move under…" }).click();
   await moveDialog.waitFor();
   await moveDialog
     .getByRole("button", { name: "Project B", exact: true })

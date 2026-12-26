@@ -78,15 +78,17 @@ export function useSidebarWidth(layoutRef: RefObject<HTMLDivElement | null>) {
     pointerId: number;
     startX: number;
     startWidth: number;
+    latestWidth?: number;
     dragged: boolean;
   } | null>(null);
 
-  const updateWidth = useCallback(
-    (next: number) => {
-      const stored = clampStoredSidebarWidth(next);
-      setPreferredWidth(stored);
-      setWidth(clampWidth(stored));
-      writeStoredWidth(stored);
+  const applyWidth = useCallback(
+    (next: number, persist: boolean) => {
+      const clamped = clampWidth(next);
+      setPreferredWidth(clamped);
+      setWidth(clamped);
+      if (persist) writeStoredWidth(clamped);
+      return clamped;
     },
     [clampWidth],
   );
@@ -120,7 +122,7 @@ export function useSidebarWidth(layoutRef: RefObject<HTMLDivElement | null>) {
       state.dragged = true;
       setResizing(true);
     }
-    updateWidth(state.startWidth + delta);
+    state.latestWidth = applyWidth(state.startWidth + delta, false);
   };
 
   const finishDrag = (event: PointerEvent<HTMLButtonElement>) => {
@@ -128,6 +130,9 @@ export function useSidebarWidth(layoutRef: RefObject<HTMLDivElement | null>) {
     if (!state || state.pointerId !== event.pointerId) return;
     dragRef.current = null;
     setResizing(false);
+    if (state.dragged && state.latestWidth !== undefined) {
+      writeStoredWidth(state.latestWidth);
+    }
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -137,10 +142,13 @@ export function useSidebarWidth(layoutRef: RefObject<HTMLDivElement | null>) {
     if (isStackedLayout()) return;
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
-      updateWidth(preferredWidth + (event.key === "ArrowRight" ? 16 : -16));
+      applyWidth(width + (event.key === "ArrowRight" ? 16 : -16), true);
     } else if (event.key === "Home") {
       event.preventDefault();
-      updateWidth(SIDEBAR_DEFAULT_WIDTH);
+      const stored = clampStoredSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+      setPreferredWidth(stored);
+      setWidth(clampWidth(stored));
+      writeStoredWidth(stored);
     }
   };
 
