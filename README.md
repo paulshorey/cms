@@ -4,22 +4,22 @@ A personal and team CMS for notes, tasks, dates, amounts, cross-links, and files
 
 ## Local setup
 
-**Requirements:** Node 24, pnpm 10.28.1, PostgreSQL 16+ (with matching `pg_dump`/`pg_restore` utilities), and a modern browser.
+**Requirements:** Node 24, pnpm 10.28.1, PostgreSQL 16+ (with matching `pg_dump`/`pg_restore` utilities; local Postgres is used by `pnpm verify` integration tests), and a modern browser.
 
-Skip database and `.env` creation if already configured:
+Skip `.env` creation if already configured:
 
 ```sh
 pnpm install --frozen-lockfile
-createdb -h localhost cms_local
 umask 077
 cp apps/web/.env.example apps/web/.env
 ```
 
-Configure `apps/web/.env` with your local `DATABASE_URL` and separate random values for `SESSION_SECRET` (32+ chars) and `OWNER_PASSWORD` (16+ chars):
+Configure `apps/web/.env` with your development `DATABASE_URL` and separate random values for `SESSION_SECRET` (32+ chars) and `OWNER_PASSWORD` (16+ chars):
 
+- **Shared Railway `dev` database (default):** Point `DATABASE_URL` at Railway `dev` PostgreSQL's TLS TCP proxy (`DATABASE_PUBLIC_URL` / `$DB_CMS_DEV`; `sslmode=require` on `*.proxy.rlwy.net` is normalized automatically for `pg` TLS compatibility), and set `BUCKET`, `ENDPOINT`, `REGION`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY` to Railway `dev`'s `files` bucket so attachments and background transfers stay in sync between localhost and Railway `dev`.
+- **Isolated local database (optional):** Create `cms_local` (`createdb -h localhost cms_local`), set `DATABASE_URL=postgresql://localhost/cms_local`, leave the five S3 variables unset (local uploads go to git-ignored `apps/web/.storage`), and run `pnpm db:migrate` once (`pnpm db:seed` adds a three-level example branch and is restricted to local databases).
 - **Standalone dev server (`pnpm dev`):** Listens on `0.0.0.0:4380` by default. Set `HOST=127.0.0.1` to bind loopback only, or `TAILSCALE_DEV_HOST=<machine>.<tailnet>.ts.net` to allow same-origin HTTPS writes from that exact private Tailscale hostname (read at startup; restart if Tailscale connects later).
-- **Managed local dev (`local-dev`):** When running through `~/git/local-dev`, CMS runs on port **`5300`** (`http://127.0.0.1:5300` and its Tailscale HTTPS route).
-- Local uploads go to the git-ignored `apps/web/.storage` directory. Run HTTP dev servers only on trusted machines.
+- **Managed local dev (`local-dev`):** When running through `~/git/local-dev`, CMS runs on port **`5300`** (`http://127.0.0.1:5300` and its Tailscale HTTPS route). Run HTTP dev servers only on trusted machines.
 
 Start the app:
 
@@ -27,10 +27,8 @@ Start the app:
 pnpm dev
 ```
 
-- `pnpm dev` applies pending migrations (`pnpm db:migrate`), builds the client shell, and starts the server.
-- `pnpm start` checks `schema_migrations` before listening and exits non-zero if required migrations are missing.
-- Open [http://localhost:4380](http://localhost:4380) (or `:5300` under `local-dev`) to type immediately in **Temporary**, or sign in as `OWNER_USERNAME` (default `paul`) with the initial `OWNER_PASSWORD` (provisioned once during the first migration; changing it later leaves the existing account unchanged).
-- Optional: run `pnpm db:seed` to add a three-level example branch to the owner's Personal workspace.
+- `pnpm dev` builds the client shell and starts the server (`pnpm start`), checking `schema_migrations` before listening and exiting non-zero if required migrations are missing. It does **not** run `pnpm db:migrate` automatically so restarts and feature-branch previews cannot mutate the shared Railway `dev` schema unexpectedly—run `pnpm db:migrate` explicitly when applying pending migrations.
+- Open [http://localhost:4380](http://localhost:4380) (or `:5300` under `local-dev`) to type immediately in **Temporary**, or sign in with an account in the configured database (initial migration provisions `OWNER_USERNAME`, default `paul`, once when `OWNER_PASSWORD` is set; changing it later leaves the existing account unchanged).
 - Development serves the same offline service worker as production. Rebuild after frontend edits and click **Update now** (or close and reopen all tabs) to activate the waiting shell.
 
 ## Start without an account

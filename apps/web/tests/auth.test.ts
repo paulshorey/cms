@@ -15,7 +15,13 @@ import {
   type SmsConfig,
 } from "../server/sms.ts";
 import { migrate, provision, SchemaError, verifySchema } from "@cms/core";
-import { hash, ownerUsername, poolFor } from "../server/config.ts";
+import pg from "pg";
+import {
+  hash,
+  normalizeDatabaseUrl,
+  ownerUsername,
+  poolFor,
+} from "../server/config.ts";
 
 const sampleSmsConfig: SmsConfig = {
   accountSid: "AC" + "1".repeat(32),
@@ -788,4 +794,41 @@ test("ownerUsername defaults to paul, trims valid overrides, and rejects invalid
   assert.equal(ownerUsername({ OWNER_USERNAME: " admin_1 " }), "admin_1");
   assert.throws(() => ownerUsername({ OWNER_USERNAME: "bad\u0000name" }));
   assert.throws(() => ownerUsername({ OWNER_USERNAME: "a".repeat(65) }));
+});
+
+test("normalizeDatabaseUrl enables libpq sslmode=require compatibility only for Railway TCP proxies", () => {
+  const railway =
+    "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway?sslmode=require";
+  const normalized = normalizeDatabaseUrl(railway);
+  assert.equal(
+    normalized,
+    "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway?sslmode=require&uselibpqcompat=true",
+  );
+  assert.deepEqual(new pg.Client({ connectionString: normalized }).ssl, {
+    rejectUnauthorized: false,
+  });
+
+  // Handles postgres: scheme, uppercase hostnames, and trailing DNS dot.
+  assert.equal(
+    normalizeDatabaseUrl(
+      "postgres://postgres:pw@SHINKANSEN.PROXY.RLWY.NET.:32122/railway?sslmode=REQUIRE",
+    ),
+    "postgres://postgres:pw@SHINKANSEN.PROXY.RLWY.NET.:32122/railway?sslmode=REQUIRE&uselibpqcompat=true",
+  );
+
+  // Preserves explicit TLS overrides, stricter verification modes, custom CA certs, non-Railway hosts, and local URLs.
+  for (const unchanged of [
+    "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway?sslmode=require&uselibpqcompat=true",
+    "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway?sslmode=require&uselibpqcompat=false",
+    "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway?sslmode=require&sslrootcert=/etc/ssl/ca.pem",
+    "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway?sslmode=verify-full",
+    "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway?sslmode=verify-ca",
+    "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway",
+    "postgresql://postgres:pw@db.example.com:5432/cms?sslmode=require",
+    "postgresql://localhost/cms_local",
+    "postgresql:///cms_local?host=/tmp",
+    "host=localhost dbname=cms_local",
+  ]) {
+    assert.equal(normalizeDatabaseUrl(unchanged), unchanged);
+  }
 });
