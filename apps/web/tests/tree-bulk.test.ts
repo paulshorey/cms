@@ -245,7 +245,7 @@ test("T28 · multi-move and wrap-children planners handle order modes, non-conti
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
 const row = (p: Page, itemId: string) =>
-  p.locator('.text-entry[data-item-id="' + itemId + '"]');
+  p.locator('aside nav .row[data-item-id="' + itemId + '"]');
 const checkbox = (p: Page, itemId: string) =>
   row(p, itemId).locator("input.select-item");
 
@@ -314,7 +314,7 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
       batchCount++;
   });
 
-  await p.goto(f.origin + "/w/" + c.w + "/text");
+  await p.goto(f.origin + "/w/" + c.w);
   await p.getByLabel("Username").fill("paul");
   await p.getByLabel("Password").fill(f.password);
   await button(p, "Sign in").click();
@@ -324,6 +324,10 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
       .filter({ hasText: "Synced · Available offline" })
       .waitFor();
   await synced();
+
+  // Enable drag mode in sidebar to show checkboxes and drag handles.
+  await button(p, "Drag to order").click();
+  await button(p, "Done dragging").waitFor();
 
   const revBeforeMultiDrag = BigInt((await snapshot()).revision);
 
@@ -385,12 +389,14 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
     [research, loose, a2, a3],
   );
 
-  // 4. Move all children into new item from Text tree … options menu (project management).
+  // 4. Move all children into new item from sidebar … options menu (project management).
   const revBeforeWrap = BigInt((await snapshot()).revision);
   await button(p, "Options for project management").click();
-  const sortDialog = p.getByRole("dialog", { name: "Sort children" });
-  await sortDialog.waitFor();
-  await sortDialog
+  const pmMenu = p.getByRole("dialog", {
+    name: "Options for project management",
+  });
+  await pmMenu.waitFor();
+  await pmMenu
     .getByRole("button", { name: "Move 3 children into new item…" })
     .click();
 
@@ -425,14 +431,15 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
 
   // Leaf item with no children shows disabled Move children option in … menu.
   await button(p, "Options for Loose note").click();
-  await sortDialog.waitFor();
+  const looseMenu = p.getByRole("dialog", { name: "Options for Loose note" });
+  await looseMenu.waitFor();
   assert(
-    await sortDialog
+    await looseMenu
       .getByRole("button", { name: /Move children into new item/ })
       .isDisabled(),
   );
-  await button(p, "Cancel").click();
-  await sortDialog.waitFor({ state: "hidden" });
+  await p.keyboard.press("Escape");
+  await looseMenu.waitFor({ state: "hidden" });
 
   // 5. Group selected into new item from selection bar (select a2 and a3 at root).
   await checkbox(p, a2).click();
@@ -461,8 +468,11 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
   // 6. Offline wrap-children + reload + reconnect replay.
   await p.context().setOffline(true);
   await button(p, "Options for Archived tools").click();
-  await sortDialog.waitFor();
-  await sortDialog
+  const archivedMenu = p.getByRole("dialog", {
+    name: "Options for Archived tools",
+  });
+  await archivedMenu.waitFor();
+  await archivedMenu
     .getByRole("button", { name: "Move 2 children into new item…" })
     .click();
   await wrapDialog.waitFor();
@@ -474,7 +484,7 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
     .filter({ hasText: "Saved on this device" })
     .waitFor();
   await p.reload();
-  await p.getByLabel("Text for Offline subfolder", { exact: true }).waitFor();
+  await button(p, "Options for Offline subfolder").waitFor();
   await p.context().setOffline(false);
   await button(p, "Sync").click();
   await synced();
@@ -494,12 +504,14 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
   //    cancelling recovers cleanly and preserves a later unrelated text edit.
   const p1Version = afterOffline.items.find((i) => i.id === p1)!.version;
   await p.context().setOffline(true);
+  await button(p, "Drag to order").click();
   await checkbox(p, p1).click();
   await checkbox(p, p2).click();
   await drag(p, p1, loose, 0.5);
-  await p
-    .getByLabel("Text for Loose note", { exact: true })
-    .fill("Loose edited");
+  await row(p, loose).locator("button.title").click();
+  await row(p, loose).locator("button.title").click();
+  await row(p, loose).locator("textarea.sidebar-edit").fill("Loose edited");
+  await row(p, loose).locator("textarea.sidebar-edit").press("Escape");
   await p
     .getByRole("status")
     .filter({ hasText: "Saved on this device" })
@@ -538,7 +550,6 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
 
   // 8. Item view: Move children into new item from Children section (at 390px mobile width too).
   await p.setViewportSize({ width: 390, height: 844 });
-  await button(p, "Item").click();
   await p.locator('nav [data-item-id="' + newPmFolder.id + '"] .title').click();
   await button(p, "Move children into new item…").click();
   await wrapDialog.waitFor();
@@ -571,42 +582,56 @@ test("T30 · guest/temporary multi-select drag and move children into new item p
   p.setDefaultTimeout(7000);
   p.on("pageerror", (e) => errors.push(e.name + ": " + e.message));
 
-  await p.goto(f.origin + "/w/guest/text");
+  await p.goto(f.origin + "/w/guest");
   await p
     .getByRole("status")
     .filter({ hasText: "Available offline" })
     .waitFor();
 
-  async function addGuest(trigger: string, value: string) {
-    await button(p, trigger).click();
-    await p.getByLabel("Text for new item", { exact: true }).fill(value);
+  async function addGuestRoot(value: string) {
+    await button(p, "+ New item").click();
+    await p.getByLabel("Text", { exact: true }).fill(value);
     await button(p, "Options for " + value).waitFor();
     return (await p
-      .getByLabel("Text for " + value, { exact: true })
-      .locator("..")
+      .locator("aside nav .row")
+      .filter({ has: button(p, "Options for " + value) })
+      .getAttribute("data-item-id"))!;
+  }
+  async function addGuestChild(parentName: string, value: string) {
+    await button(p, "Options for " + parentName).click();
+    await p
+      .getByRole("dialog", { name: "Options for " + parentName })
+      .getByRole("button", { name: "+ Child", exact: true })
+      .click();
+    await p.getByLabel("Text", { exact: true }).fill(value);
+    await button(p, "Options for " + value).waitFor();
+    return (await p
+      .locator("aside nav .row")
+      .filter({ has: button(p, "Options for " + value) })
       .getAttribute("data-item-id"))!;
   }
 
-  const cat = await addGuest("+ Root item", "Category");
-  const c1 = await addGuest("Add child under Category", "Item 1");
-  const c2 = await addGuest("Add child under Category", "Item 2");
-  const c3 = await addGuest("Add child under Category", "Item 3");
+  const cat = await addGuestRoot("Category");
+  const c1 = await addGuestChild("Category", "Item 1");
+  const c2 = await addGuestChild("Category", "Item 2");
+  const c3 = await addGuestChild("Category", "Item 3");
 
   // Multi-select c2 and c3 and drag before c1 -> [c2, c3, c1].
+  await button(p, "Drag to order").click();
   await checkbox(p, c2).click();
   await checkbox(p, c3).click();
   await drag(p, c2, c1, 0.1);
   const order = () =>
     p
-      .locator(".text-entry")
+      .locator("aside nav .row")
       .evaluateAll((list) => list.map((n) => n.getAttribute("data-item-id")));
   assert.deepEqual(await order(), [cat, c2, c3, c1]);
 
   // Wrap all children of Category into "Subfolder".
   await button(p, "Options for Category").click();
-  const sortDialog = p.getByRole("dialog", { name: "Sort children" });
-  await sortDialog.waitFor();
-  await sortDialog
+  const catMenu = p.getByRole("dialog", { name: "Options for Category" });
+  await catMenu.waitFor();
+  await catMenu
     .getByRole("button", { name: "Move 3 children into new item…" })
     .click();
   const wrapDialog = p.getByRole("dialog", {
@@ -626,10 +651,10 @@ test("T30 · guest/temporary multi-select drag and move children into new item p
   // Reload offline and confirm hierarchy and order persisted.
   await p.context().setOffline(true);
   await p.reload();
-  await p.getByLabel("Text for Subfolder", { exact: true }).waitFor();
+  await button(p, "Options for Subfolder").waitFor();
   const subId = (await p
-    .getByLabel("Text for Subfolder", { exact: true })
-    .locator("..")
+    .locator("aside nav .row")
+    .filter({ has: button(p, "Options for Subfolder") })
     .getAttribute("data-item-id"))!;
   assert.deepEqual(await order(), [cat, subId, c2, c3, c1]);
   assert.equal(await row(p, subId).getAttribute("data-depth"), "1");

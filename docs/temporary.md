@@ -4,7 +4,7 @@ Open the site root while signed out to start typing immediately in a focused bla
 
 ## How Temporary works
 
-- Each browser profile gets one local **Temporary** workspace supporting nesting, **Text tree**, **Preview**, links, moving branches, sorting, tasks, dates, numbers, files (paste an image or click **Upload**), archive, and undo.
+- Each browser profile gets one local **Temporary** workspace supporting nesting, the global outline sidebar, **Preview**, links, moving branches, sorting, tasks, dates, numbers, files (paste an image or click **Upload**), archive, and undo.
 - The persistent top banner tracks saved items (at all depths, including archived branches) and attached files. Blank placeholders don't count; a file-only item counts as 1 item and 1 file, and the same file attached twice counts twice.
 - **Local backups:** Click **Download backup** for the whole temporary workspace, or **Backup** on an item for a single branch (works offline once **Available offline** appears). Exports use the same unencrypted [ZIP format](backups.md); restoring a ZIP requires signing in.
 - **Discard:** Use the **Temporary** menu to clear all saved guest data after reviewing counts and optionally downloading a backup.
@@ -46,5 +46,5 @@ Open the site root while signed out to start typing immediately in a focused bla
 | Files              | 100 files total · 10 MiB per file · 50 MiB total (subject to browser quota)                 |
 | Allowed file types | JPEG, PNG, GIF, WebP, AVIF, PDF, UTF-8 TXT, Markdown, CSV (validated with SHA-256 on merge) |
 
-- Requires browser storage and Web Locks. Only one temporary tab edits at a time (**Switch editing to this tab** hands off after saving); Preview is always read-only.
+- Requires browser storage and Web Locks. Only one temporary tab edits at a time (**Switch editing to this tab** hands off after saving); both **Item** and **Preview** share the single-tab writer lock.
 - Sign-in and account creation require connectivity. There is no server-side anonymous account, guest revision history, or automatic cross-device guest sync. Signed-in offline queues remain completely separate from temporary data.

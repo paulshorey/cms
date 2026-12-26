@@ -6,14 +6,29 @@ import {
   type HistoryEntry,
 } from "@cms/core/model";
 import { Attachment } from "./attachment";
-import { ItemActions } from "./transfer-actions";
-import { GroupDialog } from "./group-dialog";
-import { TextTree } from "./text-tree";
-import { itemPath, title, treeRows } from "./hierarchy";
-import { indexTree, apply } from "./tree";
+import { GroupDialog, type GroupTarget } from "./group-dialog";
+import { itemPath, title } from "./hierarchy";
 import { uuid, request, digest } from "./http";
+import { ItemMenu, type ItemMenuTarget } from "./item-menu";
+import { Preview } from "./preview";
+import { Sidebar } from "./sidebar";
+import { SortMenu, type MenuTarget } from "./sort-menu";
 import { captureFile } from "./guest-store";
 import type { Sync } from "./sync";
+import { ItemActions } from "./transfer-actions";
+import { indexTree, apply } from "./tree";
+import { useSidebarWidth } from "./use-sidebar-width";
+
+export type ViewMode = "item" | "preview";
+
+function currentItemFromLocation(mode: ViewMode) {
+  if (mode === "preview") {
+    return location.hash.startsWith("#item-")
+      ? location.hash.slice("#item-".length)
+      : undefined;
+  }
+  return location.pathname.split("/")[4] || undefined;
+}
 
 function Recovery({ sync }: { sync: Sync }) {
   const p = sync.meta.problem!,
@@ -144,6 +159,7 @@ function Recovery({ sync }: { sync: Sync }) {
     </section>
   );
 }
+
 function Versions({
   sync,
   item,
@@ -206,39 +222,71 @@ function Versions({
     </section>
   );
 }
-export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
-  const [id, select] = useState<string | undefined>(
-    location.pathname.split("/")[4],
+
+export function Outline({
+  sync,
+  mode,
+  onChangeMode,
+}: {
+  sync: Sync;
+  mode: ViewMode;
+  onChangeMode: (next: ViewMode, selectedId?: string) => void;
+}) {
+  const [id, select] = useState<string | undefined>(() =>
+    currentItemFromLocation(mode),
   );
   const [draft, setDraft] = useState<{
     id: string;
     parentId: string | null;
     body: string;
+    previousId?: string;
   }>();
-  const [collapsed, collapse] = useState(new Set<string>());
-  const nav = useRef<HTMLElement>(null);
-  const [scroll, setScroll] = useState(0);
-  const [search, filter] = useState(""),
-    [picker, pick] = useState<"move" | "link">(),
-    [term, query] = useState("");
+  const [collapsed, setCollapsed] = useState(new Set<string>());
+  const [branchRoot, setBranchRoot] = useState<string>();
+  const [search, filter] = useState("");
+  const [picker, pick] = useState<"move" | "link">();
+  const [term, query] = useState("");
   const [resolveRef, resolve] = useState<string>();
-  const [wrapParent, setWrapParent] = useState<string>();
-  const [showHistory, history] = useState(false),
-    [error, report] = useState("");
-  const [number, setNumber] = useState<string>(),
-    [selected, file] = useState<File>();
+  const [groupTarget, setGroupTarget] = useState<{
+    target: GroupTarget;
+    clear?: () => void;
+  }>();
+  const [itemMenu, setItemMenu] = useState<ItemMenuTarget>();
+  const [sortMenu, setSortMenu] = useState<MenuTarget>();
+  const [editingSidebarId, setEditingSidebarId] = useState<string>();
+  const [armedSidebarId, setArmedSidebarId] = useState<string>();
+  const [editingPreviewIds, setEditingPreviewIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [moveNotice, setMoveNotice] = useState("");
+  const [showHistory, history] = useState(false);
+  const [error, report] = useState("");
+  const [number, setNumber] = useState<string>();
+  const [selected, file] = useState<File>();
   const [uploading, upload] = useState(false);
   const editor = useRef<HTMLTextAreaElement>(null);
   const focus = useRef(false);
+  const layoutRef = useRef<HTMLDivElement>(null);
+  const {
+    width: sidebarWidth,
+    resizing,
+    handleProps,
+  } = useSidebarWidth(layoutRef);
+
   const snapshot = sync.view!;
   const tree = indexTree(
     draft
-      ? apply(snapshot, { op: "draft", itemId: draft.id, data: draft })
+      ? apply(snapshot, {
+          op: "draft",
+          itemId: draft.id,
+          data: { parentId: draft.parentId, body: draft.body },
+        })
       : snapshot,
   );
   const { visible, children, files, outgoing, incoming } = tree;
   const item = id ? visible.get(id) : undefined;
   const name = (i: Item) => title(tree, i);
+
   function path(i: Item) {
     const parts = [name(i)];
     let p = i.parentId;
@@ -250,16 +298,43 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
     }
     return parts.join(" / ");
   }
+
+  function isWithinBranch(itemId: string, rootId: string) {
+    let cursor: string | null = itemId;
+    const seen = new Set<string>();
+    while (cursor && !seen.has(cursor)) {
+      if (cursor === rootId) return true;
+      seen.add(cursor);
+      cursor = visible.get(cursor)?.parentId ?? null;
+    }
+    return false;
+  }
+
   const editing = sync.editable && !uploading;
   const started = useRef(false);
   useEffect(() => {
     if (sync.guest && editing && !started.current) {
       started.current = true;
-      if (!textMode && (!id || !visible.has(id))) add(null);
+      if (mode === "item" && (!id || !visible.has(id))) add(null);
     }
-  }, [editing]);
+  }, [editing, mode]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const nextMode: ViewMode = location.pathname.endsWith("/preview")
+        ? "preview"
+        : "item";
+      setEditingSidebarId(undefined);
+      setArmedSidebarId(undefined);
+      select(currentItemFromLocation(nextMode));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
   const connected = sync.connected && !uploading;
   const fresh = !!draft && id === draft.id;
+
   function reveal(i?: Pick<Item, "parentId">) {
     const ancestors: string[] = [];
     while (i?.parentId) {
@@ -267,54 +342,159 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
       i = visible.get(i.parentId);
     }
     if (ancestors.length)
-      collapse((prev) => {
+      setCollapsed((prev) => {
         if (!ancestors.some((k) => prev.has(k))) return prev;
         const next = new Set(prev);
         for (const k of ancestors) next.delete(k);
         return next;
       });
   }
+
+  function expandParent(parentId: string | null) {
+    if (!parentId) return;
+    const parent = visible.get(parentId);
+    reveal(parent);
+    setCollapsed((prev) => {
+      if (!prev.has(parentId)) return prev;
+      const next = new Set(prev);
+      next.delete(parentId);
+      return next;
+    });
+  }
+
   useEffect(() => {
     reveal(item);
   }, [item?.id]);
+
   useEffect(() => {
-    if (focus.current && item) {
+    if (focus.current && mode === "item" && item) {
       editor.current?.focus();
       focus.current = false;
     }
-  }, [id, item?.id]);
-  function go(target?: string, blank?: typeof draft) {
+  }, [id, item?.id, mode]);
+
+  useEffect(() => {
+    if (mode !== "preview" || !id) return;
+    requestAnimationFrame(() => {
+      document
+        .getElementById("item-" + id)
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  }, [mode]);
+
+  function replaceUrl(target?: string, view: ViewMode = mode) {
+    window.history.replaceState(
+      null,
+      "",
+      view === "preview"
+        ? itemPath(sync.space.id) +
+            "/preview" +
+            (target ? "#item-" + target : "")
+        : itemPath(sync.space.id, target),
+    );
+  }
+
+  function go(target?: string, blank?: typeof draft, view: ViewMode = mode) {
     if (sync.failed) return;
     setDraft(blank);
     select(target);
+    setEditingSidebarId(undefined);
+    setArmedSidebarId(undefined);
     pick(undefined);
-    setWrapParent(undefined);
     history(false);
     setNumber(undefined);
     file(undefined);
     report("");
     if (target && !blank) reveal(visible.get(target));
-    window.history.replaceState(
-      null,
-      "",
-      itemPath(sync.space.id, target) + (textMode ? "/text" : ""),
-    );
+    replaceUrl(target, view);
   }
-  function add(parentId: string | null) {
-    if (!editing) return;
-    const blank = { id: uuid(), parentId, body: "" };
+
+  function selectFromSidebar(targetId: string) {
+    if (sync.failed) return;
+    if (draft && draft.id !== targetId) setDraft(undefined);
+    select(targetId);
+    pick(undefined);
+    history(false);
+    setNumber(undefined);
+    file(undefined);
+    report("");
+    reveal(visible.get(targetId));
     filter("");
-    reveal(blank);
-    if (textMode) {
-      // Keep existing editors mounted so the parent, siblings and draft share a stable tree.
-      if (id && (!parentId || !wouldCycle(visible, id, parentId)))
-        go(parentId ?? undefined, blank);
-      else setDraft(blank);
+    if (mode === "preview") {
+      if (branchRoot && !isWithinBranch(targetId, branchRoot)) {
+        setBranchRoot(undefined);
+      }
+      replaceUrl(targetId, "preview");
+      requestAnimationFrame(() => {
+        document
+          .getElementById("item-" + targetId)
+          ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
     } else {
-      focus.current = true;
-      go(blank.id, blank);
+      replaceUrl(targetId, "item");
     }
   }
+
+  function add(parentId: string | null, inlineSidebar = false) {
+    if (!editing) return;
+    const previousId =
+      id && id !== draft?.id && visible.has(id)
+        ? id
+        : parentId && visible.has(parentId)
+          ? parentId
+          : undefined;
+    const blank = { id: uuid(), parentId, body: "", previousId };
+    filter("");
+    if (parentId) expandParent(parentId);
+    if (branchRoot && (!parentId || !isWithinBranch(parentId, branchRoot))) {
+      setBranchRoot(undefined);
+    }
+    if (inlineSidebar) {
+      focus.current = false;
+      go(blank.id, blank);
+      setArmedSidebarId(blank.id);
+      setEditingSidebarId(blank.id);
+      return;
+    }
+    if (mode === "preview") {
+      focus.current = false;
+      go(blank.id, blank, "preview");
+      setArmedSidebarId(blank.id);
+      setEditingPreviewIds((prev) => new Set(prev).add(blank.id));
+      requestAnimationFrame(() => {
+        document
+          .getElementById("item-" + blank.id)
+          ?.scrollIntoView({ block: "nearest" });
+      });
+      return;
+    }
+    focus.current = true;
+    go(blank.id, blank, "item");
+  }
+
+  function discardBlankDraft(draftItemId: string): string | undefined {
+    if (!draft || draft.id !== draftItemId || draft.body.trim()) return;
+    const fallback =
+      draft.previousId && visible.has(draft.previousId)
+        ? draft.previousId
+        : draft.parentId && visible.has(draft.parentId)
+          ? draft.parentId
+          : undefined;
+    setDraft(undefined);
+    setEditingPreviewIds((prev) => {
+      if (!prev.has(draftItemId)) return prev;
+      const next = new Set(prev);
+      next.delete(draftItemId);
+      return next;
+    });
+    if (id === draftItemId) {
+      select(fallback);
+      setArmedSidebarId(undefined);
+      replaceUrl(fallback, mode);
+    }
+    return fallback;
+  }
+
   function editText(row: Item, body: string) {
     if (draft?.id === row.id) {
       if (!body.trim()) {
@@ -331,13 +511,42 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
         setDraft(undefined);
     } else sync.enqueue({ op: "setText", itemId: row.id, data: { body } });
   }
-  async function attach(selected: File) {
+
+  function startPreviewEdit(itemId: string) {
+    if (!editing) return;
+    setEditingSidebarId(undefined);
+    setArmedSidebarId(itemId);
+    select(itemId);
+    replaceUrl(itemId, "preview");
+    setEditingPreviewIds((prev) => {
+      if (prev.has(itemId)) return prev;
+      const next = new Set(prev);
+      next.add(itemId);
+      return next;
+    });
+  }
+
+  function savePreviewEdit(itemId: string) {
+    setEditingPreviewIds((prev) => {
+      if (!prev.has(itemId)) return prev;
+      const next = new Set(prev);
+      next.delete(itemId);
+      return next;
+    });
+    if (draft?.id === itemId && !draft.body.trim()) {
+      discardBlankDraft(itemId);
+      return;
+    }
+    if (sync.meta.queue.length && sync.online) void sync.sync();
+  }
+
+  async function attach(selectedFile: File) {
     if (!item || !sync.connected) return;
-    if (sync.guest && selected.size > 10 * 1024 ** 2) {
+    if (sync.guest && selectedFile.size > 10 * 1024 ** 2) {
       report("Choose a file up to 10 MiB.");
       return;
     }
-    if (selected.size > 25 * 1024 * 1024) {
+    if (selectedFile.size > 25 * 1024 * 1024) {
       report("Choose a file up to 25 MiB.");
       return;
     }
@@ -350,7 +559,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
         if (
           space?.quota &&
           space.usage !== undefined &&
-          space.quota - space.usage < selected.size
+          space.quota - space.usage < selectedFile.size
         ) {
           report(
             "There may be too little space for this file. Free browser storage and retry.",
@@ -358,7 +567,9 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
           return;
         }
       }
-      const captured = sync.guest ? await captureFile(selected) : selected;
+      const captured = sync.guest
+        ? await captureFile(selectedFile)
+        : selectedFile;
       const checksum = await digest(captured);
       const ok = sync.enqueue(
         {
@@ -366,9 +577,9 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
           itemId: item.id,
           data: {
             ...(fresh ? { parentId: item.parentId } : {}),
-            originalName: selected.name,
-            byteSize: String(selected.size),
-            mediaType: selected.type,
+            originalName: selectedFile.name,
+            byteSize: String(selectedFile.size),
+            mediaType: selectedFile.type,
             digest: checksum,
           },
         },
@@ -390,6 +601,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
       upload(false);
     }
   }
+
   function fields(data: Fields) {
     if (!item) return;
     if (fresh) {
@@ -404,50 +616,66 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
         setDraft(undefined);
     } else sync.enqueue({ op: "setFields", itemId: item.id, data });
   }
-  function link(targetId: string, present = true) {
-    if (!item) return;
-    if (fresh) {
+
+  function linkItem(sourceId: string, targetId: string, present = true) {
+    const source = visible.get(sourceId);
+    if (!source) return;
+    if (draft?.id === sourceId) {
       if (
         sync.enqueue({
           op: "create",
-          itemId: item.id,
-          data: { parentId: item.parentId, targetId },
+          itemId: sourceId,
+          data: { parentId: source.parentId, targetId },
         })
       )
         setDraft(undefined);
-    } else
+    } else {
       sync.enqueue({
         op: "setLink",
-        itemId: item.id,
+        itemId: sourceId,
         data: { targetId, present },
       });
+    }
     pick(undefined);
   }
-  function move(parentId: string | null) {
-    if (!item) return;
-    if (sync.enqueue({ op: "move", itemId: item.id, data: { parentId } })) {
-      reveal({ parentId });
+
+  function moveItem(sourceId: string, parentId: string | null) {
+    if (sync.enqueue({ op: "move", itemId: sourceId, data: { parentId } })) {
+      expandParent(parentId);
       pick(undefined);
     }
   }
-  const rows = treeRows(tree, undefined, collapsed, search);
-  const selectedIndex = rows.findIndex(
-    (row) => row.item.id === (draft?.id ?? id),
-  );
-  useEffect(() => {
-    const list = nav.current;
-    if (!list || selectedIndex < 0 || search.trim()) return;
-    const y = selectedIndex * 40;
-    if (y < list.scrollTop || y + 40 > list.scrollTop + list.clientHeight)
-      list.scrollTop = y;
-    const x = rows[selectedIndex].depth * 20;
-    if (x < list.scrollLeft || x + 120 > list.scrollLeft + list.clientWidth)
-      list.scrollLeft = Math.max(0, x - 36);
-  }, [id, draft?.id, selectedIndex, search]);
-  const first = Math.min(
-    Math.max(0, rows.length - 50),
-    Math.max(0, Math.floor(scroll / 40) - 10),
-  );
+
+  function archiveItem(targetId: string) {
+    if (!connected) return;
+    sync.enqueue({
+      op: "setArchived",
+      itemId: targetId,
+      data: { archived: true },
+    });
+    setEditingSidebarId((prev) => (prev === targetId ? undefined : prev));
+    setArmedSidebarId((prev) => (prev === targetId ? undefined : prev));
+    setEditingPreviewIds((prev) => {
+      if (!prev.has(targetId)) return prev;
+      const next = new Set(prev);
+      next.delete(targetId);
+      return next;
+    });
+    if (branchRoot === targetId) setBranchRoot(undefined);
+    if (id === targetId) go(undefined);
+  }
+
+  function focusBranch(targetId?: string) {
+    setBranchRoot(targetId);
+    setEditingSidebarId(undefined);
+    if (targetId) {
+      expandParent(targetId);
+      select(targetId);
+      setArmedSidebarId(targetId);
+      replaceUrl(targetId, mode);
+    }
+  }
+
   const pendingArchive = sync.meta.queue.find(
     (e) => e.command.op === "setArchived" && e.command.data.archived,
   );
@@ -457,6 +685,13 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
   const restoring = sync.meta.queue.some(
     (e) => e.command.itemId === id && e.command.op === "restoreText",
   );
+  const menuRestoring = itemMenu
+    ? sync.meta.queue.some(
+        (e) =>
+          e.command.itemId === itemMenu.id && e.command.op === "restoreText",
+      )
+    : false;
+
   return (
     <>
       {sync.meta.held && (
@@ -503,142 +738,81 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
           </button>
         </div>
       )}
-      <div className="layout">
-        <aside>
-          <div className="line">
-            <h2>Items</h2>
-            <button
-              className="primary"
-              disabled={!editing}
-              onClick={() => add(null)}
-            >
-              + New item
-            </button>
-          </div>
-          <input
-            type="search"
-            placeholder="Search items"
-            aria-label="Search items"
-            value={search}
-            onChange={(e) => filter(e.target.value)}
-          />
-          <div className="tree-tools">
-            <button
-              disabled={!collapsed.size}
-              onClick={() => {
-                filter("");
-                collapse(new Set());
-              }}
-            >
-              Expand all
-            </button>
-            <button
-              onClick={() => {
-                filter("");
-                collapse(
-                  new Set([...children.keys()].filter((k): k is string => !!k)),
-                );
-              }}
-            >
-              Collapse all
-            </button>
-          </div>
-          <nav
-            ref={nav}
-            aria-label="Outline"
-            onScroll={(e) => setScroll(e.currentTarget.scrollTop)}
-          >
-            <div style={{ height: first * 40 }} />
-            {rows
-              .slice(
-                first,
-                first + Math.max(50, Math.ceil(window.innerHeight / 40) + 20),
-              )
-              .map(({ item: i, depth }) => (
-                <div
-                  className={"row " + (i.id === id ? "active" : "")}
-                  key={i.id}
-                  data-depth={depth}
-                  data-item-id={i.id}
-                  style={{
-                    paddingLeft: depth * 20,
-                    minWidth: depth * 20 + 180,
-                  }}
-                >
-                  <button
-                    className="toggle"
-                    aria-label={"Toggle " + name(i)}
-                    aria-expanded={
-                      children.get(i.id)?.length
-                        ? !!search.trim() || !collapsed.has(i.id)
-                        : undefined
-                    }
-                    disabled={!children.get(i.id)?.length || !!search.trim()}
-                    onClick={() =>
-                      collapse((prev) => {
-                        const next = new Set(prev);
-                        if (!next.delete(i.id)) next.add(i.id);
-                        return next;
-                      })
-                    }
-                  >
-                    {children.get(i.id)?.length
-                      ? search.trim() || !collapsed.has(i.id)
-                        ? "▾"
-                        : "▸"
-                      : "·"}
-                  </button>
-                  <button
-                    className="title"
-                    disabled={sync.failed || i.id === draft?.id}
-                    title={name(i)}
-                    aria-current={i.id === id ? "page" : undefined}
-                    onClick={() => {
-                      go(i.id);
-                      filter("");
-                    }}
-                  >
-                    {i.taskStatus === "done" ? "✓ " : ""}
-                    {name(i)}
-                  </button>
-                  {draft?.id !== i.id && <ItemActions id={i.id} compact />}
-                  <button
-                    aria-label={"Add child to " + name(i)}
-                    disabled={!editing || draft?.id === i.id}
-                    onClick={() => {
-                      reveal(i);
-                      add(i.id);
-                    }}
-                  >
-                    +
-                  </button>
-                </div>
-              ))}
-            <div
-              style={{
-                height:
-                  Math.max(
-                    0,
-                    rows.length -
-                      first -
-                      Math.max(50, Math.ceil(window.innerHeight / 40) + 20),
-                  ) * 40,
-              }}
-            />
-          </nav>
-          {!rows.length && (
-            <p>{search ? "No matching items" : "Your outline is empty."}</p>
-          )}
-        </aside>
-        {textMode ? (
-          <TextTree
+      <div
+        ref={layoutRef}
+        className="layout"
+        style={{
+          ["--sidebar-width" as string]: `${sidebarWidth}px`,
+        }}
+      >
+        <Sidebar
+          sync={sync}
+          tree={tree}
+          activeId={id}
+          draftId={draft?.id}
+          branchRoot={branchRoot}
+          collapsed={collapsed}
+          setCollapsed={setCollapsed}
+          search={search}
+          setSearch={filter}
+          editing={editing}
+          editingSidebarId={editingSidebarId}
+          setEditingSidebarId={setEditingSidebarId}
+          armedSidebarId={armedSidebarId}
+          setArmedSidebarId={setArmedSidebarId}
+          onSelectItem={selectFromSidebar}
+          onAdd={add}
+          onEditText={editText}
+          onDiscardBlankDraft={discardBlankDraft}
+          onOpenItemMenu={(target) => {
+            setSortMenu(undefined);
+            setItemMenu(target);
+          }}
+          onOpenSortMenu={(target) => {
+            setItemMenu(undefined);
+            setSortMenu(target);
+          }}
+          onGroupSelected={(itemIds, clear) =>
+            setGroupTarget({
+              target: { kind: "selected", itemIds },
+              clear,
+            })
+          }
+          onFocusBranch={focusBranch}
+          onExpandParent={expandParent}
+          moveNotice={moveNotice}
+          onReportMove={setMoveNotice}
+        />
+        <button
+          type="button"
+          className="resize-handle"
+          data-resizing={resizing ? "true" : undefined}
+          aria-label="Resize sidebar"
+          title="Drag or use arrow keys to resize sidebar (Home to reset)"
+          {...handleProps}
+        />
+        {mode === "preview" ? (
+          <Preview
             sync={sync}
             tree={tree}
-            root={id}
-            select={go}
+            activeId={id}
             draftId={draft?.id}
-            add={add}
-            change={editText}
+            branchRoot={branchRoot}
+            editing={editing}
+            editingPreviewIds={editingPreviewIds}
+            onStartEdit={startPreviewEdit}
+            onEditText={editText}
+            onSaveEdit={savePreviewEdit}
+            onAdd={(parentId) => add(parentId, false)}
+            onOpenMenu={(target) => {
+              setSortMenu(undefined);
+              setItemMenu(target);
+            }}
+            onSelectItem={(targetId) => {
+              setEditingSidebarId(undefined);
+              setArmedSidebarId(undefined);
+              selectFromSidebar(targetId);
+            }}
           />
         ) : (
           <main>
@@ -670,14 +844,7 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                   {!fresh && (
                     <button
                       disabled={!connected || restoring}
-                      onClick={() => {
-                        sync.enqueue({
-                          op: "setArchived",
-                          itemId: item.id,
-                          data: { archived: true },
-                        });
-                        go();
-                      }}
+                      onClick={() => archiveItem(item.id)}
                     >
                       Archive
                     </button>
@@ -788,21 +955,26 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                       <button onClick={() => pick(undefined)}>Close</button>
                     </div>
                     {picker === "move" ? (
-                      <button onClick={() => move(null)}>Workspace root</button>
+                      <button onClick={() => moveItem(item.id, null)}>
+                        Workspace root
+                      </button>
                     ) : (
                       term.trim() && (
                         <button
                           onClick={() => {
                             const target = uuid();
-                            sync.enqueue({
-                              op: "create",
-                              itemId: target,
-                              data: {
-                                body: term.trim(),
-                                parentId: item.parentId,
-                              },
-                            });
-                            link(target);
+                            if (
+                              sync.enqueue({
+                                op: "create",
+                                itemId: target,
+                                data: {
+                                  body: term.trim(),
+                                  parentId: item.parentId,
+                                },
+                              })
+                            ) {
+                              linkItem(item.id, target);
+                            }
                           }}
                         >
                           Create and link “{term}”
@@ -822,7 +994,9 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                         <button
                           key={i.id}
                           onClick={() =>
-                            picker === "move" ? move(i.id) : link(i.id)
+                            picker === "move"
+                              ? moveItem(item.id, i.id)
+                              : linkItem(item.id, i.id)
                           }
                         >
                           {path(i)}
@@ -978,21 +1152,15 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                         (i) => i.id !== draft?.id,
                       )
                     }
-                    onClick={() => setWrapParent(item.id)}
+                    onClick={() =>
+                      setGroupTarget({
+                        target: { kind: "children", parentId: item.id },
+                      })
+                    }
                   >
                     Move children into new item…
                   </button>
                 </div>
-                {wrapParent && (
-                  <GroupDialog
-                    target={{ kind: "children", parentId: wrapParent }}
-                    tree={tree}
-                    sync={sync}
-                    draftId={draft?.id}
-                    close={() => setWrapParent(undefined)}
-                    onSuccess={() => reveal({ parentId: wrapParent })}
-                  />
-                )}
                 <h3>Links</h3>
                 {item.unresolved?.map((ref) => (
                   <div key={ref} className="line">
@@ -1051,7 +1219,10 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
                     <button onClick={() => go(k)}>
                       {name(visible.get(k)!)}
                     </button>
-                    <button disabled={!editing} onClick={() => link(k, false)}>
+                    <button
+                      disabled={!editing}
+                      onClick={() => linkItem(item.id, k, false)}
+                    >
                       Unlink
                     </button>
                   </div>
@@ -1070,6 +1241,64 @@ export function Outline({ sync, textMode }: { sync: Sync; textMode: boolean }) {
           </main>
         )}
       </div>
+      {itemMenu && (
+        <ItemMenu
+          key={itemMenu.id + ":" + itemMenu.source}
+          target={itemMenu}
+          tree={tree}
+          sync={sync}
+          editing={editing}
+          connected={connected}
+          restoring={menuRestoring}
+          draftId={draft?.id}
+          branchRoot={branchRoot}
+          onClose={() => setItemMenu(undefined)}
+          onAddChild={(parentId) => add(parentId, false)}
+          onAddSibling={(targetItem) => add(targetItem.parentId, false)}
+          onMove={moveItem}
+          onLink={(sourceId, targetId) => linkItem(sourceId, targetId, true)}
+          onWrapChildren={(parentId) =>
+            setGroupTarget({ target: { kind: "children", parentId } })
+          }
+          onFocusBranch={focusBranch}
+          onOpenItem={(targetId) => {
+            onChangeMode("item", targetId);
+            go(targetId, undefined, "item");
+          }}
+          onArchive={archiveItem}
+        />
+      )}
+      {sortMenu && (
+        <SortMenu
+          key={sortMenu.id ?? "root"}
+          target={sortMenu}
+          tree={tree}
+          sync={sync}
+          draftId={draft?.id}
+          close={() => setSortMenu(undefined)}
+          onWrapChildren={(parentId) =>
+            setGroupTarget({ target: { kind: "children", parentId } })
+          }
+        />
+      )}
+      {groupTarget && (
+        <GroupDialog
+          target={groupTarget.target}
+          tree={tree}
+          sync={sync}
+          draftId={draft?.id}
+          close={() => setGroupTarget(undefined)}
+          onSuccess={({ name: groupName, count }) => {
+            groupTarget.clear?.();
+            if (groupTarget.target.kind === "children") {
+              expandParent(groupTarget.target.parentId);
+            }
+            setMoveNotice(
+              `Moved ${count} ${count === 1 ? "item" : "items"} into “${groupName}”.`,
+            );
+          }}
+        />
+      )}
     </>
   );
 }

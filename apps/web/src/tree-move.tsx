@@ -27,17 +27,19 @@ type Session = {
   target?: Target;
 };
 const zones: Zone[] = ["before", "inside", "after"];
-function rowAtHeight(node: HTMLDivElement, y: number) {
-  const children = node.children;
+function rowAtHeight(node: HTMLElement, y: number) {
+  const items = Array.from(node.children).filter(
+    (el): el is HTMLElement =>
+      el instanceof HTMLElement && Boolean(el.dataset.itemId),
+  );
   let start = 0;
-  let end = children.length;
+  let end = items.length;
   while (start < end) {
     const middle = Math.floor((start + end) / 2);
-    if (children[middle].getBoundingClientRect().bottom <= y)
-      start = middle + 1;
+    if (items[middle].getBoundingClientRect().bottom <= y) start = middle + 1;
     else end = middle;
   }
-  return children[start] as HTMLElement | undefined;
+  return items[start];
 }
 
 export function useTreeMove(
@@ -47,9 +49,10 @@ export function useTreeMove(
   draft?: string,
   selected: ReadonlySet<string> = new Set(),
   topSelected: readonly string[] = [],
-  onMoved?: (usedSelection: boolean) => void,
+  onMoved?: (usedSelection: boolean, targetParentId: string | null) => void,
+  enabled = true,
 ) {
-  const canvas = useRef<HTMLDivElement>(null);
+  const canvas = useRef<HTMLElement>(null);
   const current = useRef<Session | undefined>(undefined);
   const [guide, show] = useState<Guide>();
   const [notice, report] = useState("");
@@ -102,7 +105,7 @@ export function useTreeMove(
     }
     if (sync.enqueueMany(g.edits)) {
       report(g.message);
-      onMoved?.(usedSelection);
+      onMoved?.(usedSelection, g.edits[0].data.parentId);
     } else {
       report(
         multi
@@ -119,7 +122,7 @@ export function useTreeMove(
     const row =
       node && el === node
         ? rowAtHeight(node, s.y)
-        : el?.closest<HTMLElement>(".text-entry");
+        : el?.closest<HTMLElement>("[data-item-id]");
     if (!row || !node?.contains(row)) return aim(s);
     const rect = row.getBoundingClientRect();
     const y = (s.y - rect.top) / rect.height;
@@ -141,17 +144,38 @@ export function useTreeMove(
         0,
     );
     const left = node.scrollLeft;
-    const top = window.scrollY;
+    const nodeTop = node.scrollTop;
+    const winTop = window.scrollY;
+    const canScrollNodeY = node.scrollHeight > node.clientHeight + 2;
     const dx =
       s.x < box.left + 12 && left > 0
         ? -12
         : s.x > box.right - 22 && left < node.scrollWidth - node.clientWidth
           ? 12
           : 0;
-    const dy = s.y < header + 32 ? -14 : s.y > innerHeight - 40 ? 14 : 0;
+    const dy = canScrollNodeY
+      ? s.y < box.top + 28 && nodeTop > 0
+        ? -14
+        : s.y > box.bottom - 28 &&
+            nodeTop < node.scrollHeight - node.clientHeight
+          ? 14
+          : 0
+      : s.y < header + 32
+        ? -14
+        : s.y > innerHeight - 40
+          ? 14
+          : 0;
     if (dx) node.scrollBy(dx, 0);
-    if (dy) window.scrollBy(0, dy);
-    if (left !== node.scrollLeft || top !== window.scrollY) latest.current(s);
+    if (dy) {
+      if (canScrollNodeY) node.scrollBy(0, dy);
+      else window.scrollBy(0, dy);
+    }
+    if (
+      left !== node.scrollLeft ||
+      nodeTop !== node.scrollTop ||
+      winTop !== window.scrollY
+    )
+      latest.current(s);
     frame.current = requestAnimationFrame(() => scroll(s));
   }
   useEffect(() => {
@@ -171,17 +195,19 @@ export function useTreeMove(
   useEffect(() => {
     if (
       current.current &&
-      (!sync.editable ||
+      (!enabled ||
+        !sync.editable ||
         !current.current.ids.every((id) => tree.visible.has(id)))
     )
       cancel();
-  }, [sync.editable, tree]);
+  }, [enabled, sync.editable, tree]);
   function handle(el: EventTarget) {
+    if (!enabled) return;
     const grip = (el as HTMLElement).closest<HTMLButtonElement>(
       "button.move-grip",
     );
     if (!grip || grip.disabled || !sync.editable) return;
-    return grip.closest<HTMLElement>(".text-entry")?.dataset.itemId;
+    return grip.closest<HTMLElement>("[data-item-id]")?.dataset.itemId;
   }
   function down(e: PointerEvent) {
     const id = handle(e.target);
