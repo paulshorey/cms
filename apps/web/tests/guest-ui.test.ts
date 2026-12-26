@@ -420,6 +420,15 @@ test("guest switch hands off the saved revision and offline file downloads survi
   await click(p, "Discard permanently");
   await banner(p).waitFor({ state: "detached" });
   await banner(q).waitFor({ state: "detached" });
+  // Both Item (p) and editable Preview (q) can acquire the guest writer lock
+  // after discard; switch editing back to p if q won the reload race.
+  await Promise.race([
+    text(p).waitFor(),
+    button(p, "Switch editing to this tab").waitFor(),
+  ]);
+  if (await button(p, "Switch editing to this tab").isVisible()) {
+    await click(p, "Switch editing to this tab");
+  }
   await text(p).waitFor();
   assert.equal(await text(p).inputValue(), "");
 });

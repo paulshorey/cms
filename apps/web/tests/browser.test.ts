@@ -315,7 +315,11 @@ test("upload queued before creation is acknowledged preserves nested text", asyn
     },
     { times: 1 },
   );
-  await click(p, "Add child to Nested parent");
+  await click(p, "Options for Nested parent");
+  await p
+    .getByRole("dialog", { name: "Options for Nested parent" })
+    .getByRole("button", { name: "+ Child", exact: true })
+    .click();
   await input(p).fill("Original nested note");
   await started;
   const id = p.url().split("/").pop()!;

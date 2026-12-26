@@ -42,18 +42,19 @@ pnpm dev
 
 ## Views & editing
 
-The outline opens expanded with one indent per nesting level (search results keep matching items' ancestors visible).
+The global outline sidebar (`<aside>`) stays visible on both **Item** and **Preview** views. It is resizable by dragging the divider between the sidebar and main content (or using `←`/`→`/`Home` with the divider focused), opens expanded with compact indentation per level, and keeps ancestors visible during search.
 
-- **Item (`/w/:workspace/i/:item`):** Full editor for one item (text, number, date, task/due date, links, attachments, history).
-- **Preview (`/w/:workspace/preview`):** Read-only view of the active workspace with clickable links, backlinks, and **Edit ↗** links. Preview includes pending edits stored on this device (revisit an editor to send them; returning to Preview or clicking **Sync** refreshes the view). Safe to keep open alongside an editor; only one tab per workspace can edit at a time.
-- **Text tree (`/w/:workspace/text` or `/w/:workspace/i/:item/text`):** Fast outline editor with a textarea and **+ Child** at every level.
-  - `Enter` inserts a newline; `Cmd/Ctrl+Enter` adds a sibling (or a child on a focused branch root); `Cmd/Ctrl+Shift+Enter` always adds a child.
-  - `Alt+↑` / `Alt+↓` moves between rows.
-  - Blank placeholders stay local until you add text, a scalar/task, an outgoing link, or a file. A dot indicates a pending save.
+- **Global outline sidebar:**
+  - Top bar includes search, **+ New item**, **Drag to order** / **Done dragging**, **Sort workspace** / **Sort this branch**, **Parent branch**, **All items**, **Expand all**, **Collapse all**, and a compact **Shortcuts** popover.
+  - Click an item once to select it (opening it in **Item** view, or scrolling to it in **Preview**); click a second time to edit its text inline in a compact 2-line textarea that saves automatically.
+  - Every saved row has a **…** menu with **+ Child**, **+ Sibling**, **Move under…**, **Link to…**, **Sort children**, **Move … children into new item…**, **Focus branch**, **Backup branch**, **Restore under item**, and **Archive** (plus **Open item details** and **Open in new tab** on Preview).
+  - Keyboard shortcuts inside inline editors: `Enter` inserts a newline; `Cmd/Ctrl+Enter` adds a sibling (or a child on a focused branch root); `Cmd/Ctrl+Shift+Enter` adds a child; `Alt+↑`/`Alt+↓` moves between rows; `Esc` closes inline edit.
+- **Item (`/w/:workspace/i/:item`):** Full editor for one item (text, number, date, task/due date, links, attachments, history, children). Legacy `/text` URLs normalize automatically to Item view.
+- **Preview (`/w/:workspace/preview`):** Compact view of the active workspace (or focused branch) with clickable links, backlinks, files, and a single **…** options menu per item. Click any item's text once to edit it in an unbounded auto-growing textarea (no height limit) with a floating **Save** button in the top-right corner to close editing. Both Item and Preview share the single-tab writer lock (a second tab for the same workspace opens read-only until the first tab closes).
 
 ### Sorting & moving branches
 
-In **Text tree**, use the top sort button for the workspace default and **…** on any saved row to override sort order for its children (`manual`, `created`, `modified`, or `name`, ascending or descending). Drag the six-dot handle to reorder or nest a branch—drop on the middle of a row to nest under it, or near the top/bottom edge to place before/after. Check multiple rows (`Shift+click` for a range) to drag several branches together or choose **Group into new item…** to wrap them under a new parent item. Use **… → Move … children into new item…** on any saved row (or **Move children into new item…** under **Children** in **Item** view) to create a new child item and move all active children inside it (submitted in one atomic batch for up to 249 children). See [Sorting and Moving Branches](docs/sorting.md).
+In the outline sidebar, use the top sort button for the workspace default (or focused branch) and **… → Sort children** on any saved row to override sort order for its children (`manual`, `created`, `modified`, or `name`, ascending or descending). Toggle **Drag to order** (which changes to **Done dragging** when active) to show checkboxes and six-dot drag handles—drag a handle to reorder or nest a branch (drop on the middle of a row to nest under it, or near the top/bottom edge to place before/after). Check multiple rows (`Shift+click` for a range) to drag several branches together or choose **Group into new item…** to wrap them under a new parent item. Use **… → Move … children into new item…** on any saved row (or **Move children into new item…** under **Children** in **Item** view) to create a new child item and move all active children inside it (submitted in one atomic batch for up to 249 children). See [Sorting and Moving Branches](docs/sorting.md).
 
 ### Offline editing
 

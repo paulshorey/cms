@@ -72,8 +72,8 @@ export class GuestSync extends Sync {
   private yieldPending = false;
   private paused = false;
   private generation = 0;
-  constructor(draw: () => void, preview: boolean) {
-    super("guest", temporary, draw, () => {}, preview);
+  constructor(draw: () => void) {
+    super("guest", temporary, draw, () => {});
     this.online = true; // All editor operations including files work locally.
   }
   override get guest() {
@@ -88,14 +88,12 @@ export class GuestSync extends Sync {
       const saved = await activeSet();
       if (this.stopped) return;
       this.install(saved);
-      if (!this.preview && !navigator.locks) throw Error();
+      if (!navigator.locks) throw Error();
       channel.addEventListener("message", this.broadcast);
-      if (!this.preview) {
-        this.polling = window.setInterval(() => {
-          if (!document.hidden) void this.acquire();
-        }, 1200);
-        void this.acquire();
-      }
+      this.polling = window.setInterval(() => {
+        if (!document.hidden) void this.acquire();
+      }, 1200);
+      void this.acquire();
     } catch {
       this.unsupported = true;
       this.message =
@@ -137,13 +135,7 @@ export class GuestSync extends Sync {
       location.replace("/");
   };
   async acquire(switchHere = false) {
-    if (
-      this.acquiring ||
-      this.stopped ||
-      this.leader ||
-      this.preview ||
-      this.unsupported
-    )
+    if (this.acquiring || this.stopped || this.leader || this.unsupported)
       return;
     this.acquiring = true;
     try {

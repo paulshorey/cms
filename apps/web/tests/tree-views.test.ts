@@ -14,12 +14,17 @@ function status(page: Page, text: string) {
 function button(page: Page, name: string) {
   return page.getByRole("button", { name, exact: true });
 }
+const sidebarRow = (page: Page, id: string) =>
+  page.locator('aside nav .row[data-item-id="' + id + '"]');
+
 async function setup(t: TestContext) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const { origin, client, password } = await fixture(t);
   const { w, path, call } = await client("paul");
-  const page = await browser.newPage();
+  const page = await browser.newPage({
+    viewport: { width: 1280, height: 900 },
+  });
   page.context().setDefaultTimeout(7000);
   const url = origin + "/w/" + w;
   const send = (
@@ -63,8 +68,9 @@ async function setup(t: TestContext) {
   };
 }
 
-test("T17 · preview, links, offline reading, new-tab editing and deep outline search", async (t) => {
-  const { page, url, login, create, send, call, path } = await setup(t);
+test("T17 · global sidebar on Preview, 1-click unbounded Preview edit, item menu, links, offline reading and deep search", async (t) => {
+  const { page, url, login, create, send, call, path, snapshot } =
+    await setup(t);
   const root = await create("Trip\nRail pass", null, {
     numberValue: "0",
     taskStatus: "open",
@@ -85,11 +91,24 @@ test("T17 · preview, links, offline reading, new-tab editing and deep outline s
   form.set("baseVersion", "2");
   form.set("file", new Blob(["Receipt"]), "rail-receipt.txt");
   await call(path + "/items/" + root + "/attachments", form);
+
   await login("/preview");
+  // Header view switch only shows Item and Preview (Text tree removed).
+  assert.equal(await button(page, "Text tree").count(), 0);
+  assert.equal(await button(page, "Item").count(), 1);
+  assert.equal(await button(page, "Preview").count(), 1);
+  // Global sidebar is visible on Preview with compact controls and drag toggle off by default.
+  assert.equal(await page.locator("aside").count(), 1);
+  assert.equal(await button(page, "Drag to order").count(), 1);
+  assert.equal(await page.locator("aside .move-grip").count(), 0);
+  assert.equal(await page.locator("aside input.select-item").count(), 0);
+
   const rows = page.locator(".preview-item");
   assert.equal(await rows.count(), 15);
   assert.equal(await page.locator("textarea").count(), 0);
-  assert.equal(await rows.locator(".edit-link").count(), 15);
+  // Individual Edit ↗ / Backup / Restore buttons replaced by single … options menu per item.
+  assert.equal(await rows.locator(".edit-link").count(), 0);
+  assert.equal(await rows.locator("button.item-options").count(), 15);
   assert.equal(
     await rows.first().locator(".preview-body").textContent(),
     "Trip\nRail pass",
@@ -104,48 +123,155 @@ test("T17 · preview, links, offline reading, new-tab editing and deep outline s
   await rows.first().locator(".references a").first().click();
   assert.equal(page.url(), url + "/preview#item-" + leaf);
   assert.equal(await rows.nth(13).getAttribute("data-depth"), "13");
+
+  // 1st click in sidebar while on Preview highlights item and stays on Preview.
+  await sidebarRow(page, root).locator("button.title").click();
+  assert.equal(page.url(), url + "/preview#item-" + root);
+
+  // 1-click-to-edit in Preview with unbounded height and floating Save button.
+  const tallText = Array.from({ length: 55 }, (_, i) => `Line ${i + 1}`).join(
+    "\n",
+  );
+  await rows.nth(13).locator(".preview-body").click();
+  const previewEditor = rows.nth(13).locator("textarea.preview-textarea");
+  await previewEditor.waitFor();
+  await previewEditor.fill(tallText);
+  const editorHeight = await previewEditor.evaluate(
+    (el) => el.getBoundingClientRect().height,
+  );
+  // No height cap: 55 lines grows taller than the 900px viewport.
+  assert(
+    editorHeight > 900,
+    `Expected unbounded preview textarea height > 900px, got ${editorHeight}`,
+  );
+  await rows.nth(13).getByRole("button", { name: "Save", exact: true }).click();
+  assert.equal(await previewEditor.count(), 0);
+  await status(page, "Synced");
+  assert.equal(
+    (await snapshot()).items.find((i) => i.id === leaf)?.body,
+    tallText,
+  );
+
+  // Reset leaf text via Preview click-to-edit so deep search stays crisp.
+  await rows.nth(13).locator(".preview-body").click();
+  await rows.nth(13).locator("textarea.preview-textarea").fill("Level 13");
+  await rows.nth(13).getByRole("button", { name: "Save", exact: true }).click();
+  await status(page, "Synced");
+
+  // Offline reload on Preview still renders all items.
   await page.context().setOffline(true);
   await page.reload();
-  await status(page, "Read only · Offline");
+  await status(page, "Offline · Available offline");
   assert.equal(await rows.count(), 15);
   await page.context().setOffline(false);
   await button(page, "Sync").click();
-  const [edit] = await Promise.all([
+  await status(page, "Synced");
+
+  // Preview … menu opens item in a new tab (which is read-only while first tab holds lock)
+  // and Open item details switches to Item view in-place.
+  await rows.nth(13).locator("button.item-options").click();
+  const leafMenu = page.getByRole("dialog", { name: "Options for Level 13" });
+  await leafMenu.waitFor();
+  const [secondTab] = await Promise.all([
     page.context().waitForEvent("page"),
-    button(page, "Edit Level 13 in a new tab").click(),
+    leafMenu.getByRole("link", { name: "Open in new tab" }).click(),
   ]);
-  await status(edit, "Synced");
-  assert.equal(edit.url(), url + "/i/" + leaf);
-  const input = edit.getByLabel("Text", { exact: true });
+  await status(secondTab, "Read only · another tab");
+  assert.equal(secondTab.url(), url + "/i/" + leaf);
+  await secondTab.close();
+
+  // Switch to Item view via Preview … -> Open item details.
+  await rows.nth(13).locator("button.item-options").click();
+  await leafMenu.waitFor();
+  await leafMenu
+    .getByRole("button", { name: "Open item details", exact: true })
+    .click();
+  assert.equal(page.url(), url + "/i/" + leaf);
+  const input = page.getByLabel("Text", { exact: true });
   assert(await input.isEditable());
-  const nav = edit.locator("nav .row");
+
+  // Deep sidebar indentation, collapse, search, and expand.
+  const nav = page.locator("nav .row");
   const padding = (n: number) =>
     nav.nth(n).evaluate((row) => parseInt(getComputedStyle(row).paddingLeft));
   assert((await padding(13)) > (await padding(12)));
-  await button(edit, "Collapse all").click();
+  await button(page, "Collapse all").click();
   assert.equal(await nav.count(), 2);
-  await edit.getByLabel("Search items").fill("Level 13");
+  await page.getByLabel("Search items").fill("Level 13");
   assert.equal(await nav.count(), 14);
   assert.equal(await nav.first().getAttribute("data-item-id"), root);
   assert.equal(await nav.last().getAttribute("data-depth"), "13");
   assert((await padding(13)) > (await padding(12)));
-  await button(edit, "Expand all").click();
+  await button(page, "Expand all").click();
   assert.equal(await nav.count(), 15);
-  await input.fill("Revised leaf");
-  await status(edit, "Synced");
-  await button(page, "Sync").click();
-  await button(page, "Edit Revised leaf in a new tab").waitFor();
-  assert(await input.isEditable());
 });
 
-test("T18 · rapid parent, child and grandchild edits survive a delayed save and offline restart", async (t) => {
+test("T18 · sidebar 2-click inline edit, 2-line height limit, shortcuts, branch focus, resize and offline replay", async (t) => {
   const { page: p, url, login, create, snapshot } = await setup(t);
   const root = await create("Project");
   const child = await create("Checklist", root, { numberValue: "0" });
   const other = await create("Checklist");
+
+  // Legacy /text URL normalizes to Item view automatically.
   await login("/i/" + root + "/text");
-  const fields = p.locator(".text-entry textarea");
-  assert.equal(await fields.count(), 2);
+  assert.equal(p.url(), url + "/i/" + root);
+
+  // Default sidebar width increased (>= 400px) and resizable via drag & keyboard.
+  const aside = p.locator("aside");
+  const initialWidth = (await aside.boundingBox())!.width;
+  assert(
+    initialWidth >= 400,
+    `Expected default sidebar width >= 400px, got ${initialWidth}`,
+  );
+  const handle = p.getByRole("button", { name: "Resize sidebar", exact: true });
+  const hb = (await handle.boundingBox())!;
+  await p.mouse.move(hb.x + hb.width / 2, hb.y + 40);
+  await p.mouse.down();
+  await p.mouse.move(hb.x + 80, hb.y + 40, { steps: 5 });
+  await p.mouse.up();
+  const resizedWidth = (await aside.boundingBox())!.width;
+  assert(
+    resizedWidth > initialWidth + 40,
+    `Expected resized width > ${initialWidth + 40}, got ${resizedWidth}`,
+  );
+
+  // Verify resized sidebar width persists across reload and keyboard Home resets to default.
+  await p.reload();
+  await status(p, "Synced · Available offline");
+  const persistedWidth = (await aside.boundingBox())!.width;
+  assert(
+    Math.abs(persistedWidth - resizedWidth) <= 2,
+    `Expected sidebar width ${resizedWidth} to persist after reload, got ${persistedWidth}`,
+  );
+  await handle.focus();
+  await handle.press("Home");
+  const resetWidth = (await aside.boundingBox())!.width;
+  assert(
+    Math.abs(resetWidth - initialWidth) <= 2,
+    `Expected Home key to reset sidebar width to ${initialWidth}, got ${resetWidth}`,
+  );
+
+  // Shortcuts popover opens cleanly without accordion layout shift.
+  await button(p, "Shortcuts").click();
+  const shortcutsDialog = p.getByRole("dialog", { name: "Shortcuts" });
+  await shortcutsDialog.waitFor();
+  await p.keyboard.press("Escape");
+  await shortcutsDialog.waitFor({ state: "hidden" });
+
+  // Focus branch via … menu on root.
+  await sidebarRow(p, root).locator("button.item-options").click();
+  await p
+    .getByRole("dialog", { name: "Options for Project" })
+    .getByRole("button", { name: "Focus branch", exact: true })
+    .click();
+  assert.equal(await p.locator("aside nav .row").count(), 2);
+
+  // 2-click inline editing in sidebar: 1st click arms (or already armed from focusBranch),
+  // ensure 2-click flow from unselected item -> 1st click selects, 2nd click edits inline.
+  await sidebarRow(p, child).locator("button.title").click();
+  assert.equal(await p.locator("aside textarea.sidebar-edit").count(), 0);
+
+  // Gate first command to verify rapid multi-generation inline edits survive delayed save.
   const gate = Promise.withResolvers<void>();
   const waiting = p.waitForRequest("**/commands");
   await p.route(
@@ -156,24 +282,48 @@ test("T18 · rapid parent, child and grandchild edits survive a delayed save and
     },
     { times: 1 },
   );
-  await fields.nth(0).fill("Project A");
+
+  // 2nd click on child opens 2-line capped inline textarea.
+  await sidebarRow(p, child).locator("button.title").click();
+  const childEdit = sidebarRow(p, child).locator("textarea.sidebar-edit");
+  await childEdit.waitFor();
+  await childEdit.fill("Packing\nLine 2\nLine 3\nLine 4\nLine 5");
   await waiting;
-  await fields.nth(1).fill("Packing");
-  await button(p, "Add child under Packing").click();
-  assert(await fields.nth(2).evaluate((el) => el === document.activeElement));
-  await fields.nth(2).fill("  ");
-  assert(await button(p, "Add child under new item").isDisabled());
-  await fields.nth(2).fill("Charger");
-  await fields.nth(2).press("Control+Enter");
-  await fields.nth(3).fill("Cable");
-  await fields.nth(3).press("Alt+ArrowUp");
-  assert(await fields.nth(2).evaluate((el) => el === document.activeElement));
-  await fields.nth(2).fill("Charger, USB-C");
-  await fields.nth(0).fill("Project B");
+  const sidebarEditHeight = await childEdit.evaluate(
+    (el) => el.getBoundingClientRect().height,
+  );
+  assert(
+    sidebarEditHeight <= 56,
+    `Expected sidebar inline textarea capped at ~2 lines (<= 56px), got ${sidebarEditHeight}`,
+  );
+  await childEdit.fill("Packing");
+
+  // Cmd/Ctrl+Shift+Enter adds child inline in sidebar and focuses it.
+  await childEdit.press("Control+Shift+Enter");
+  const firstGrandchild = p.locator("aside textarea.sidebar-edit");
+  await firstGrandchild.waitFor();
+  await firstGrandchild.fill("Charger");
+  // Cmd/Ctrl+Enter adds sibling inline in sidebar.
+  await firstGrandchild.press("Control+Enter");
+  const secondGrandchild = p.locator("aside textarea.sidebar-edit");
+  await secondGrandchild.fill("Cable");
+  // Alt+ArrowUp moves inline edit to previous row ("Charger").
+  await secondGrandchild.press("Alt+ArrowUp");
+  assert.equal(
+    await p.locator("aside textarea.sidebar-edit").inputValue(),
+    "Charger",
+  );
+  await p.locator("aside textarea.sidebar-edit").fill("Charger, USB-C");
+  // Escape exits inline editing.
+  await p.locator("aside textarea.sidebar-edit").press("Escape");
+  assert.equal(await p.locator("aside textarea.sidebar-edit").count(), 0);
+
+  // Edit root via 2 clicks in sidebar.
+  await sidebarRow(p, root).locator("button.title").click();
+  await sidebarRow(p, root).locator("button.title").click();
+  await sidebarRow(p, root).locator("textarea.sidebar-edit").fill("Project B");
   gate.resolve();
   await status(p, "Synced");
-  assert.equal(await fields.nth(0).inputValue(), "Project B");
-  assert(await fields.nth(0).evaluate((el) => el === document.activeElement));
   const original = await snapshot();
   assert.equal(original.items.length, 5);
   assert.equal(original.items.find((i) => i.id === child)?.numberValue, "0");
@@ -183,53 +333,110 @@ test("T18 · rapid parent, child and grandchild edits survive a delayed save and
     ["Charger, USB-C", "Cable"],
   );
 
+  // Offline edits + switching to Preview & back + Parent branch / All items.
   await p.context().setOffline(true);
-  await fields.nth(2).press("Control+Shift+Enter");
-  await fields.nth(3).fill("Adapter");
-  await fields.nth(1).fill("Packed");
-  await fields.nth(0).fill("Ready");
+  const chargerId = original.items.find((i) => i.body === "Charger, USB-C")!.id;
+  await sidebarRow(p, chargerId).locator("button.title").click();
+  await sidebarRow(p, chargerId).locator("button.title").click();
+  await sidebarRow(p, chargerId)
+    .locator("textarea.sidebar-edit")
+    .press("Control+Shift+Enter");
+  await p.locator("aside textarea.sidebar-edit").fill("Adapter");
+  await p.locator("aside textarea.sidebar-edit").press("Escape");
   await status(p, "Saved on this device");
+
   await button(p, "Preview").click();
-  await status(p, "Read only · Offline");
+  // Branch focus persists into Preview (5 items in root branch).
+  assert.equal(await p.locator(".preview-item").count(), 5);
+  await button(p, "All items").click();
   assert.equal(await p.locator(".preview-item").count(), 6);
+
+  // Focus child branch via … menu, then step up with Parent branch.
+  await sidebarRow(p, child).locator("button.item-options").click();
+  await p
+    .getByRole("dialog", { name: "Options for Packing" })
+    .getByRole("button", { name: "Focus branch", exact: true })
+    .click();
+  assert.equal(await p.locator("aside nav .row").count(), 4);
+  await button(p, "Parent branch").click();
+  assert.equal(await p.locator("aside nav .row").count(), 5);
+
   await p.context().setOffline(false);
   await button(p, "Sync").click();
-  await p.getByText(/Includes pending changes/).waitFor();
-  assert.equal((await snapshot()).items.length, 5);
-  await button(p, "Text tree").click();
   await status(p, "Synced");
-  assert.equal(p.url(), url + "/i/" + root + "/text");
-  assert.equal(await fields.count(), 5);
-  await button(p, "All items").click();
-  assert.equal(await fields.count(), 6);
-  assert.equal(p.url(), url + "/text");
-  await p.locator('nav [data-item-id="' + child + '"] .title').click();
-  assert.equal(await fields.count(), 4);
-  await button(p, "Parent branch").click();
-  assert.equal(await fields.count(), 5);
   const saved = await snapshot();
   assert.equal(saved.items.length, 6);
-  assert.equal(saved.items.find((i) => i.id === root)?.body, "Ready");
-  assert.equal(saved.items.find((i) => i.id === child)?.body, "Packed");
+  // Verify … dropdown actions (+ Sibling, Move under…, Link to…, Archive) work from sidebar.
+  await sidebarRow(p, root).locator("button.item-options").click();
+  await p
+    .getByRole("dialog", { name: "Options for Project B" })
+    .getByRole("button", { name: "+ Sibling", exact: true })
+    .click();
+  await button(p, "Item").click();
+  await p.getByLabel("Text", { exact: true }).fill("Sibling note");
+  await status(p, "Synced");
+  const siblingId = (await snapshot()).items.find(
+    (i) => i.body === "Sibling note",
+  )!.id;
+  await sidebarRow(p, siblingId).locator("button.item-options").click();
+  await p
+    .getByRole("dialog", { name: "Options for Sibling note" })
+    .getByRole("button", { name: "Move under…" })
+    .click();
+  const moveDialog = p.getByRole("dialog", { name: "Move under" });
+  await moveDialog.waitFor();
+  await moveDialog
+    .getByRole("button", { name: "Project B", exact: true })
+    .click();
+  await status(p, "Synced");
   assert.equal(
-    saved.items.find((i) => i.body === "Adapter")?.parentId,
-    original.items.find((i) => i.body === "Charger, USB-C")!.id,
+    (await snapshot()).items.find((i) => i.id === siblingId)?.parentId,
+    root,
   );
+  await sidebarRow(p, siblingId).locator("button.item-options").click();
+  await p
+    .getByRole("dialog", { name: "Options for Sibling note" })
+    .getByRole("button", { name: "Link to…" })
+    .click();
+  const linkDialog = p.getByRole("dialog", { name: "Link to" });
+  await linkDialog.waitFor();
+  await linkDialog
+    .getByRole("button", { name: "Project B / Packing", exact: true })
+    .click();
+  await status(p, "Synced");
+  assert(
+    (await snapshot()).links.some(
+      (l) => l.sourceId === siblingId && l.targetId === child,
+    ),
+  );
+  await sidebarRow(p, siblingId).locator("button.item-options").click();
+  await p
+    .getByRole("dialog", { name: "Options for Sibling note" })
+    .getByRole("button", { name: "Archive", exact: true })
+    .click();
+  await status(p, "Synced");
+  assert(!(await snapshot()).items.some((i) => i.id === siblingId));
 });
 
 test("T19 · resolving a stale parent preserves interleaved edits on children and siblings", async (t) => {
-  const { page: p, url, login, create, send, snapshot } = await setup(t);
+  const { page: p, login, create, send, snapshot } = await setup(t);
   const root = await create("Parent");
   const a = await create("Same label", root);
   const b = await create("Same label", root);
-  await login("/text");
-  const field = (id: string) =>
-    p.locator('.text-entry[data-item-id="' + id + '"] textarea');
+  await login("/preview");
+
+  async function editPreview(itemId: string, body: string) {
+    const row = p.locator('.preview-item[data-item-id="' + itemId + '"]');
+    await row.locator(".preview-body").click();
+    await row.locator("textarea.preview-textarea").fill(body);
+    await row.getByRole("button", { name: "Save", exact: true }).click();
+  }
+
   await p.context().setOffline(true);
-  await field(root).fill("Local parent");
-  await field(a).fill("First child");
-  await field(root).fill("Newer local parent");
-  await field(b).fill("Second child");
+  await editPreview(root, "Local parent");
+  await editPreview(a, "First child");
+  await editPreview(root, "Newer local parent");
+  await editPreview(b, "Second child");
   await status(p, "Saved on this device");
   await send(root, "1", "setText", { body: "Other session" });
   await p.context().setOffline(false);
@@ -254,35 +461,16 @@ test("T19 · resolving a stale parent preserves interleaved edits on children an
     const saved = s.items.find((i) => i.id === id)!;
     assert.equal(saved.body, body);
     assert.equal(saved.parentId, root);
-    assert.equal(await field(id).inputValue(), body);
+    assert.equal(
+      await p
+        .locator('.preview-item[data-item-id="' + id + '"] .preview-body')
+        .textContent(),
+      body,
+    );
   }
-  await field(b).fill("Saved before preview");
-  await button(p, "Preview").click();
-  await p.locator(".preview-item").first().waitFor();
-  assert.equal(
-    (await snapshot()).items.find((i) => i.id === b)?.body,
-    "Saved before preview",
-  );
-
-  await button(p, "Text tree").click();
-  await status(p, "Synced");
-  await send(root, "2", "setText", { body: "Remote change before preview" });
-  await field(root).fill("Local change before preview");
-  await button(p, "Preview").click();
-  await status(p, "Review needed");
-  assert.equal(p.url(), url + "/text");
-  assert.equal(
-    await p.getByLabel("Mine", { exact: true }).inputValue(),
-    "Local change before preview",
-  );
-  await button(p, "Preview").click();
-  await status(p, "Read only · Review needed");
-  await p
-    .getByText("A pending change needs review.", { exact: false })
-    .waitFor();
 });
 
-test("T20 · Preview learning of a role change preserves the writer's durable edits", async (t) => {
+test("T20 · second Preview tab learning of a role change preserves the writer's durable edits", async (t) => {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const { origin, password, client } = await fixture(t);
@@ -308,17 +496,13 @@ test("T20 · Preview learning of a role change preserves the writer's durable ed
   await button(writer, "Sign in").click();
   await status(writer, "Synced · Available offline");
 
-  const preview = await context.newPage();
-  // The cached body can render before Preview's initial request finishes.
-  // Consume that response before changing access and requesting another one.
-  const [opening] = await Promise.all([
-    preview.waitForResponse("**/snapshot"),
-    preview.goto(url + "/preview"),
-  ]);
-  assert.equal((await opening.json()).role, "editor");
-  const body = preview.locator(".preview-body");
+  // Second tab opens Preview while writer tab holds the lock.
+  const second = await context.newPage();
+  await second.goto(url + "/preview");
+  const body = second.locator(".preview-body");
   await body.waitFor();
-  await status(preview, "Available offline");
+  await status(second, "Read only · another tab · Available offline");
+
   const gate = Promise.withResolvers<void>();
   await writer.route(
     "**/api/v1/me",
@@ -333,22 +517,16 @@ test("T20 · Preview learning of a role change preserves the writer's durable ed
     await status(writer, "Saved on this device");
     await owner.call(member, { role: "viewer" }, 200, "PUT");
     const [refreshed] = await Promise.all([
-      preview.waitForResponse("**/snapshot"),
-      button(preview, "Sync").click(),
+      second.waitForResponse("**/snapshot"),
+      button(second, "Sync").click(),
     ]);
     assert.equal((await refreshed.json()).role, "viewer");
-    // The label also disappears during loading, before the body is restored.
-    await preview
-      .locator("body")
-      .filter({
-        has: preview.getByText("Shared original", { exact: true }),
-        hasNot: preview
-          .getByRole("status")
-          .filter({ hasText: "Available offline" }),
-      })
+    await second
+      .locator(".preview-body")
+      .filter({ hasText: "Shared original" })
       .waitFor();
     assert.equal(
-      await preview.getByText("Local draft", { exact: true }).count(),
+      await second.getByText("Local draft", { exact: true }).count(),
       0,
     );
   } finally {
@@ -362,13 +540,6 @@ test("T20 · Preview learning of a role change preserves the writer's durable ed
   assert.equal(await input.inputValue(), "Shared original");
   assert.equal(await writer.getByText(/Not saved/).count(), 0);
 
-  await button(preview, "Sync").click();
-  await status(preview, "Available offline");
-  await context.setOffline(true);
-  await preview.reload();
-  await status(preview, "Read only · Offline · Available offline");
-  assert.equal(await body.textContent(), "Shared original");
-  await context.setOffline(false);
   await owner.call(member, { role: "editor" }, 200, "PUT");
   await button(writer, "Sync").click();
   await button(writer, "Resume pending edits").click();
@@ -381,24 +552,27 @@ test("T20 · Preview learning of a role change preserves the writer's durable ed
   await input.fill("Retained after revocation");
   await status(writer, "Saved on this device");
   await owner.call(member, undefined, 200, "DELETE");
-  await button(preview, "Sync").click();
-  await preview.getByText("No active items in this workspace.").waitFor();
+  await button(second, "Sync").click();
+  await second.getByText("No active items in this workspace.").waitFor();
   await writer.close();
   await context.setOffline(true);
-  await preview.reload();
-  await status(preview, "Read only · Offline");
-  assert.equal(await preview.getByLabel("Workspace").inputValue(), editor.w);
+  await second.reload();
+  await status(second, "Offline");
+  assert.equal(
+    await second.getByLabel("Workspace", { exact: true }).inputValue(),
+    editor.w,
+  );
   assert.equal(await body.count(), 0);
   await owner.call(member, { role: "editor" }, 200, "PUT");
   await context.setOffline(false);
-  await preview.goto(url + "/i/" + id);
-  await preview.getByText(/Edits paused after an access change/).waitFor();
+  await second.goto(url + "/i/" + id);
+  await second.getByText(/Edits paused after an access change/).waitFor();
   assert.equal(
-    await preview.getByLabel("Text", { exact: true }).inputValue(),
+    await second.getByLabel("Text", { exact: true }).inputValue(),
     "Local draft",
   );
-  await button(preview, "Resume pending edits").click();
-  await status(preview, "Synced");
+  await button(second, "Resume pending edits").click();
+  await status(second, "Synced");
   assert.equal(
     (await owner.call(owner.path + "/items/" + id)).body,
     "Retained after revocation",

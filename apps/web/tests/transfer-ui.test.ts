@@ -142,10 +142,10 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
     200,
     "PUT",
   );
+  await page.locator("nav .row").nth(1).locator("button.item-options").click();
   await page
-    .locator("nav .row")
-    .nth(1)
-    .getByRole("button", { name: "Restore under item" })
+    .getByRole("dialog", { name: /^Options for / })
+    .getByRole("button", { name: "Restore under item", exact: true })
     .click();
   await dialog.getByLabel("Select backup ZIP").setInputFiles(archive);
   await action("Preview restore").click();

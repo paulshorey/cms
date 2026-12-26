@@ -266,7 +266,7 @@ test("T22 · inherited settings follow moves, future items and deliberate reset 
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
 const row = (p: Page, id: string) =>
-  p.locator('.text-entry[data-item-id="' + id + '"]');
+  p.locator('aside nav .row[data-item-id="' + id + '"]');
 async function drag(
   p: Page,
   id: string,
@@ -277,11 +277,13 @@ async function drag(
   const handle = row(p, id).locator(".move-grip");
   await handle.scrollIntoViewIfNeeded();
   const from = (await handle.boundingBox())!;
-  const to = (await row(p, target).boundingBox())!;
-  await p.mouse.move(from.x + 10, from.y + 12);
+  const targetRow = row(p, target);
+  await targetRow.scrollIntoViewIfNeeded();
+  const to = (await targetRow.boundingBox())!;
+  await p.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
   await p.mouse.down();
   await p.mouse.move(
-    straightDown ? from.x + 10 : to.x + 68,
+    straightDown ? from.x + from.width / 2 : to.x + 80,
     to.y + to.height * percent,
     { steps: 7 },
   );
@@ -315,22 +317,24 @@ async function choose(
   direction?: string,
 ) {
   await button(p, trigger).click();
-
+  const isWorkspace = trigger === "Sort workspace";
+  if (!isWorkspace) {
+    const menu = p.getByRole("dialog", { name: trigger });
+    await menu.waitFor();
+    await menu.getByRole("button", { name: /^Sort children/ }).click();
+  }
   const popup = p.getByRole("dialog", {
-    name: trigger === "Sort workspace" ? "Sort workspace" : "Sort children",
+    name: isWorkspace ? "Sort workspace" : "Sort children",
   });
   await popup.waitFor();
-  await shot(
-    p,
-    trigger === "Sort workspace" ? "sorting-workspace" : "sorting-menu",
-  );
+  await shot(p, isWorkspace ? "sorting-workspace" : "sorting-menu");
   await popup.getByRole("button", { name: method, exact: true }).click();
   if (direction) await popup.getByRole("button", { name: direction }).click();
   if (reset) await popup.getByRole("checkbox").check();
   await button(p, "Apply").click();
   await popup.waitFor({ state: "hidden" });
 }
-test("T23 · Text tree pointer and keyboard moves, offline replay and shared sorting", async (t) => {
+test("T23 · Sidebar drag toggle, pointer and keyboard moves, offline replay and shared sorting", async (t) => {
   const p = await page(t);
   const { origin, password, c, add, send, snapshot } = await setup(t);
   const a = await add("Weekend"),
@@ -338,7 +342,7 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
     d = await add("Beach", a),
     x = await add("Camping"),
     y = await add("Tent", x);
-  await p.goto(origin + "/w/" + c.w + "/text");
+  await p.goto(origin + "/w/" + c.w);
   await p.getByLabel("Username").fill("paul");
   await p.getByLabel("Password").fill(password);
   await button(p, "Sign in").click();
@@ -348,9 +352,17 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
       .filter({ hasText: "Synced · Available offline" })
       .waitFor();
   await synced();
+  // Drag handles & checkboxes are hidden by default until Drag to order is toggled on.
+  assert.equal(await p.locator("aside .move-grip").count(), 0);
+  assert.equal(await p.locator("aside input.select-item").count(), 0);
+  await button(p, "Drag to order").click();
+  await button(p, "Done dragging").waitFor();
+  assert.equal(await p.locator("aside .move-grip").count(), 5);
+  assert.equal(await p.locator("aside input.select-item").count(), 5);
+
   const order = () =>
     p
-      .locator(".text-entry")
+      .locator("aside nav .row")
       .evaluateAll((list) => list.map((n) => n.getAttribute("data-item-id")));
   await shot(p, "sorting-tree");
   await p.context().setOffline(true);
@@ -390,15 +402,16 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
     (await snapshot()).items.find((i) => i.id === x)?.childSort,
     null,
   );
+  await button(p, "Drag to order").click();
   const handle = row(p, y).locator(".move-grip");
   await handle.press("Space");
   await p.locator(".drag-guide").waitFor();
-  await p.getByLabel("Text for Weekend", { exact: true }).click();
+  await row(p, a).locator("button.title").click();
   await p.locator(".drag-guide").waitFor({ state: "hidden" });
-  assert.equal(await p.locator(".text-entry[data-drop]").count(), 0);
+  assert.equal(await p.locator("aside nav .row[data-drop]").count(), 0);
   await handle.press("Space");
   await p.locator(".drag-guide").waitFor();
-  await p.getByLabel("Text for Weekend", { exact: true }).focus();
+  await row(p, a).locator("button.title").focus();
   await p.locator(".drag-guide").waitFor({ state: "hidden" });
   await handle.press("Space");
   await handle.press("Home");
@@ -408,6 +421,8 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
     (await snapshot()).items.find((i) => i.id === y)?.parentId,
     null,
   );
+  await button(p, "Done dragging").click();
+  assert.equal(await p.locator("aside .move-grip").count(), 0);
   await choose(p, "Sort workspace", "Name");
   await synced();
   assert.equal((await snapshot()).rootSort, "name");
@@ -446,7 +461,11 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
   const beforeReset = (await snapshot()).items.find((i) => i.id === x)!;
   await p.context().setOffline(true);
   await choose(p, "Options for Weekend", "Date created", true);
-  await p.getByLabel("Text for Camping", { exact: true }).fill("Camping draft");
+  // Edit Camping via 2-click inline sidebar editing.
+  await row(p, x).locator("button.title").click();
+  await row(p, x).locator("button.title").click();
+  await row(p, x).locator("textarea.sidebar-edit").fill("Camping draft");
+  await row(p, x).locator("textarea.sidebar-edit").press("Escape");
   await send(x, beforeReset.version, "setText", { body: "Camping remotely" });
   await p.context().setOffline(false);
   await button(p, "Sync").click();
@@ -469,24 +488,37 @@ test("T23 · Text tree pointer and keyboard moves, offline replay and shared sor
 test("T24 · guest sorting, editing, offline ZIP and sign-in merge", async (t) => {
   const p = await page(t);
   const { origin, password, snapshot, dir } = await setup(t);
-  await p.goto(origin + "/w/guest/text");
+  await p.goto(origin + "/w/guest");
   const ready = () =>
     p.getByRole("status").filter({ hasText: "Available offline" }).waitFor();
   await ready();
-  async function add(trigger: string, value: string) {
-    await button(p, trigger).click();
-    const field = p.getByLabel("Text for new item", { exact: true });
-    await field.fill(value);
+  async function addRoot(value: string) {
+    await button(p, "+ New item").click();
+    await p.getByLabel("Text", { exact: true }).fill(value);
     await button(p, "Options for " + value).waitFor();
     return (await p
-      .getByLabel("Text for " + value, { exact: true })
-      .locator("..")
+      .locator("aside nav .row")
+      .filter({ has: button(p, "Options for " + value) })
       .getAttribute("data-item-id"))!;
   }
-  const a = await add("+ Root item", "Picnic");
-  const b = await add("Add child under Picnic", "Water");
-  const d = await add("Add child under Picnic", "Apples");
-  const x = await add("+ Root item", "Snacks");
+  async function addChild(parentName: string, value: string) {
+    await button(p, "Options for " + parentName).click();
+    await p
+      .getByRole("dialog", { name: "Options for " + parentName })
+      .getByRole("button", { name: "+ Child", exact: true })
+      .click();
+    await p.getByLabel("Text", { exact: true }).fill(value);
+    await button(p, "Options for " + value).waitFor();
+    return (await p
+      .locator("aside nav .row")
+      .filter({ has: button(p, "Options for " + value) })
+      .getAttribute("data-item-id"))!;
+  }
+  const a = await addRoot("Picnic");
+  const b = await addChild("Picnic", "Water");
+  const d = await addChild("Picnic", "Apples");
+  const x = await addRoot("Snacks");
+  await button(p, "Drag to order").click();
   await drag(p, x, b, 0.1);
   await choose(p, "Options for Picnic", "Name");
   await choose(p, "Sort workspace", "Date created");
@@ -498,7 +530,7 @@ test("T24 · guest sorting, editing, offline ZIP and sign-in merge", async (t) =
   await p.getByText("Temporary edits: 4 items, 0 files").waitFor();
   const order = () =>
     p
-      .locator(".text-entry")
+      .locator("aside nav .row")
       .evaluateAll((list) => list.map((n) => n.getAttribute("data-item-id")));
   assert.deepEqual(await order(), [a, d, x, b]);
   await p.context().setOffline(true);
@@ -619,30 +651,40 @@ test("T26 · touch nesting and typing in a self-sorting list keep the same edito
     isMobile: true,
   });
   p.setDefaultTimeout(7000);
-  await p.goto(origin + "/w/guest/text");
+  await p.goto(origin + "/w/guest");
   for (const name of ["Apricot", "Melon", "Peach"]) {
-    await button(p, "+ Root item").click();
-    await p.getByLabel("Text for new item").fill(name);
+    await button(p, "+ New item").click();
+    await p.getByLabel("Text", { exact: true }).fill(name);
     await button(p, "Options for " + name).waitFor();
   }
   await choose(p, "Sort workspace", "Name");
-  const input = p.getByLabel("Text for Apricot");
+  const apricotRow = p
+    .locator("aside nav .row")
+    .filter({ has: button(p, "Options for Apricot") });
+  await apricotRow.locator("button.title").click();
+  await apricotRow.locator("button.title").click();
+  const input = p.getByLabel("Sidebar text for Apricot");
   await input.fill("Z");
   await p.keyboard.type("ucchini");
-  await p.getByLabel("Text for Zucchini").waitFor();
+  await p.getByLabel("Sidebar text for Zucchini").waitFor();
+  await p.getByLabel("Sidebar text for Zucchini").press("Escape");
   const labels = () =>
     p
-      .locator(".text-entry textarea")
-      .evaluateAll((list) => list.map((n) => (n as HTMLTextAreaElement).value));
+      .locator("aside nav .row button.title")
+      .evaluateAll((list) => list.map((n) => n.textContent));
   assert.deepEqual(await labels(), ["Melon", "Peach", "Zucchini"]);
+  await button(p, "Drag to order").click();
   await p
-    .locator(".tree-canvas")
+    .locator("aside nav")
     .evaluate((el) => el.scrollIntoView({ block: "center" }));
   const from = (await button(p, "Move branch Zucchini").boundingBox())!;
-  const to = (await p.getByLabel("Text for Melon").boundingBox())!;
+  const to = (await p
+    .locator("aside nav .row")
+    .filter({ has: button(p, "Options for Melon") })
+    .boundingBox())!;
   const client = await p.context().newCDPSession(p);
-  const start = { x: from.x + 13, y: from.y + 16 },
-    end = { x: to.x + 40, y: to.y + to.height / 2 };
+  const start = { x: from.x + from.width / 2, y: from.y + from.height / 2 },
+    end = { x: to.x + 60, y: to.y + to.height / 2 };
   await client.send("Input.dispatchTouchEvent", {
     type: "touchStart",
     touchPoints: [start],
@@ -656,8 +698,9 @@ test("T26 · touch nesting and typing in a self-sorting list keep the same edito
     touchPoints: [],
   });
   await p
-    .locator('.text-entry[data-depth="1"]')
-    .getByLabel("Text for Zucchini")
+    .locator('aside nav .row[data-depth="1"] button.title', {
+      hasText: "Zucchini",
+    })
     .waitFor();
   assert.deepEqual(await labels(), ["Melon", "Zucchini", "Peach"]);
   await shot(p, "phone-drag");

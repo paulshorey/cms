@@ -1,9 +1,9 @@
 # Sorting and Moving Branches
 
-Open **Text tree** to sort lists or rearrange branches:
+Use the global outline sidebar (available on both **Item** and **Preview** views) to sort lists or rearrange branches:
 
-- The top sort button sets the **workspace default** (in **All items**) or the **focused branch's child order** (in **Edit branch**).
-- Click **…** on any saved row to override the sort order of **that item's children**.
+- The top sort button sets the **workspace default** (in **All items**) or the **focused branch's child order** (when focused on a branch via **… → Focus branch**).
+- Click **… → Sort children** on any saved row (in the sidebar or Preview) to override the sort order of **that item's children**.
 - Sort changes require editor access and sync to all workspace members. Temporary workspaces save the same settings locally.
 
 ## Sort modes
@@ -17,7 +17,7 @@ Open **Text tree** to sort lists or rearrange branches:
 
 - Every mode supports ascending and descending (`-desc`) directions.
 - Switching away from **Manual** preserves hidden manual positions, and ties always break using manual order in the chosen direction.
-- Outline, search, Text tree, Preview, server snapshots, and ZIP backups all display the exact same sibling order.
+- Outline, search, Preview, server snapshots, and ZIP backups all display the exact same sibling order.
 
 ### Inheritance & overrides
 
@@ -28,7 +28,7 @@ Open **Text tree** to sort lists or rearrange branches:
 
 ## Moving a branch
 
-Drag the six-dot handle on the left of any saved row (mouse or touch):
+Click **Drag to order** at the top of the outline sidebar (which toggles to **Done dragging** when active) to reveal checkboxes and six-dot handles. Drag the six-dot handle on the left of any saved row (mouse or touch):
 
 - **Top or bottom edge of a row:** Place before or after that sibling (with its full subtree).
 - **Middle of a row:** Nest under that item (any leaf can become a parent).
@@ -47,7 +47,7 @@ Moving preserves the entire subtree, links, attachments, and explicit child over
 
 ## Move multiple branches
 
-Check the boxes on multiple saved rows in **Text tree** (or `Shift+click` checkboxes to select a range), then drag any selected six-dot handle—or press `Space` on a selected handle for keyboard placement—to move all selected branches together:
+With **Drag to order** enabled in the outline sidebar, check the boxes on multiple saved rows (or `Shift+click` checkboxes to select a range), then drag any selected six-dot handle—or press `Space` on a selected handle for keyboard placement—to move all selected branches together:
 
 - **Manual destinations** preserve the selected branches' relative display order (before a sibling, after a sibling, inside another parent item, or at the workspace root). **Automatically sorted destinations** apply their own sort policy (skipping selected items already under that parent).
 - If both a parent item and one of its descendants are selected, the parent moves with its subtree intact rather than flattening descendants out of it.
@@ -57,7 +57,7 @@ Check the boxes on multiple saved rows in **Text tree** (or `Shift+click` checkb
 
 Because folders and categories in Outline are parent items, you can insert a new level under any item that already has children without moving them one by one:
 
-- In **Text tree**, open **…** on a saved item and choose **Move … children into new item…**.
+- In the outline sidebar or **Preview**, open **…** on a saved item and choose **Move … children into new item…**.
 - In **Item** view, choose **Move children into new item…** under **Children**.
 - Enter non-empty text for the new parent item and choose **Create & move**. Outline creates the new child item and moves every active child into it while preserving subtrees (and existing order in manual mode). Archived children stay archived under the original parent.
 
