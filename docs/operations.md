@@ -28,8 +28,8 @@ The [CMS Railway project](https://railway.com/project/4aca05eb-4793-4607-b6d1-fb
 ### Secrets & read-only DB inspection
 
 - Keep separate `SESSION_SECRET`, `OWNER_PASSWORD`, and Twilio secrets in every environment. Never put real secrets in browser bundles, SQL logs, Git, or issue threads; keep server-only variables in `apps/web/.env`.
-- `apps/web` connects over Railway's private `DATABASE_URL` and private S3 references—never the public TCP proxy.
-- Both PostgreSQL services expose a port `5432` TLS TCP proxy (`DATABASE_PUBLIC_URL`, `sslmode=require`) for operator inspection via the `database-query` skill (`agents-sql` targets `cms-dev` and `cms-prod` via `DB_CMS_DEV` / `DB_CMS_PROD` and `DB_CMS_*_READONLY`).
+- `apps/web` deployments on Railway connect over Railway's private `DATABASE_URL` and private S3 references—never the public TCP proxy.
+- Both PostgreSQL services expose a port `5432` TLS TCP proxy (`DATABASE_PUBLIC_URL`, `sslmode=require`) for operator inspection via the `database-query` skill (`agents-sql` targets `cms-dev` and `cms-prod` via `DB_CMS_DEV` / `DB_CMS_PROD` and `DB_CMS_*_READONLY`). Local development also targets the `dev` TCP proxy (`poolFor` automatically enables libpq `sslmode=require` compatibility for `*.proxy.rlwy.net` hosts) alongside Railway `dev`'s `files` S3 bucket so local and deployed `dev` stay in sync; `pnpm dev` verifies `schema_migrations` without auto-running `pnpm db:migrate`, while `pnpm verify` uses disposable local PostgreSQL databases via `CMS_TEST_ADMIN_URL`.
 - The `agent_readonly` role withholds `session`, `accounts.password_hash`, `guest_claims.secret_digest` (`003`), `password_resets.code_hash` (`005`), and `api_keys.token_hash` (`006`). After any migration adding tables or sensitive columns, rerun `agents-sql secrets` and `agents-sql setup` for that target.
 
 ### Account provisioning & registration

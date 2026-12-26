@@ -53,11 +53,38 @@ export function verifySignupCode(expected: string, provided?: string) {
   return timingSafeEqual(a, b);
 }
 
+const RAILWAY_PROXY_HOST = /^[a-z0-9-]+\.proxy\.rlwy\.net$/i;
+
+export function normalizeDatabaseUrl(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return url;
+  }
+  if (parsed.protocol !== "postgresql:" && parsed.protocol !== "postgres:") {
+    return url;
+  }
+  const host = parsed.hostname.replace(/\.$/, "");
+  const sslModes = parsed.searchParams.getAll("sslmode");
+  if (
+    !RAILWAY_PROXY_HOST.test(host) ||
+    sslModes.length === 0 ||
+    !sslModes.every((mode) => mode.toLowerCase() === "require") ||
+    parsed.searchParams.has("uselibpqcompat") ||
+    parsed.searchParams.has("sslrootcert")
+  ) {
+    return url;
+  }
+  parsed.searchParams.set("uselibpqcompat", "true");
+  return parsed.toString();
+}
+
 export function poolFor(
   url = z.string().min(1).parse(process.env.DATABASE_URL),
 ) {
   const pool = new pg.Pool({
-    connectionString: url,
+    connectionString: normalizeDatabaseUrl(url),
     connectionTimeoutMillis: 5000,
     max: 12,
     options: "-c timezone=UTC",
