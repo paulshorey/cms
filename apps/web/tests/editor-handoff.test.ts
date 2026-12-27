@@ -697,3 +697,206 @@ test("cross-device switching, returning-to-page detection, live write rejection,
   await phoneCtx.close();
   await laptopCtx.close();
 });
+
+test("offline inline editing stays open during slow /me probes, transient 500/429 lease errors show read-only feedback, bfcache self-release reclaims, and offline tab switch cannot bypass another-device lock", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const paul = await client("paul");
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+
+  // 1. Offline inline Preview editing stays open & editable while a /me probe is in flight.
+  const offlineCtx = await browser.newContext();
+  offlineCtx.setDefaultTimeout(9000);
+  const page = await offlineCtx.newPage();
+  await signIn(page, origin, password);
+  await status(page, "Synced · Available offline");
+  await createItem(page, "Offline preview note");
+  await status(page, "Synced");
+
+  // Reload while offline so the tab starts unverified and transitions to explicit offline edit mode.
+  await offlineCtx.setOffline(true);
+  await page.reload();
+  await status(page, "Offline");
+
+  // Intercept /me with a slow hanging probe that aborts after 1s to prove sync.busy never closes inline editors.
+  let probeStarted = 0;
+  let releaseProbe: (() => void) | undefined;
+  let probeInFlight = new Promise<void>((r) => {
+    releaseProbe = r;
+  });
+  await page.route("**/api/v1/me", async (route) => {
+    probeStarted++;
+    await probeInFlight;
+    await route.abort("internetdisconnected");
+  });
+
+  await click(page, "Preview");
+  await page.locator(".preview-item .preview-body").first().click();
+  const previewEditor = page
+    .locator(".preview-item textarea.preview-textarea")
+    .first();
+  await previewEditor.waitFor();
+  assert(await previewEditor.isEditable());
+
+  // Trigger a focus sync + typing while /me is hanging in flight.
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  for (let i = 0; i < 40 && probeStarted === 0; i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert(probeStarted >= 1, "Expected offline /me probe to be in flight");
+  assert.equal(
+    await previewEditor.count(),
+    1,
+    "Preview inline editor must stay open while offline /me probe is in flight",
+  );
+  assert(
+    await previewEditor.isEditable(),
+    "Preview inline editor must stay editable while offline /me probe is in flight",
+  );
+  await previewEditor.fill("Edited offline while probe in flight");
+  assert.equal(
+    await previewEditor.inputValue(),
+    "Edited offline while probe in flight",
+  );
+  releaseProbe?.();
+  await page.locator(".preview-item .preview-save").first().click();
+  await status(page, "Saved on this device");
+
+  // Reconnect and sync the offline edit.
+  await page.unroute("**/api/v1/me");
+  await offlineCtx.setOffline(false);
+  await click(page, "Sync");
+  await status(page, "Synced");
+  const snapOffline: Snapshot = await paul.call(paul.path + "/snapshot");
+  assert.equal(
+    snapOffline.items[0].body,
+    "Edited offline while probe in flight",
+  );
+
+  // 2. bfcache / self-released active lease (active: false, owner: false) seamlessly reclaims on pageshow.
+  await click(page, "Item");
+  await status(page, "Synced");
+  const leaseBeforeBfcache: EditorLeaseStatus = await paul.call(
+    paul.path + "/editor-lease",
+  );
+  assert.equal(leaseBeforeBfcache.active, true);
+  // Simulate a pagehide keepalive release sent before bfcache restore without another device claiming.
+  const storedEditor = await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open("outline", 1);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const tx = db.transaction("user", "readonly");
+    const store = tx.objectStore("user");
+    const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+      const req = store.getAllKeys();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const key = keys.find((k) => String(k).startsWith("editor/"));
+    if (!key) return null;
+    return await new Promise<{ editorId: string; epoch: string }>(
+      (resolve, reject) => {
+        const req = store.get(key);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      },
+    );
+  });
+  assert(storedEditor, "Expected stored editor metadata in IndexedDB");
+  await paul.call(paul.path + "/editor-lease/release", storedEditor);
+  await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+  await status(page, "Synced");
+  assert(await input(page).isEditable());
+  assert.equal(
+    await page.getByText(/Editing moved to another tab or device/).count(),
+    0,
+  );
+
+  // 3. Transient 500 on POST /editor-lease on reload never shows "Synced" and displays read-only Retry feedback.
+  let failLease500 = true;
+  await page.route("**/api/v1/workspaces/*/editor-lease", async (route) => {
+    if (failLease500 && route.request().method() === "POST") {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "server_error" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.reload();
+  await status(page, "Read only · couldn’t verify editor");
+  assert(await input(page).isDisabled());
+  await button(page, "Retry").waitFor();
+  assert.equal(
+    await page.getByRole("status").filter({ hasText: "Synced" }).count(),
+    0,
+  );
+  failLease500 = false;
+  await click(page, "Retry");
+  await status(page, "Synced");
+  assert(await input(page).isEditable());
+  await page.unroute("**/api/v1/workspaces/*/editor-lease");
+
+  // 4. Separate device: 429 on Switch surfaces rate-limit feedback, and offline tab switch cannot bypass other_device.
+  const otherCtx = await browser.newContext();
+  otherCtx.setDefaultTimeout(9000);
+  const otherTab1 = await otherCtx.newPage();
+  await signIn(otherTab1, origin, password);
+  await status(otherTab1, "Read only · another device");
+  await otherTab1.goto(page.url());
+  await status(otherTab1, "Read only · another device");
+
+  let failSwitch429 = true;
+  await otherTab1.route(
+    "**/api/v1/workspaces/*/editor-lease",
+    async (route) => {
+      if (failSwitch429 && route.request().method() === "POST") {
+        await route.fulfill({
+          status: 429,
+          headers: { "Retry-After": "2" },
+          contentType: "application/json",
+          body: JSON.stringify({ code: "rate_limited" }),
+        });
+        return;
+      }
+      await route.continue();
+    },
+  );
+  await click(otherTab1, "Switch editing to this tab");
+  await otherTab1
+    .getByText(/Too many editor switch requests\. Wait 2s and try again\./)
+    .waitFor();
+  await status(otherTab1, "Read only · another device");
+  assert(await input(otherTab1).isDisabled());
+  await button(otherTab1, "Switch editing to this tab").waitFor();
+  failSwitch429 = false;
+  await otherTab1.unroute("**/api/v1/workspaces/*/editor-lease");
+
+  // Open a second tab in otherCtx while otherTab1 is blocked by another device, go offline,
+  // and click Switch on otherTab2 -> must remain read-only instead of bypassing the cross-device lock.
+  const otherTab2 = await otherCtx.newPage();
+  await otherTab2.goto(page.url());
+  await status(otherTab2, "Read only · another tab");
+  await otherCtx.setOffline(true);
+  await click(otherTab2, "Switch editing to this tab");
+  await status(otherTab2, "Read only · another device");
+  await otherTab2
+    .getByText(
+      /Connect to switch editing to this tab and load the latest changes\./,
+    )
+    .waitFor();
+  assert(await input(otherTab2).isDisabled());
+
+  // Reconnect and verify Switch succeeds cleanly online.
+  await otherCtx.setOffline(false);
+  await click(otherTab2, "Switch editing to this tab");
+  await status(otherTab2, "Synced");
+  assert(await input(otherTab2).isEditable());
+
+  await otherCtx.close();
+  await offlineCtx.close();
+});

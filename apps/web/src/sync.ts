@@ -14,7 +14,14 @@ import {
 } from "@cms/core/model";
 import { apply, affected, createsItem, indexTree } from "./tree";
 import { chunkBatchCommands } from "./tree-ops";
-import { request, sendKeepalive, HttpError, uuid, digest } from "./http";
+import {
+  request,
+  sendKeepalive,
+  HttpError,
+  rateLimitMessage,
+  uuid,
+  digest,
+} from "./http";
 
 type Entry = {
   seq: number;
@@ -58,7 +65,7 @@ const accessKey = (key: string) => "access/" + key;
 const editorKey = (key: string) => "editor/" + key;
 type StoredEditor = { editorId: string; epoch: string };
 export type LeaseState =
-  "unverified" | "active" | "other_device" | "superseded";
+  "unverified" | "offline" | "active" | "other_device" | "superseded";
 export const channel = new BroadcastChannel("cms-events");
 // Drop offline access to missing workspaces even when the user opens a different one.
 export async function quarantine(me: Identity) {
@@ -187,14 +194,18 @@ export class Sync {
   private yielding = false;
   private localAcquiring = false;
   private localYieldPending = false;
+  private localAcquireAttempt = 0;
   private handoffEpoch = 0;
   private deferAutoAcquireUntil = 0;
   private pendingForceClaim = false;
+  private leaseCheckError?: HttpError;
   private releaseSentFor?: string;
   private pendingHandoff?: {
     nonce: string;
     controller: AbortController;
     blockedReason?: string;
+    previousLeaseState?: LeaseState;
+    previousLeaseEpoch?: string;
   };
   constructor(
     public account: string,
@@ -238,12 +249,15 @@ export class Sync {
       (this.leaseState === "other_device" || this.leaseState === "superseded")
     );
   }
+  get leaseCheckFailed() {
+    return Boolean(this.leaseCheckError);
+  }
   get hasEditControl() {
     return (
       this.leader &&
       (this.guest ||
         this.leaseState === "active" ||
-        (this.leaseState === "unverified" && !this.online && !this.busy))
+        this.leaseState === "offline")
     );
   }
   get editable() {
@@ -309,6 +323,16 @@ export class Sync {
     ) {
       handoff.blockedReason = data.handoffBlocked.reason;
       handoff.controller.abort();
+    }
+    if (
+      data.handoffYielded &&
+      data.handoffYielded.key === this.key &&
+      data.handoffYielded.targetEditorId === this.editorId &&
+      handoff &&
+      handoff.nonce === data.handoffYielded.nonce
+    ) {
+      handoff.previousLeaseState = data.handoffYielded.leaseState;
+      handoff.previousLeaseEpoch = data.handoffYielded.leaseEpoch;
     }
     if (
       data.editorReleased === this.key &&
@@ -381,6 +405,8 @@ export class Sync {
           finish(this.leader);
           return;
         }
+        const attempt = ++this.localAcquireAttempt;
+        let becameLeader = false;
         this.localAcquiring = true;
         this.localYieldPending = false;
         const controller = switchHere ? new AbortController() : undefined;
@@ -414,19 +440,35 @@ export class Sync {
                   }
                   window.clearTimeout(timeoutId);
                   window.clearTimeout(retryBroadcastId);
-                  this.pendingHandoff = undefined;
+                  const handoff =
+                    this.pendingHandoff?.nonce === nonce
+                      ? this.pendingHandoff
+                      : undefined;
                   await this.load();
+                  if (this.pendingHandoff?.nonce === nonce) {
+                    this.pendingHandoff = undefined;
+                  }
                   if (this.stopped || this.localYieldPending) {
                     finish(false);
                     return;
                   }
+                  becameLeader = true;
                   this.handoffEpoch++;
                   this.leader = true;
                   this.yielding = false;
                   this.localAcquiring = false;
+                  this.localYieldPending = false;
                   this.handoffMessage = "";
-                  this.leaseState = "unverified";
-                  this.leaseEpoch = "0";
+                  this.leaseCheckError = undefined;
+                  const inheritedBlocked =
+                    handoff?.previousLeaseState === "other_device" ||
+                    handoff?.previousLeaseState === "superseded";
+                  this.leaseState = inheritedBlocked
+                    ? handoff.previousLeaseState!
+                    : "unverified";
+                  this.leaseEpoch = inheritedBlocked
+                    ? (handoff.previousLeaseEpoch ?? "0")
+                    : "0";
                   this.releaseSentFor = undefined;
                   if (switchHere) {
                     this.pendingForceClaim = true;
@@ -443,11 +485,13 @@ export class Sync {
                     this.draw();
                   }
                   finish(true);
+                  let releaseSelf: (() => void) | undefined;
                   await new Promise<void>((resolve) => {
+                    releaseSelf = resolve;
                     this.release = resolve;
                   });
-                  this.release = undefined;
-                  this.leader = false;
+                  if (this.release === releaseSelf) this.release = undefined;
+                  if (attempt === this.localAcquireAttempt) this.leader = false;
                 },
               );
               if (switchHere) {
@@ -490,8 +534,10 @@ export class Sync {
           if (this.pendingHandoff?.nonce === nonce) {
             this.pendingHandoff = undefined;
           }
-          if (!this.leader) this.localAcquiring = false;
-          this.localYieldPending = false;
+          if (attempt === this.localAcquireAttempt && !becameLeader) {
+            this.localAcquiring = false;
+            this.localYieldPending = false;
+          }
         }
       };
       void run();
@@ -548,11 +594,23 @@ export class Sync {
       });
       return;
     }
+    const previousLeaseState = this.leaseState;
+    const previousLeaseEpoch = this.leaseEpoch;
     this.leader = false;
     this.leaseState = "unverified";
     this.leaseEpoch = "0";
+    this.leaseCheckError = undefined;
     this.pendingForceClaim = false;
     this.yielding = false;
+    channel.postMessage({
+      handoffYielded: {
+        key: this.key,
+        targetEditorId,
+        nonce,
+        leaseState: previousLeaseState,
+        leaseEpoch: previousLeaseEpoch,
+      },
+    });
     this.release?.();
     this.draw();
   }
@@ -562,6 +620,7 @@ export class Sync {
     }
     this.switching = true;
     this.handoffMessage = "";
+    this.leaseCheckError = undefined;
     this.draw();
     try {
       const wasBlockedByDevice = this.blockedByOtherDevice;
@@ -575,17 +634,38 @@ export class Sync {
       if (this.stopped) return false;
       await this.sync(true);
       if (this.stopped) return false;
-      if (this.leader && !this.guest && this.leaseState !== "active") {
+      if (
+        this.leader &&
+        !this.guest &&
+        !this.denied &&
+        this.space.role !== "viewer" &&
+        this.leaseState !== "active"
+      ) {
+        this.pendingForceClaim = false;
+        if (this.leaseCheckError) {
+          this.handoffMessage =
+            this.leaseCheckError.status === 429
+              ? rateLimitMessage(this.leaseCheckError, "editor switch requests")
+              : "Couldn’t switch editing to this tab right now. Try again.";
+          this.draw();
+          return false;
+        }
         if (!this.online) {
           if (wasBlockedByDevice || this.blockedByOtherDevice) {
-            this.pendingForceClaim = false;
             this.handoffMessage =
               "Connect to switch editing to this tab and load the latest changes.";
             this.draw();
             return false;
           }
+          if (this.leaseState === "unverified") {
+            this.leaseState = "offline";
+            this.draw();
+          }
           return true;
         }
+        this.handoffMessage =
+          "Couldn’t switch editing to this tab right now. Try again.";
+        this.draw();
         return false;
       }
       return this.leader;
@@ -924,29 +1004,30 @@ export class Sync {
     }
   }
   private async reconcileServerLease(startHandoffEpoch: number) {
-    if (this.pendingForceClaim) {
-      const status = await request<EditorLeaseStatus>(
-        this.path + "/editor-lease",
-        this.account,
-        { editorId: this.editorId, force: true },
-      );
-      if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
-      this.pendingForceClaim = false;
+    const applyClaimResult = async (
+      status: EditorLeaseStatus,
+      fallbackBlocked: "other_device" | "superseded",
+    ) => {
       if (status.owner) {
         this.leaseState = "active";
         this.leaseEpoch = status.epoch;
+        this.leaseCheckError = undefined;
         this.releaseSentFor = undefined;
         this.handoffMessage = "";
         await this.writeStoredEditor(this.editorId, status.epoch);
       } else {
-        this.leaseState = "other_device";
+        this.leaseState = this.meta.queue.length
+          ? "superseded"
+          : fallbackBlocked;
         this.leaseEpoch = status.epoch;
+        this.leaseCheckError = undefined;
       }
       this.draw();
-      return;
-    }
+    };
 
-    if (this.leaseState === "unverified") {
+    const claimWithoutForce = async (
+      fallbackBlocked: "other_device" | "superseded",
+    ) => {
       const prior = await this.readStoredEditor();
       if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
       const status = await request<EditorLeaseStatus>(
@@ -959,38 +1040,61 @@ export class Sync {
         },
       );
       if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
-      if (status.owner) {
-        this.leaseState = "active";
-        this.leaseEpoch = status.epoch;
-        this.releaseSentFor = undefined;
-        this.handoffMessage = "";
-        await this.writeStoredEditor(this.editorId, status.epoch);
-      } else {
-        this.leaseState = this.meta.queue.length
-          ? "superseded"
-          : "other_device";
-        this.leaseEpoch = status.epoch;
-      }
-      this.draw();
-      return;
-    }
+      await applyClaimResult(status, fallbackBlocked);
+    };
 
-    if (this.leaseState === "active") {
-      const status = await request<EditorLeaseStatus>(
-        this.path +
-          "/editor-lease?editorId=" +
-          encodeURIComponent(this.editorId),
-        this.account,
-      );
-      if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
-      if (!status.owner) {
-        this.leaseState = "superseded";
-        this.leaseEpoch = status.epoch;
-        this.draw();
-      } else if (status.epoch !== this.leaseEpoch) {
-        this.leaseEpoch = status.epoch;
-        await this.writeStoredEditor(this.editorId, status.epoch);
+    try {
+      if (this.pendingForceClaim) {
+        const status = await request<EditorLeaseStatus>(
+          this.path + "/editor-lease",
+          this.account,
+          { editorId: this.editorId, force: true },
+        );
+        if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
+        this.pendingForceClaim = false;
+        await applyClaimResult(status, "other_device");
+        return;
       }
+
+      if (this.leaseState === "unverified" || this.leaseState === "offline") {
+        await claimWithoutForce("other_device");
+        return;
+      }
+
+      if (this.leaseState === "active") {
+        const status = await request<EditorLeaseStatus>(
+          this.path +
+            "/editor-lease?editorId=" +
+            encodeURIComponent(this.editorId),
+          this.account,
+        );
+        if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
+        this.leaseCheckError = undefined;
+        if (!status.owner) {
+          if (!status.active) {
+            await claimWithoutForce("superseded");
+            return;
+          }
+          this.leaseState = "superseded";
+          this.leaseEpoch = status.epoch;
+          this.draw();
+        } else if (status.epoch !== this.leaseEpoch) {
+          this.leaseEpoch = status.epoch;
+          await this.writeStoredEditor(this.editorId, status.epoch);
+        }
+      }
+    } catch (err) {
+      if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
+      if (
+        err instanceof HttpError &&
+        err.status !== 401 &&
+        err.code !== "wrong_account" &&
+        err.status !== 403 &&
+        err.status !== 404
+      ) {
+        this.leaseCheckError = err;
+      }
+      throw err;
     }
   }
   private async verify(startHandoffEpoch = this.handoffEpoch) {
@@ -1018,6 +1122,7 @@ export class Sync {
         this.leaseState = "unverified";
         this.leaseEpoch = "0";
       }
+      this.leaseCheckError = undefined;
       if (!space || this.data?.role !== "viewer") {
         this.data = undefined;
         this.prepared = false;
@@ -1030,12 +1135,18 @@ export class Sync {
     if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return false;
     this.identity(me);
     if (space) this.space = space;
-    this.online = true;
-    if (!space) return false;
+    if (!space) {
+      this.leaseCheckError = undefined;
+      this.online = true;
+      return false;
+    }
     if (this.leader && !this.guest && space.role !== "viewer") {
       await this.reconcileServerLease(startHandoffEpoch);
       if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return false;
+    } else {
+      this.leaseCheckError = undefined;
     }
+    this.online = true;
     return true;
   }
   private async send(entry: Entry) {
@@ -1455,7 +1566,37 @@ export class Sync {
           this.meta.problem = { reason: e.code, current: e.current };
           await this.save();
         } else this.message = e.code;
-      } else this.retry(e instanceof HttpError ? e.delay : 0);
+      } else {
+        if (
+          e instanceof HttpError &&
+          (this.pendingForceClaim || this.leaseState === "unverified")
+        ) {
+          this.leaseCheckError = e;
+        }
+        if (
+          !(e instanceof HttpError) &&
+          this.leader &&
+          !this.guest &&
+          this.leaseState === "unverified" &&
+          !this.pendingForceClaim
+        ) {
+          this.leaseState = "offline";
+          this.leaseCheckError = undefined;
+        }
+        this.retry(e instanceof HttpError ? e.delay : 0);
+        if (
+          this.leaseCheckError &&
+          this.leaseState === "unverified" &&
+          !this.switching
+        ) {
+          this.handoffMessage =
+            this.leaseCheckError.status === 429
+              ? rateLimitMessage(this.leaseCheckError, "editor checks")
+              : this.attempt > 6
+                ? "Couldn’t verify editing control. Choose Sync to retry."
+                : "Couldn’t verify editing control right now. Retrying…";
+        }
+      }
     } finally {
       this.cycle = undefined;
       resolve();
