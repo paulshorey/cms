@@ -51,7 +51,7 @@ Read [Content Backups](docs/backups.md), [Temporary Editing](docs/temporary.md),
 
 ### Verification before handoff
 
-Requires Node 24, pnpm 10.28.1, and a local PostgreSQL admin connection that can create temporary databases (`CMS_TEST_ADMIN_URL`, default `postgresql://localhost/postgres`):
+Local development (`pnpm dev`) targets the shared Railway `dev` database and S3 bucket (`apps/web/.env`), whereas `pnpm verify` requires Node 24, pnpm 10.28.1, and a local PostgreSQL admin connection that can create disposable `cms_test_*` databases (`CMS_TEST_ADMIN_URL`, default `postgresql://localhost/postgres`, matching GitHub Actions' ephemeral `postgres:18` container):
 
 ```sh
 pnpm install --frozen-lockfile
