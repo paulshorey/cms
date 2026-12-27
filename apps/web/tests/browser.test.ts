@@ -109,28 +109,32 @@ test("T07,08,13,15 · delayed writes, stale text, move followed by text, hidden 
   const { origin, password, client } = await fixture(t);
   const browser = await chromium.launch();
   t.after(async () => browser.close());
-  const p = await browser.newPage(),
-    other = await browser.newPage();
+  const p = await browser.newPage();
   const user = await client("paul");
+  const remote = async (itemId: string, op: string, data: object) => {
+    const item = await user.call(user.path + "/items/" + itemId);
+    await user.call(user.path + "/commands", {
+      itemId,
+      op,
+      data,
+      baseVersion: item.version,
+      mutationId: randomUUID(),
+    });
+  };
   await enter(p, origin, password);
   await create(p, "Parent");
   await status(p, "Synced");
   await create(p, "Child", "+ Child");
   await status(p, "Synced");
   const id = p.url().split("/").pop()!;
-  await enter(other, origin, password);
-  await other.goto(p.url());
-  await status(other, "Synced");
-  await input(other).fill("Other device");
-  await status(other, "Synced");
+  await remote(id, "setText", { body: "Other device" });
   await input(p).fill("My draft");
   await status(p, "Review needed");
   assert.equal(
     await p.getByLabel("Current", { exact: true }).inputValue(),
     "Other device",
   );
-  await input(other).fill("Third save");
-  await status(other, "Synced");
+  await remote(id, "setText", { body: "Third save" });
   await click(p, "Keep mine");
   await p
     .getByLabel("Current", { exact: true })
@@ -169,16 +173,6 @@ test("T07,08,13,15 · delayed writes, stale text, move followed by text, hidden 
   await click(p, "Workspace root");
   await input(p).fill("Moved draft");
   await status(p, "Saved on this device");
-  const remote = async (itemId: string, op: string, data: object) => {
-    const item = await user.call(user.path + "/items/" + itemId);
-    await user.call(user.path + "/commands", {
-      itemId,
-      op,
-      data,
-      baseVersion: item.version,
-      mutationId: randomUUID(),
-    });
-  };
   await remote(id, "setText", { body: "Changed elsewhere" });
   await p.context().setOffline(false);
   await click(p, "Sync");

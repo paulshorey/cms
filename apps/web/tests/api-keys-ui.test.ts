@@ -18,7 +18,10 @@ const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
 const click = (p: Page, name: string) => button(p, name).click();
 const load = (p: Page) =>
-  p.getByRole("status").filter({ hasText: "Synced" }).waitFor();
+  p
+    .getByRole("status")
+    .filter({ hasText: /Synced|Read only · another device/ })
+    .waitFor();
 
 test("API keys & Account security UI: password confirmation, subtree scoping, key rotation, active session revocation, and password change", async (t) => {
   const { origin, db, password, client } = await fixture(t, {

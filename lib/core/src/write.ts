@@ -8,6 +8,7 @@ import {
   finalizeLiveWriteCredential,
   type WriteCredentialGuard,
 } from "./api-keys.ts";
+import { assertActiveEditorLease } from "./editor-lease.ts";
 import {
   active,
   assertInSubtree,
@@ -496,6 +497,7 @@ export function mutate(
   apiKeyId?: string,
   rootItemId?: string | null,
   credentialGuard?: WriteCredentialGuard,
+  editorId?: string,
 ): Promise<Ack> {
   const { mutationId } = c;
   const payload = { w, ...c };
@@ -524,6 +526,7 @@ export function mutate(
       );
       return receipt.result;
     }
+    await assertActiveEditorLease(db, actor, w, editorId);
     const result = await applyCommand(db, space, actor, c, {
       objectKey,
       apiKeyId,
@@ -547,6 +550,7 @@ export async function mutateBatch(
     apiKeyId?: string;
     rootItemId?: string | null;
     credentialGuard?: WriteCredentialGuard;
+    editorId?: string;
   } = {},
 ): Promise<BatchAck> {
   const batchHash = createHash("sha256")
@@ -593,6 +597,8 @@ export async function mutateBatch(
         );
         return existingBatch.result as BatchAck;
       }
+
+      await assertActiveEditorLease(db, actor, w, options.editorId);
 
       const innerIds = batch.commands.map((c) => c.mutationId);
       const collidingRows = (

@@ -186,6 +186,22 @@ export type Upload = {
 };
 export type RequestCommand = Command | Upload;
 export type Role = "owner" | "editor" | "viewer";
+export type EditorLeaseStatus = {
+  workspaceId: string;
+  active: boolean;
+  owner: boolean;
+  epoch: string;
+  claimedAt: string | null;
+};
+export const editorLeaseClaimSchema = z.strictObject({
+  editorId: uuid,
+  previousEditorId: uuid.optional(),
+  force: z.boolean().optional(),
+});
+export const editorLeaseReleaseSchema = z.strictObject({
+  editorId: uuid,
+  epoch: version,
+});
 export type Space = {
   rootSort?: SortMode;
   sortVersion?: string;

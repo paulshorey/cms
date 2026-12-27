@@ -426,7 +426,9 @@ export function Transfers({
                       : unsaved +
                         " pending changes on this device. Review uploads and conflicts before exporting."}{" "}
                     <button
-                      disabled={workspace !== sync.space.id || !sync.leader}
+                      disabled={
+                        workspace !== sync.space.id || !sync.hasEditControl
+                      }
                       onClick={() =>
                         void run("Syncing…", async () => {
                           await sync.sync(true);

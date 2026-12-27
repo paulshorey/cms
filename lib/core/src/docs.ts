@@ -70,7 +70,7 @@ Fetch the latest copy directly from \`${origin}/docs/skill.md\` or open \`${orig
    - \`cms_s1_...\` — subtree-scoped key pinned to one \`rootItemId\`; reads default to that subtree and writes are restricted strictly inside it.
    - \`scope: "read"\` — read-only (\`/me\`, \`W/snapshot\`, \`W/items/{id}\`, attachment downloads). Writes, archived routes, history, and receipts return \`403 insufficient_scope\`.
    - \`scope: "write"\` — full content read/write inside allowed workspaces/subtree, including \`commands\`, \`commands/batch\`, attachments, \`archived\`, \`history\`, and \`receipts\`.
-   - Administrative routes (\`/api-keys*\`, \`/sessions*\`, \`/account*\`, \`POST /workspaces\`, \`W/members*\`, \`/transfers*\`, \`/guest*\`, \`/logout\`) are **browser session-only** and return \`403 session_required\`.
+   - Administrative routes (\`/api-keys*\`, \`/sessions*\`, \`/account*\`, \`POST /workspaces\`, \`W/members*\`, \`W/editor-lease*\`, \`/transfers*\`, \`/guest*\`, \`/logout\`) are **browser session-only** and return \`403 session_required\`.
 
 ---
 

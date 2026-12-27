@@ -318,6 +318,13 @@ export function Outline({
       if (mode === "item" && (!id || !visible.has(id))) add(null);
     }
   }, [editing, mode]);
+  useEffect(() => {
+    if (sync.editable) return;
+    setEditingSidebarId(undefined);
+    setArmedSidebarId(undefined);
+    setEditingPreviewIds((prev) => (prev.size ? new Set() : prev));
+    if (draft && !draft.body.trim()) discardBlankDraft(draft.id);
+  }, [sync.editable]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -699,7 +706,7 @@ export function Outline({
           Edits paused after an access change.{" "}
           {sync.space.role !== "viewer" && (
             <button
-              disabled={!sync.online || !sync.leader}
+              disabled={!sync.online || !sync.hasEditControl}
               onClick={() => void sync.resume()}
             >
               Resume pending edits
@@ -707,7 +714,7 @@ export function Outline({
           )}
         </div>
       )}
-      {sync.meta.problem && sync.leader && (
+      {sync.meta.problem && sync.hasEditControl && (
         <Recovery key={sync.meta.queue[0].command.mutationId} sync={sync} />
       )}
       {undo && (
