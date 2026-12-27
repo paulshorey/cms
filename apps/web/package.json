@@ -9,6 +9,8 @@
     "check": "tsc",
     "admin": "node --env-file-if-exists=.env --import tsx server/admin.ts",
     "db:migrate": "pnpm admin migrate",
+    "env:sync": "node --import tsx server/dev-env.ts sync",
+    "env:check": "node --env-file-if-exists=.env --import tsx server/dev-env.ts check",
     "test": "node --import tsx --test --test-concurrency=1 tests/*.test.ts"
   },
   "dependencies": {

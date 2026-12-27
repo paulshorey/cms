@@ -51,11 +51,13 @@ Read [Content Backups](docs/backups.md), [Temporary Editing](docs/temporary.md),
 
 ### Verification before handoff
 
-Local development (`pnpm dev`) targets the shared Railway `dev` database and S3 bucket (`apps/web/.env`), whereas `pnpm verify` requires Node 24, pnpm 10.28.1, and a local PostgreSQL admin connection that can create disposable `cms_test_*` databases (`CMS_TEST_ADMIN_URL`, default `postgresql://localhost/postgres`, matching GitHub Actions' ephemeral `postgres:18` container):
+Local development (`pnpm dev`) targets the shared Railway `dev` database and S3 bucket (`apps/web/.env`, synced with `pnpm env:sync` and copied into worktrees via `.worktreeinclude`; checked with `pnpm env:check --dev`), whereas `pnpm verify` requires Node 24 (`.nvmrc`), pnpm 10.28.1, Playwright Chromium, and a local PostgreSQL 16+ admin connection that can create disposable `cms_test_*` databases (`CMS_TEST_ADMIN_URL`, default `postgresql://127.0.0.1/postgres`, matching GitHub Actions' ephemeral `postgres:18` container):
 
 ```sh
+nvm use
 pnpm install --frozen-lockfile
 pnpm --filter @cms/web exec playwright install chromium
+pnpm env:check
 pnpm verify
 git diff --check
 ```

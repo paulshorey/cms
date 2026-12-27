@@ -17,10 +17,15 @@ import {
 import { migrate, provision, SchemaError, verifySchema } from "@cms/core";
 import pg from "pg";
 import {
+  ConfigError,
+  describeDatabaseTarget,
   hash,
+  isLocalDatabaseUrl,
+  isRailwayInternalDatabaseUrl,
   normalizeDatabaseUrl,
   ownerUsername,
   poolFor,
+  validateStartupConfig,
 } from "../server/config.ts";
 import { storage } from "../server/files.ts";
 
@@ -580,7 +585,10 @@ test("verifySchema and server startup enforce required migrations, allow rollbac
   );
 
   const secret = "s".repeat(40);
-  const runServer = (port = "0") => {
+  const runServer = (
+    port = "0",
+    overrides: Record<string, string | undefined> = {},
+  ) => {
     const child = spawn(
       process.execPath,
       ["--import", "tsx", "server/main.ts"],
@@ -588,12 +596,19 @@ test("verifySchema and server startup enforce required migrations, allow rollbac
         cwd: new URL("..", import.meta.url),
         env: {
           ...process.env,
+          RAILWAY_PROJECT_ID: "",
+          BUCKET: "",
+          ENDPOINT: "",
+          REGION: "",
+          ACCESS_KEY_ID: "",
+          SECRET_ACCESS_KEY: "",
           DATABASE_URL: url.href,
           SESSION_SECRET: secret,
           STORAGE_DIR: dir,
           HOST: "127.0.0.1",
           PORT: port,
           CMS_TRANSFERS: "off",
+          ...overrides,
         },
         stdio: ["ignore", "pipe", "pipe"],
       },
@@ -602,6 +617,21 @@ test("verifySchema and server startup enforce required migrations, allow rollbac
     child.once("exit", () => children.delete(child));
     return child;
   };
+
+  // Server refuses local database URL in non-test dev mode (no STORAGE_DIR) before connecting.
+  {
+    const child = runServer("0", { STORAGE_DIR: "" });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+    const [code] = await new Promise<[number | null, NodeJS.Signals | null]>(
+      (resolve) => child.once("exit", (c, s) => resolve([c, s])),
+    );
+    assert.equal(code, 1);
+    assert.match(stderr, /"reason":"config"/);
+    assert.match(stderr, /pnpm env:sync/);
+    assert.equal(stderr.includes(secret), false);
+    assert.equal(stderr.includes(url.href), false);
+  }
 
   // Server refuses to start before migrations are applied and does not leak secrets.
   {
@@ -852,4 +882,105 @@ test("storage requires bucket configuration unless tests provide an explicit loc
   assert.doesNotThrow(() =>
     storage(undefined, { STORAGE_DIR: "/tmp/cms-test-storage" }),
   );
+});
+
+test("describeDatabaseTarget, host classifiers, and validateStartupConfig fail closed without leaking credentials", () => {
+  const railwayPublic =
+    "postgresql://postgres:supersecret@shinkansen.proxy.rlwy.net:32122/railway?sslmode=require";
+  const railwayInternal =
+    "postgresql://postgres:supersecret@postgres.railway.internal:5432/railway";
+
+  assert.equal(
+    describeDatabaseTarget(railwayPublic),
+    "shinkansen.proxy.rlwy.net:32122/railway",
+  );
+  assert.equal(
+    describeDatabaseTarget("postgresql:///cms_local?host=/tmp"),
+    "local-socket/cms_local",
+  );
+  assert.equal(
+    describeDatabaseTarget(
+      "host=localhost port=5432 dbname=cms_local password=secret",
+    ),
+    "localhost:5432/cms_local",
+  );
+  assert.equal(
+    describeDatabaseTarget(railwayPublic).includes("supersecret"),
+    false,
+  );
+
+  assert.equal(isLocalDatabaseUrl(railwayPublic), false);
+  assert.equal(isLocalDatabaseUrl(railwayInternal), false);
+  assert.equal(isLocalDatabaseUrl("postgresql://localhost/cms_local"), true);
+  assert.equal(isLocalDatabaseUrl("postgresql://127.0.0.1/postgres"), true);
+  assert.equal(isLocalDatabaseUrl("postgresql:///cms_local?host=/tmp"), true);
+  assert.equal(isLocalDatabaseUrl("host=127.0.0.1 dbname=cms_local"), true);
+  assert.equal(isRailwayInternalDatabaseUrl(railwayInternal), true);
+  assert.equal(isRailwayInternalDatabaseUrl(railwayPublic), false);
+
+  const validDevEnv = {
+    DATABASE_URL: railwayPublic,
+    SESSION_SECRET: "s".repeat(32),
+    BUCKET: "files-dev",
+    ENDPOINT: "https://t3.storageapi.dev",
+    REGION: "iad",
+    ACCESS_KEY_ID: "ak_test",
+    SECRET_ACCESS_KEY: "sk_test",
+  };
+  const cfg = validateStartupConfig(validDevEnv);
+  assert.equal(cfg.databaseTarget, "shinkansen.proxy.rlwy.net:32122/railway");
+  assert.equal(cfg.bucket, "files-dev");
+
+  // Local dev rejects local databases, private Railway hosts, short secrets, and incomplete S3 config.
+  assert.throws(
+    () =>
+      validateStartupConfig({
+        ...validDevEnv,
+        DATABASE_URL: "postgresql:///cms_local?host=/tmp",
+      }),
+    (err) => err instanceof ConfigError && /pnpm env:sync/.test(err.message),
+  );
+  assert.throws(
+    () =>
+      validateStartupConfig({
+        ...validDevEnv,
+        DATABASE_URL: railwayInternal,
+      }),
+    (err) =>
+      err instanceof ConfigError && /DATABASE_PUBLIC_URL/.test(err.message),
+  );
+  assert.throws(
+    () => validateStartupConfig({ ...validDevEnv, SESSION_SECRET: "short" }),
+    (err) => err instanceof ConfigError && /SESSION_SECRET/.test(err.message),
+  );
+  assert.throws(
+    () => validateStartupConfig({ ...validDevEnv, BUCKET: "" }),
+    (err) => err instanceof ConfigError && /BUCKET/.test(err.message),
+  );
+  assert.throws(
+    () => validateStartupConfig({ ...validDevEnv, SECRET_ACCESS_KEY: "" }),
+    (err) =>
+      err instanceof ConfigError && /SECRET_ACCESS_KEY/.test(err.message),
+  );
+
+  // Railway runtime allows private internal DB host.
+  const prodCfg = validateStartupConfig({
+    ...validDevEnv,
+    RAILWAY_PROJECT_ID: "proj_1",
+    DATABASE_URL: railwayInternal,
+  });
+  assert.equal(prodCfg.secure, true);
+  assert.equal(
+    prodCfg.databaseTarget,
+    "postgres.railway.internal:5432/railway",
+  );
+
+  // Explicit test STORAGE_DIR allows local loopback DB without S3 credentials.
+  const testCfg = validateStartupConfig({
+    DATABASE_URL: "postgresql://127.0.0.1/cms_test_1",
+    SESSION_SECRET: "s".repeat(32),
+    STORAGE_DIR: "/tmp/cms-test-storage",
+  });
+  assert.equal(testCfg.databaseTarget, "127.0.0.1/cms_test_1");
+  assert.equal(testCfg.bucket, undefined);
 });
