@@ -4,7 +4,7 @@ import {
   type RequestCommand,
   type Identity,
 } from "@cms/core/model";
-import { Sync, channel, type Edit } from "./sync";
+import { Sync, channel, type Edit, type SyncNotification } from "./sync";
 import { apply, indexTree, createsItem } from "./tree";
 import { uuid } from "./http";
 import {
@@ -72,9 +72,21 @@ export class GuestSync extends Sync {
   private yieldPending = false;
   private paused = false;
   private generation = 0;
-  constructor(draw: () => void) {
-    super("guest", temporary, draw, () => {});
+  constructor(
+    draw: () => void,
+    onNotify?: (notification: SyncNotification) => void,
+  ) {
+    super("guest", temporary, draw, () => {}, onNotify);
     this.online = true; // All editor operations including files work locally.
+  }
+  override dismissUndo(id?: string) {
+    if (!this.meta.undo || (id && this.meta.undo.id !== id)) return;
+    this.meta.undo = undefined;
+    if (this.leader && !this.failed && !this.invalid && this.current) {
+      this.current = { ...this.current, undo: undefined };
+      this.persist();
+    }
+    this.draw();
   }
   override get guest() {
     return true;
@@ -375,10 +387,19 @@ export class GuestSync extends Sync {
         return fail(
           "Add other content before removing the last field or file.",
         );
-      if (command.op === "setArchived")
+      if (command.op === "setArchived") {
         undo = command.data.archived
           ? { id, version: updated.version }
           : undefined;
+        if (!command.data.archived) {
+          this.onNotify?.({
+            type: "show",
+            id: "branch-restored",
+            variant: "success",
+            message: "Branch restored.",
+          });
+        }
+      }
       timestamps[id] = {
         createdAt: timestamps[id]?.createdAt ?? now,
         updatedAt: now,

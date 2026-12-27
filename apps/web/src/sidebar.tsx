@@ -413,7 +413,7 @@ export function Sidebar({
   const activeItem = activeId ? tree.visible.get(activeId) : undefined;
   const searchActive = !!search.trim();
 
-  const pending = new Set(sync.meta.queue.map((e) => e.command.itemId));
+  const pending = sync.pendingItemIds();
   const restoring = new Set(
     sync.meta.queue
       .filter((e) => e.command.op === "restoreText")

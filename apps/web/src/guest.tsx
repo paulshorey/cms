@@ -5,6 +5,8 @@ import { GuestSync, withGuestLock } from "./guest-sync";
 import { downloadGuest, changeSet } from "./guest-store";
 import { Modal, Discard, counts } from "./guest-panel";
 import { Outline, type ViewMode } from "./outline";
+import type { SyncNotification } from "./sync";
+import { toast } from "./toast";
 import { TransferContext } from "./transfer-actions";
 import { itemPath } from "./hierarchy";
 
@@ -33,7 +35,18 @@ export function Temporary({
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
-  const [sync] = useState(() => new GuestSync(draw));
+  const [sync] = useState(
+    () =>
+      new GuestSync(draw, (notification: SyncNotification) => {
+        if (notification.type === "dismiss") toast.dismiss(notification.id);
+        else
+          toast.show(notification.message, {
+            id: notification.id,
+            variant: notification.variant,
+          });
+      }),
+  );
+  const [localDirty, setLocalDirty] = useState(false);
   const [dialog, show] = useState<"auth" | "discard">();
   const [authInitial, setAuthInitial] = useState<AuthMode>("signin");
   const [authMode, setAuthMode] = useState<AuthMode>("signin");
@@ -50,20 +63,51 @@ export function Temporary({
   useEffect(() => {
     void sync.start();
     const refresh = () => void sync.sync();
-    const warn = (e: BeforeUnloadEvent) => {
-      if (sync.failed || sync.invalid || sync.saving || sync.protectedChange) {
-        e.preventDefault();
-        e.returnValue = true;
-      }
-    };
     window.addEventListener("focus", refresh);
-    window.addEventListener("beforeunload", warn);
     return () => {
       sync.stop();
       window.removeEventListener("focus", refresh);
-      window.removeEventListener("beforeunload", warn);
     };
   }, [sync]);
+  const hasUnsavedChanges =
+    sync.failed ||
+    Boolean(sync.invalid) ||
+    sync.saving > 0 ||
+    sync.protectedChange ||
+    localDirty;
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasUnsavedChanges]);
+  const guestNotice = !sync.unsupported ? sync.message : "";
+  useEffect(() => {
+    if (!guestNotice) {
+      toast.dismiss("guest-sync-notice");
+      return;
+    }
+    toast.error(guestNotice, {
+      id: "guest-sync-notice",
+      onDismiss: () => {
+        if (sync.message === guestNotice) {
+          sync.message = "";
+          sync.draw();
+        }
+      },
+    });
+  }, [sync, guestNotice]);
+  useEffect(
+    () => () => {
+      toast.dismiss("branch-archived");
+      toast.dismiss("branch-restored");
+      toast.dismiss("guest-sync-notice");
+    },
+    [],
+  );
   const set = sync.saved;
   const has = !!set?.data.items.length;
   const warning = sync.failed || !!sync.invalid;
@@ -228,7 +272,7 @@ export function Temporary({
           </>
         )}
       </header>
-      {sync.message && (
+      {sync.unsupported && sync.message && (
         <p className="notice" role="alert">
           {sync.message}
         </p>
@@ -249,7 +293,14 @@ export function Temporary({
           )}
         </div>
       )}
-      {sync.data && <Outline sync={sync} mode={mode} onChangeMode={view} />}
+      {sync.data && (
+        <Outline
+          sync={sync}
+          mode={mode}
+          onChangeMode={view}
+          onDirtyChange={setLocalDirty}
+        />
+      )}
       {dialog === "auth" && (
         <Modal name={authModalTitle[authMode]} close={() => show(undefined)}>
           <Auth
