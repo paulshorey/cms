@@ -39,6 +39,7 @@ export async function request<T>(
   body?: unknown,
   signal?: AbortSignal,
   method?: string,
+  extraHeaders?: Record<string, string>,
 ): Promise<T> {
   const multipart = body instanceof FormData || body instanceof Blob;
   const timeout = AbortSignal.timeout(multipart ? 180000 : 20000);
@@ -51,6 +52,7 @@ export async function request<T>(
       ...(body !== undefined && !multipart
         ? { "Content-Type": "application/json" }
         : {}),
+      ...extraHeaders,
     },
     body:
       body === undefined ? undefined : multipart ? body : JSON.stringify(body),
@@ -82,6 +84,23 @@ export async function request<T>(
     );
   }
   return parsed as T;
+}
+export function sendKeepalive(path: string, account: string, body: unknown) {
+  try {
+    void fetch("/api/v1" + path, {
+      method: "POST",
+      keepalive: true,
+      cache: "no-store",
+      headers: {
+        "X-CMS": "1",
+        "X-Expected-Account-Id": account,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    }).catch(() => {});
+  } catch {
+    // Ignore unload transport failures.
+  }
 }
 export const uuid = () => crypto.randomUUID() as string;
 export async function digest(file: Blob) {

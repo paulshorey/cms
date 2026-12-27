@@ -588,13 +588,20 @@ button.quiet:hover:not(:disabled) {
 .auth-switch button {
   flex: 1;
 }
-.update-banner {
+.update-banner,
+.editor-lock-banner {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.6rem 1rem;
   padding: 0.65rem 2vw;
+}
+.editor-lock-banner {
+  margin: 0;
+  border-radius: 0;
+  border-inline: 0;
+  border-top: 0;
 }
 .view-heading {
   display: flex;

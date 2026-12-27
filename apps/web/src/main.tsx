@@ -149,6 +149,7 @@ function Workspace({
     const check = () => void sync.sync(true);
     window.addEventListener("online", check);
     window.addEventListener("focus", check);
+    window.addEventListener("pageshow", check);
     const offline = () => {
       sync.online = false;
       draw();
@@ -183,6 +184,7 @@ function Workspace({
       sync.stop();
       window.removeEventListener("online", check);
       window.removeEventListener("focus", check);
+      window.removeEventListener("pageshow", check);
       window.removeEventListener("offline", offline);
       document.removeEventListener("visibilitychange", visible);
       channel.removeEventListener("message", broadcast);
@@ -210,6 +212,7 @@ function Workspace({
     const intent = ++navigation.current;
     await sync.flush();
     if (intent !== navigation.current || sync.failed || sync.stopped) return;
+    if (w !== space.id) sync.releaseServerLeaseBeacon();
     const id =
       selected && sync.view?.items.some((i) => i.id === selected)
         ? selected
@@ -226,6 +229,7 @@ function Workspace({
       setLeaving(true);
       await sync.sync(true);
       if (sync.failed || !sync.online) throw Error();
+      await sync.releaseServerLease();
       sync.stop();
       channel.postMessage({ freeze: me.accountId });
       await sync.flush();
@@ -282,19 +286,28 @@ function Workspace({
     ? "Not saved — copy your text"
     : sync.unsupported
       ? "Read only · local storage or locks unavailable"
-      : !sync.leader
+      : sync.blockedByOtherTab
         ? "Read only · another tab"
-        : sync.meta.problem
-          ? "Review needed"
-          : sync.saving
-            ? "Saving…"
-            : busy
-              ? "Saved on this device"
-              : sync.busy
-                ? "Syncing…"
-                : sync.online
-                  ? "Synced"
-                  : "Offline";
+        : sync.blockedByOtherDevice
+          ? "Read only · another device"
+          : sync.meta.problem
+            ? "Review needed"
+            : sync.saving
+              ? "Saving…"
+              : busy
+                ? "Saved on this device"
+                : sync.busy
+                  ? "Syncing…"
+                  : sync.online
+                    ? "Synced"
+                    : "Offline";
+  const showEditorLockBanner =
+    !sync.unsupported &&
+    !sync.denied &&
+    Boolean(sync.data) &&
+    sync.data?.role !== "viewer" &&
+    space.role !== "viewer" &&
+    (sync.blockedByOtherTab || sync.blockedByOtherDevice);
   const transferActions = React.useMemo(
     () =>
       me.transfers !== false && sync.online && !sync.denied && !sync.failed
@@ -454,13 +467,32 @@ function Workspace({
           Sign out
         </button>
       </header>
-      {(notice || sync.message) && (
-        <p className="notice">{notice || sync.message}</p>
-      )}
-      {!sync.leader && !sync.unsupported && sync.data && (
+      {(notice || sync.handoffMessage || sync.message) && (
         <p className="notice">
-          Close the other editing tab for this workspace to edit here.
+          {notice || sync.handoffMessage || sync.message}
         </p>
+      )}
+      {showEditorLockBanner && (
+        <div className="notice editor-lock-banner" role="alert">
+          <span>
+            {sync.leaseState === "superseded"
+              ? "Editing moved to another tab or device. Switch editing here to load the latest changes and disable other instances."
+              : sync.blockedByOtherDevice
+                ? "This workspace is being edited on another device or browser. To avoid conflicts, this tab is read-only."
+                : "This workspace is being edited in another tab. To avoid conflicts, this tab is read-only."}
+            {sync.blockedByOtherDevice && busy > 0
+              ? ` (${busy} unsent ${busy === 1 ? "change" : "changes"} on this device will sync when you switch back.)`
+              : ""}
+          </span>
+          <button
+            type="button"
+            className="primary"
+            disabled={sync.switching || Boolean(externalAuthLoss)}
+            onClick={() => void sync.switchToThisTab()}
+          >
+            {sync.switching ? "Switching…" : "Switch editing to this tab"}
+          </button>
+        </div>
       )}
       {sync.denied ? (
         <p className="notice">Access removed. Drafts are locked.</p>
