@@ -222,10 +222,19 @@ export async function membership(
           )
         ).rowCount,
       );
-    if (result.rowCount)
+    if (result.rowCount) {
+      if (role !== "editor") {
+        await db.query(
+          `UPDATE workspace_editor_leases
+           SET released_at = clock_timestamp()
+           WHERE workspace_id = $1 AND account_id = $2 AND released_at IS NULL`,
+          [w, account],
+        );
+      }
       await db.query("UPDATE workspaces SET revision=revision+1 WHERE id=$1", [
         w,
       ]);
+    }
     return { changed: !!result.rowCount };
   };
   return aroundWrite ? aroundWrite(db, apply) : apply();
