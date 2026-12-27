@@ -741,8 +741,10 @@ export class Sync {
     channel.removeEventListener("message", this.onChannelMessage);
     window.removeEventListener("pagehide", this.onPageHide);
     this.pendingHandoff?.controller.abort();
-    if (wasLeader) channel.postMessage({ editorReleased: this.key });
-    void this.writing.finally(() => this.release?.());
+    void this.writing.finally(() => {
+      this.release?.();
+      if (wasLeader) channel.postMessage({ editorReleased: this.key });
+    });
   }
   async flush() {
     await this.writing;
@@ -762,7 +764,6 @@ export class Sync {
   }
   private save(full = false) {
     if (this.stopped || !this.leader || this.failed) return this.writing;
-    const epoch = this.handoffEpoch;
     const previous = this.meta.generation++;
     const meta = structuredClone(this.meta),
       data = this.data;
@@ -770,7 +771,7 @@ export class Sync {
     this.draw();
     this.writing = this.writing
       .then(async () => {
-        if (this.failed || epoch !== this.handoffEpoch) return;
+        if (this.failed) return;
         const db = await database;
         const tx = db.transaction(["meta", "data", "user"], "readwrite");
         const prior = await tx.objectStore("meta").get(this.key);
@@ -791,7 +792,7 @@ export class Sync {
         await tx.done;
       })
       .catch(() => {
-        if (this.leader && epoch === this.handoffEpoch) this.failed = true;
+        if (this.leader) this.failed = true;
       })
       .finally(() => {
         this.saving--;
@@ -1079,9 +1080,12 @@ export class Sync {
           this.leaseState = "superseded";
           this.leaseEpoch = status.epoch;
           this.draw();
-        } else if (status.epoch !== this.leaseEpoch) {
-          this.leaseEpoch = status.epoch;
-          await this.writeStoredEditor(this.editorId, status.epoch);
+        } else {
+          this.releaseSentFor = undefined;
+          if (status.epoch !== this.leaseEpoch) {
+            this.leaseEpoch = status.epoch;
+            await this.writeStoredEditor(this.editorId, status.epoch);
+          }
         }
         return;
       }

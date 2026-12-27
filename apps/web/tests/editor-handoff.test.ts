@@ -992,7 +992,7 @@ test("offline inline editing stays open during slow /me probes, transient 500/42
   await secondLocalTab.unroute("**/api/v1/me");
   await secondLocalTab.close();
 
-  // 4. Separate device: 429 on Switch surfaces rate-limit feedback, and offline tab switch cannot bypass other_device.
+  // 5. Separate device: 429 on Switch surfaces rate-limit feedback, and offline tab switch cannot bypass other_device.
   const otherCtx = await browser.newContext();
   otherCtx.setDefaultTimeout(9000);
   const otherTab1 = await otherCtx.newPage();
@@ -1047,6 +1047,66 @@ test("offline inline editing stays open during slow /me probes, transient 500/42
   await click(otherTab2, "Switch editing to this tab");
   await status(otherTab2, "Synced");
   assert(await input(otherTab2).isEditable());
+
+  // 6. Queued IndexedDB saves in Tab 1 must flush completely before yielding on immediate Switch
+  // (never drop pending keystrokes), and a storage failure during yield must block handoff.
+  const tabA = page;
+  await tabA.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await status(tabA, "Read only · another device");
+  await click(tabA, "Switch editing to this tab");
+  await status(tabA, "Synced");
+  const tabB = await offlineCtx.newPage();
+  await tabB.goto(tabA.url());
+  await status(tabB, "Read only · another tab");
+  await offlineCtx.setOffline(true);
+
+  // Queue 20 sequential IndexedDB saves on tabA and click Switch on tabB immediately without waiting.
+  await input(tabA).evaluate((textarea: HTMLTextAreaElement) => {
+    const setter = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )!.set!;
+    for (let i = 1; i <= 20; i++) {
+      setter.call(textarea, `Burst keystroke ${i}`);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  await click(tabB, "Switch editing to this tab");
+  await status(tabB, "Saved on this device");
+  assert.equal(await input(tabB).inputValue(), "Burst keystroke 20");
+  await status(tabA, "Read only · another tab");
+
+  // Trigger a storage failure mid-burst while yielding from tabB back to tabA -> handoff must block cleanly.
+  await input(tabB).evaluate((textarea: HTMLTextAreaElement) => {
+    const origPut = IDBObjectStore.prototype.put;
+    let metaPuts = 0;
+    IDBObjectStore.prototype.put = function (
+      this: IDBObjectStore,
+      ...args: Parameters<IDBObjectStore["put"]>
+    ) {
+      if (this.name === "meta" && ++metaPuts >= 10) {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      }
+      return origPut.apply(this, args);
+    };
+    const setter = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )!.set!;
+    for (let i = 1; i <= 20; i++) {
+      setter.call(textarea, `Failing burst ${i}`);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  await click(tabA, "Switch editing to this tab");
+  await status(tabB, "Not saved — copy your text");
+  await tabA
+    .getByText(
+      /Couldn’t switch yet\. Another tab has unsaved changes that couldn’t be written to local storage\./,
+    )
+    .waitFor();
+  assert(await input(tabA).isDisabled());
+  await tabB.close();
 
   await otherCtx.close();
   await offlineCtx.close();
