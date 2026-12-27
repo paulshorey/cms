@@ -914,8 +914,75 @@ test("floating toasts, non-blocking content required, debounced autosave, and be
   const itemBAfter = await user.call(user.path + "/items/" + idB);
   assert.equal(itemBAfter.body, "");
   assert.equal(itemBAfter.numberValue, "7");
+
+  // Clearing text and immediately adding a qualifying field within the 2s debounce
+  // window commits both without triggering content_required (only 2 command POSTs: setFields + setText).
+  await create(p, "Debounced blank then field");
+  await status(p, "Synced");
+  const idC = p.url().split("/").pop()!;
+  const postsBeforeDebouncedBlank = commandPosts;
+  await input(p).fill("");
+  await p.getByPlaceholder("0.00").fill("12");
+  await p.getByPlaceholder("0.00").blur();
+  await status(p, "Synced");
+  assert.equal(await contentToast.count(), 0);
+  assert.equal(
+    commandPosts,
+    postsBeforeDebouncedBlank + 2,
+    "Should reorder unsent blank setText after setFields with no wasted 422",
+  );
+  const itemCAfter = await user.call(user.path + "/items/" + idC);
+  assert.equal(itemCAfter.body, "");
+  assert.equal(itemCAfter.numberValue, "12");
+
+  // Clearing text, letting setText("") start in flight, and adding a qualifying field
+  // before the 422 returns re-queues setText("") behind the field instead of stranding emptyDrafts.
+  await create(p, "Inflight blank then field");
+  await status(p, "Synced");
+  const idD = p.url().split("/").pop()!;
+  let releaseBlank!: () => void;
+  let blankStarted!: () => void;
+  const blankGate = new Promise<void>((ok) => {
+    releaseBlank = ok;
+  });
+  const blankHit = new Promise<void>((ok) => {
+    blankStarted = ok;
+  });
+  await p.route(
+    "**/commands",
+    async (route) => {
+      const response = await route.fetch();
+      blankStarted();
+      await blankGate;
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  await input(p).fill("");
+  await blankHit;
+  try {
+    await p.getByPlaceholder("0.00").fill("42");
+    await p.getByPlaceholder("0.00").blur();
+    await status(p, "Saved on this device");
+  } finally {
+    releaseBlank();
+  }
+  await status(p, "Synced");
+  assert.equal(await contentToast.count(), 0);
+  assert.equal(await input(p).inputValue(), "");
+  const itemDAfter = await user.call(user.path + "/items/" + idD);
+  assert.equal(itemDAfter.body, "");
+  assert.equal(itemDAfter.numberValue, "42");
+  // Reload stays clean (no beforeunload prompt and empty body persisted on server).
+  const beforeUnloadAfterInflightRecovery = beforeUnloadCount;
+  await p.reload();
+  await status(p, "Synced");
+  assert.equal(beforeUnloadCount, beforeUnloadAfterInflightRecovery);
+  assert.equal(await input(p).inputValue(), "");
   p.off("dialog", onDialog);
 
+  // Clean up extra items before archiving assertions below.
+  await click(p, "7");
   // 4. Branch archived toast floats fixed, closes via X (and does not resurrect on reload), and Undo shows success toast!
   const topBeforeArchive = await p
     .locator(".layout")

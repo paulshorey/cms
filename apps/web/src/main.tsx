@@ -294,7 +294,8 @@ function Workspace({
       location.reload();
     }
   }
-  const syncNotice = sync.handoffMessage || sync.message;
+  const syncNotice =
+    sync.handoffMessage || (!sync.unsupported ? sync.message : "");
   useEffect(() => {
     if (!syncNotice) {
       toast.dismiss("sync-notice");
@@ -540,6 +541,11 @@ function Workspace({
           Sign out
         </button>
       </header>
+      {sync.unsupported && sync.message && (
+        <p className="notice" role="alert">
+          {sync.message}
+        </p>
+      )}
       {showEditorLockBanner && (
         <div className="notice editor-lock-banner" role="alert">
           <span>
@@ -802,10 +808,10 @@ function App() {
       </button>
     </div>
   );
+  let content: React.ReactNode;
   if (isDocsPath(location.pathname)) {
-    return (
+    content = (
       <>
-        <ToastViewport />
         {updateNotice}
         <DocsBoundary>
           <React.Suspense fallback={<main>Loading API docs…</main>}>
@@ -814,18 +820,11 @@ function App() {
         </DocsBoundary>
       </>
     );
-  }
-  if (me === undefined)
-    return (
+  } else if (me === undefined) {
+    content = <main>Opening Outline…</main>;
+  } else if (!me) {
+    content = (
       <>
-        <ToastViewport />
-        <main>Opening Outline…</main>
-      </>
-    );
-  if (!me)
-    return (
-      <>
-        <ToastViewport />
         {updateNotice}
         {guest ? (
           <Temporary enter={update} offlineReady={ready} />
@@ -837,27 +836,29 @@ function App() {
         )}
       </>
     );
-  const space =
-    me.workspaces.find((s) => s.id === location.pathname.split("/")[2]) ??
-    me.workspaces[0];
-  if (!space)
-    return (
+  } else {
+    const space =
+      me.workspaces.find((s) => s.id === location.pathname.split("/")[2]) ??
+      me.workspaces[0];
+    content = !space ? (
+      <p>No accessible workspaces</p>
+    ) : (
       <>
-        <ToastViewport />
-        <p>No accessible workspaces</p>
+        {updateNotice}
+        <Workspace
+          key={me.accountId + space.id}
+          me={me}
+          space={space}
+          update={update}
+          offlineReady={ready}
+        />
       </>
     );
+  }
   return (
     <>
       <ToastViewport />
-      {updateNotice}
-      <Workspace
-        key={me.accountId + space.id}
-        me={me}
-        space={space}
-        update={update}
-        offlineReady={ready}
-      />
+      {content}
     </>
   );
 }

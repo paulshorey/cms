@@ -216,7 +216,7 @@ function ToastCard({ item }: { item: ToastItem }) {
   return (
     <div
       className={`toast toast-${item.variant}`}
-      role={item.variant === "error" ? "alert" : "status"}
+      aria-atomic="true"
       data-toast-id={item.id}
       data-toast-variant={item.variant}
       onPointerMove={() => {

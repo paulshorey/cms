@@ -75,6 +75,18 @@ function nextBatch(queue: Entry[]): Entry[] {
   }
   return entries;
 }
+function addsQualifyingContent(edit: RequestCommand | Edit): boolean {
+  return (
+    (edit.op === "setFields" &&
+      Object.values(edit.data).some(
+        (v) => typeof v === "string" && v.length > 0,
+      )) ||
+    (edit.op === "setLink" && edit.data.present) ||
+    (edit.op === "resolveLink" && edit.data.targetId !== null) ||
+    edit.op === "upload"
+  );
+}
+
 const empty = (): Meta => ({ generation: 0, next: 1, high: "0", queue: [] });
 const accessKey = (key: string) => "access/" + key;
 const editorKey = (key: string) => "editor/" + key;
@@ -888,12 +900,12 @@ export class Sync {
     );
   }
   enqueue(edit: Edit, file?: File, undoVersion?: string) {
-    const s = this.view;
+    let s = this.view;
     if (!this.editable || !s) return false;
-    const queue = this.meta.queue,
-      last = queue.at(-1);
-    const id = edit.itemId,
-      item = s.items.find((i) => i.id === id);
+    const queue = this.meta.queue;
+    let last = queue.at(-1);
+    const id = edit.itemId;
+    let item = s.items.find((i) => i.id === id);
     if (
       !this.online &&
       ![
@@ -934,13 +946,26 @@ export class Sync {
       this.emptyDrafts,
       id,
     );
-    const savedEmptyBody = hadEmptyDraft ? this.emptyDrafts[id] : undefined;
-    const addsQualifyingContent =
-      (edit.op === "setFields" &&
-        Object.values(edit.data).some((v) => v != null)) ||
-      (edit.op === "setLink" && edit.data.present) ||
-      (edit.op === "resolveLink" && edit.data.targetId !== null) ||
-      edit.op === "upload";
+    let savedEmptyBody = hadEmptyDraft ? this.emptyDrafts[id] : undefined;
+    const qualifying = addsQualifyingContent(edit);
+    let hadUnsentBlankText = false;
+    if (
+      !hadEmptyDraft &&
+      qualifying &&
+      last &&
+      !last.sent &&
+      !last.batchId &&
+      last.command.itemId === id &&
+      last.command.op === "setText" &&
+      !last.command.data.body.trim()
+    ) {
+      hadUnsentBlankText = true;
+      savedEmptyBody = last.command.data.body;
+      queue.pop();
+      s = this.view!;
+      last = queue.at(-1);
+      item = s.items.find((i) => i.id === id);
+    }
 
     if (edit.op === "setText") {
       if (hadEmptyDraft) this.deleteEmptyDraft(id);
@@ -1034,15 +1059,16 @@ export class Sync {
       });
     }
 
-    // If the item had an unsaved empty-text draft and the user just added
-    // another piece of qualifying content (number, date, task, link, or file),
+    // If the item had an unsaved empty-text draft (or an unsent blank setText
+    // still waiting in the debounce queue) and the user just added another
+    // piece of qualifying content (number, date, task, link, or file),
     // follow that content command with the deferred empty setText so both save.
     if (
-      hadEmptyDraft &&
-      addsQualifyingContent &&
+      (hadEmptyDraft || hadUnsentBlankText) &&
+      qualifying &&
       savedEmptyBody !== undefined
     ) {
-      this.deleteEmptyDraft(id);
+      if (hadEmptyDraft) this.deleteEmptyDraft(id);
       const afterAdd = this.view!;
       const latest = queue.at(-1)!;
       const clearText: RequestCommand = {
@@ -1569,6 +1595,34 @@ export class Sync {
             e.command.op === "setArchived"),
       );
       if (!superseded) {
+        const hasPendingContent = this.meta.queue.some(
+          (e) =>
+            e.command.itemId === c.itemId && addsQualifyingContent(e.command),
+        );
+        if (hasPendingContent) {
+          const latest = this.meta.queue.findLast(
+            (e) =>
+              e.command.itemId === c.itemId && e.command.op !== "setRootSort",
+          );
+          const clearText: RequestCommand = {
+            op: "setText",
+            itemId: c.itemId,
+            data: { body: c.data.body },
+            mutationId: uuid(),
+            baseVersion: c.baseVersion,
+          };
+          this.meta.queue.push({
+            seq: this.meta.next++,
+            command: clearText,
+            predecessor: latest?.command.mutationId,
+            original: this.view
+              ? affected(this.view, clearText)
+              : rejected.original,
+            time: Date.now(),
+            sent: false,
+          });
+          return;
+        }
         this.emptyDrafts[c.itemId] = c.data.body;
         this.onNotify?.({
           type: "show",
