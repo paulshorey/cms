@@ -93,7 +93,11 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
   await action("Prepare backup").click();
   await dialog.getByText(/Travel · revision 0/).waitFor();
   await close();
-  await button("Backup").click();
+  await page.locator("main button.item-options").click();
+  await page
+    .getByRole("dialog", { name: /^Options for / })
+    .getByRole("button", { name: "Backup branch", exact: true })
+    .click();
   assert.equal(await dialog.locator("select").count(), 0);
   await action("Prepare backup").click();
   const downloadZip = dialog.getByRole("button", { name: /Download ZIP/ });

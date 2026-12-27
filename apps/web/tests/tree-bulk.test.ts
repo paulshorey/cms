@@ -548,10 +548,15 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
     "Loose edited",
   );
 
-  // 8. Item view: Move children into new item from Children section (at 390px mobile width too).
+  // 8. Item view: Move children into new item via main … item-options menu (at 390px mobile width too).
   await p.setViewportSize({ width: 390, height: 844 });
   await p.locator('nav [data-item-id="' + newPmFolder.id + '"] .title').click();
-  await button(p, "Move children into new item…").click();
+  await p.locator("main button.item-options").click();
+  const mainMenu = p.getByRole("dialog", { name: /^Options for / });
+  await mainMenu.waitFor();
+  await mainMenu
+    .getByRole("button", { name: "Move 3 children into new item…" })
+    .click();
   await wrapDialog.waitFor();
   await wrapDialog.getByLabel("New parent item text").fill("Mobile subgroup");
   await wrapDialog.getByRole("button", { name: "Create & move" }).click();

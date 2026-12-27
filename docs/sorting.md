@@ -3,7 +3,7 @@
 Use the global outline sidebar (available on both **Item** and **Preview** views) to sort lists or rearrange branches:
 
 - The top sort button sets the **workspace default** (in **All items**) or the **focused branch's child order** (when focused on a branch via **… → Focus branch**).
-- Click **… → Sort children** on any saved row (in the sidebar or Preview) to override the sort order of **that item's children**.
+- Click **… → Sort children** on any saved item (in the sidebar, **Preview**, or **Item** view) to override the sort order of **that item's children**.
 - Sort changes require editor access and sync to all workspace members. Temporary workspaces save the same settings locally.
 
 ## Sort modes
@@ -57,8 +57,7 @@ With **Drag to order** enabled in the outline sidebar, check the boxes on multip
 
 Because folders and categories in Outline are parent items, you can insert a new level under any item that already has children without moving them one by one:
 
-- In the outline sidebar or **Preview**, open **…** on a saved item and choose **Move … children into new item…**.
-- In **Item** view, choose **Move children into new item…** under **Children**.
+- In the outline sidebar, **Preview**, or **Item** view, open **…** on a saved item and choose **Move … children into new item…**.
 - Enter non-empty text for the new parent item and choose **Create & move**. Outline creates the new child item and moves every active child into it while preserving subtrees (and existing order in manual mode). Archived children stay archived under the original parent.
 
 ## Offline behavior & fractional positioning

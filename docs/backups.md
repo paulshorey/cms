@@ -7,7 +7,7 @@ Each ZIP export contains **one workspace** or **one item and its descendants**. 
 1. **Sync pending device edits first.** Backups capture the server's latest committed state. If this browser has unsent edits, the dialog warns you to sync them first or choose **Export last server version**.
 2. **Choose scope:**
    - **Whole workspace (owner only):** Open **Backup & restore → Backup** in the header and pick a workspace. Includes archived branches and all active files (empty workspaces are valid).
-   - **Single branch (any member):** Click **Backup** on an item (or the down arrow in the outline). Owners may include archived descendants. The selected item itself is included.
+   - **Single branch (any member):** Open **… → Backup branch** on an item (in the outline sidebar, **Preview**, or **Item** view). Owners may include archived descendants. The selected item itself is included.
 3. **Prepare and save:** Click **Prepare backup**, review the revision, timestamp, counts, tree, and exclusions, then click **Download ZIP**.
 
 > **Security note:** Downloaded ZIPs are unencrypted plaintext and readable by anyone who holds a copy (including personal details or URLs inside note text). Store them privately—ideally in encrypted storage.
@@ -25,7 +25,7 @@ Unzip into a fresh folder and open `index.html` (only open offline HTML from a t
 
 1. **Choose a destination:**
    - **Workspace root:** Open **Backup & restore → Restore** and pick a writable workspace (create one with **+ Workspace** first if you want a clean target).
-   - **Under an existing item:** Click **Restore** on that item (or the up arrow on its outline row). Even a leaf item with content can accept children.
+   - **Under an existing item:** Open **… → Restore under item** on that item (in the outline sidebar, **Preview**, or **Item** view). Even a leaf item with content can accept children.
 2. **Upload & select:** Pick an Outline ZIP (uploaded privately for validation). Workspace restores let you select a smaller source branch; item restores always import the ZIP's roots under the clicked item.
 3. **Preview:** Click **Preview restore** and review the destination path, tree, archive visibility, attachment sizes, duplicate names, and outside references.
    - An omitted archived ancestor keeps the imported root hidden by default. Explicitly archived items preserve their flags.

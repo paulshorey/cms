@@ -408,8 +408,41 @@ main {
   margin: 0 auto;
   min-width: 0;
 }
+main.item-view {
+  width: min(100%, 980px);
+  padding: 1rem 2.2vw 4rem;
+}
 main section {
   min-width: 0;
+}
+.item-header {
+  flex-wrap: nowrap;
+  gap: 0.5rem;
+  margin: 0 0 0.5rem;
+  min-height: 30px;
+}
+.item-breadcrumb {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.item-header .item-options {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #506d5c;
+  flex: none;
+}
+.item-header .item-options:hover:not(:disabled),
+.item-header .item-options:focus-visible {
+  background: #e1ede4;
+  border-color: #cde0d2;
+  color: var(--green);
 }
 textarea {
   width: 100%;
@@ -418,10 +451,14 @@ textarea {
   line-height: 1.5;
 }
 textarea.body {
-  font-size: 1.13rem;
-  padding: 1rem 1.2rem;
-  min-height: 175px;
-  margin-top: 0.8rem;
+  display: block;
+  font-size: 1.08rem;
+  line-height: 1.6;
+  padding: 1.1rem 1.25rem;
+  min-height: clamp(380px, 64dvh, 760px);
+  margin-top: 0;
+  field-sizing: content;
+  border-radius: 10px;
 }
 fieldset,
 .compare {
@@ -441,29 +478,16 @@ input[type="file"] {
   max-width: min(100%, 20rem);
 }
 .notice,
-.picker,
 article {
   padding: 0.9rem 1rem;
   background: #f7f1df;
   border-bottom: 1px solid #e9dfbd;
   overflow-wrap: anywhere;
 }
-.picker,
 article {
-  max-height: 320px;
-  overflow: auto;
   border: 1px solid var(--line);
   background: white;
-  margin-top: 0.7rem;
   border-radius: 9px;
-}
-.picker > button {
-  width: 100%;
-  text-align: left;
-  border: 0;
-}
-.picker input {
-  flex: 1;
 }
 .empty {
   padding-top: 10vh;
@@ -533,6 +557,14 @@ button.quiet:hover:not(:disabled) {
   main {
     padding: 1rem 1rem 4rem;
   }
+  main.item-view {
+    padding: 0.75rem 0.9rem 3.5rem;
+  }
+  textarea.body {
+    font-size: 16px;
+    padding: 0.85rem 0.95rem;
+    min-height: clamp(260px, 50dvh, 460px);
+  }
   input,
   textarea,
   select {
@@ -567,6 +599,10 @@ button.quiet:hover:not(:disabled) {
     width: 28px;
     min-width: 28px;
     height: 30px;
+  }
+  .item-header .item-options {
+    width: 34px;
+    height: 34px;
   }
   .row .select-item {
     width: 18px;
@@ -822,34 +858,58 @@ button.quiet:hover:not(:disabled) {
   }
 }
 
-.item-transfers {
-  display: inline-flex;
-  gap: 0.3rem;
-  align-items: center;
-  flex-wrap: wrap;
-}
-.item-transfers button {
-  font-size: 0.83rem;
-  padding: 0.45rem 0.6rem;
-  color: var(--green);
-}
-.item-transfers.compact {
-  gap: 0;
-  flex-wrap: nowrap;
-}
-.item-transfers.compact button {
-  font-size: 0.9rem;
-  padding: 0.4rem;
-  width: 1.6rem;
-}
-.row:not(:hover):not(:focus-within):not(.active) .compact {
-  opacity: 0.52;
-}
-.preview-item .item-transfers {
-  margin: 0.55rem 0 0.1rem;
-}
 .entry-actions {
   flex-wrap: wrap;
+}
+.item-modal-context {
+  margin: 0 0 0.85rem;
+}
+.modal-search {
+  width: 100%;
+  margin-bottom: 0.65rem;
+}
+.modal-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 50dvh;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 0.3rem;
+  background: #fcfdfb;
+}
+.modal-picker-list button {
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  border-radius: 6px;
+  padding: 0.5rem 0.65rem;
+  overflow-wrap: anywhere;
+}
+.modal-picker-list button:hover:not(:disabled) {
+  background: #e4efe6;
+}
+.modal-picker-create {
+  color: var(--green);
+  font-weight: 550;
+}
+.modal-empty {
+  padding: 0.6rem 0.65rem;
+}
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.history-entry {
+  background: #fcfdfb;
+}
+.history-entry p {
+  margin: 0.45rem 0 0.65rem;
+  color: inherit;
+  white-space: pre-wrap;
 }
 .transfer {
   width: min(92vw, 740px);
@@ -1287,18 +1347,6 @@ button.quiet:hover:not(:disabled) {
   border: 0;
   background: transparent;
   color: var(--green);
-}
-.menu-search {
-  width: 100%;
-  padding: 0.35rem 0.5rem;
-  font-size: 0.84rem;
-  margin-bottom: 0.35rem;
-}
-.menu-picker-list {
-  display: flex;
-  flex-direction: column;
-  max-height: 44dvh;
-  overflow: auto;
 }
 .shortcuts-panel {
   width: min(21rem, 90vw);

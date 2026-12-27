@@ -1,21 +1,22 @@
-import { useEffect, useRef, useState } from "react";
-import {
-  wouldCycle,
-  type Item,
-  type Fields,
-  type HistoryEntry,
-} from "@cms/core/model";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { DotsThree } from "@phosphor-icons/react";
+import type { Item, Fields } from "@cms/core/model";
+import { defaultSort } from "@cms/core/order";
 import { Attachment } from "./attachment";
 import { GroupDialog, type GroupTarget } from "./group-dialog";
-import { itemPath, title } from "./hierarchy";
-import { uuid, request, digest } from "./http";
+import { itemBreadcrumb, itemPath, title } from "./hierarchy";
+import { uuid, digest } from "./http";
+import {
+  HistoryModal,
+  ItemPickerModal,
+  type ItemDialogTarget,
+} from "./item-dialogs";
 import { ItemMenu, type ItemMenuTarget } from "./item-menu";
 import { Preview } from "./preview";
 import { Sidebar } from "./sidebar";
-import { SortMenu, type MenuTarget } from "./sort-menu";
+import { SortMenu, sortLabel, type MenuTarget } from "./sort-menu";
 import { captureFile } from "./guest-store";
 import type { Sync } from "./sync";
-import { ItemActions } from "./transfer-actions";
 import { indexTree, apply } from "./tree";
 import { useSidebarWidth } from "./use-sidebar-width";
 
@@ -160,69 +161,6 @@ function Recovery({ sync }: { sync: Sync }) {
   );
 }
 
-function Versions({
-  sync,
-  item,
-  close,
-}: {
-  sync: Sync;
-  item: Item;
-  close: () => void;
-}) {
-  const [rows, set] = useState<HistoryEntry[]>([]),
-    [error, fail] = useState(false);
-  async function load(before = "") {
-    try {
-      const page = await request<HistoryEntry[]>(
-        sync.path +
-          "/items/" +
-          item.id +
-          "/history" +
-          (before ? "?beforeVersion=" + before : ""),
-        sync.account,
-      );
-      set((prev) => [...prev, ...page]);
-    } catch {
-      fail(true);
-    }
-  }
-  useEffect(() => {
-    void load();
-  }, []);
-  return (
-    <section>
-      <button onClick={close}>Close history</button>
-      {error && <p>History unavailable</p>}
-      {rows.map((r) => (
-        <article key={r.version}>
-          <small>
-            v{r.version} · {r.action} ·{" "}
-            {new Date(r.recordedAt).toLocaleString()} · {r.actorId}
-            {r.apiKeyName ? ` · via ${r.apiKeyName}` : ""}
-          </small>
-          <p>{r.preview}</p>
-          <button
-            disabled={r.version === item.version || !sync.connected}
-            onClick={() => {
-              sync.enqueue({
-                op: "restoreText",
-                itemId: item.id,
-                data: { fromVersion: r.version },
-              });
-              close();
-            }}
-          >
-            Restore text v{r.version}
-          </button>
-        </article>
-      ))}
-      {!!rows.length && rows.length % 25 === 0 && (
-        <button onClick={() => void load(rows.at(-1)?.version)}>Older</button>
-      )}
-    </section>
-  );
-}
-
 export function Outline({
   sync,
   mode,
@@ -244,14 +182,13 @@ export function Outline({
   const [collapsed, setCollapsed] = useState(new Set<string>());
   const [branchRoot, setBranchRoot] = useState<string>();
   const [search, filter] = useState("");
-  const [picker, pick] = useState<"move" | "link">();
-  const [term, query] = useState("");
   const [resolveRef, resolve] = useState<string>();
   const [groupTarget, setGroupTarget] = useState<{
     target: GroupTarget;
     clear?: () => void;
   }>();
   const [itemMenu, setItemMenu] = useState<ItemMenuTarget>();
+  const [itemDialog, setItemDialog] = useState<ItemDialogTarget>();
   const [sortMenu, setSortMenu] = useState<MenuTarget>();
   const [editingSidebarId, setEditingSidebarId] = useState<string>();
   const [armedSidebarId, setArmedSidebarId] = useState<string>();
@@ -259,11 +196,11 @@ export function Outline({
     () => new Set(),
   );
   const [moveNotice, setMoveNotice] = useState("");
-  const [showHistory, history] = useState(false);
   const [error, report] = useState("");
   const [number, setNumber] = useState<string>();
   const [selected, file] = useState<File>();
   const [uploading, upload] = useState(false);
+  const closeItemDialog = useCallback(() => setItemDialog(undefined), []);
   const editor = useRef<HTMLTextAreaElement>(null);
   const focus = useRef(false);
   const layoutRef = useRef<HTMLDivElement>(null);
@@ -286,18 +223,6 @@ export function Outline({
   const { visible, children, files, outgoing, incoming } = tree;
   const item = id ? visible.get(id) : undefined;
   const name = (i: Item) => title(tree, i);
-
-  function path(i: Item) {
-    const parts = [name(i)];
-    let p = i.parentId;
-    while (p) {
-      const parent = visible.get(p);
-      if (!parent) break;
-      parts.unshift(name(parent));
-      p = parent.parentId;
-    }
-    return parts.join(" / ");
-  }
 
   function isWithinBranch(itemId: string, rootId: string) {
     let cursor: string | null = itemId;
@@ -333,6 +258,8 @@ export function Outline({
         : "item";
       setEditingSidebarId(undefined);
       setArmedSidebarId(undefined);
+      setItemMenu(undefined);
+      setItemDialog(undefined);
       select(currentItemFromLocation(nextMode));
     };
     window.addEventListener("popstate", onPopState);
@@ -407,8 +334,8 @@ export function Outline({
     select(target);
     setEditingSidebarId(undefined);
     setArmedSidebarId(undefined);
-    pick(undefined);
-    history(false);
+    setItemMenu(undefined);
+    setItemDialog(undefined);
     setNumber(undefined);
     file(undefined);
     report("");
@@ -420,8 +347,8 @@ export function Outline({
     if (sync.failed) return;
     if (draft && draft.id !== targetId) setDraft(undefined);
     select(targetId);
-    pick(undefined);
-    history(false);
+    setItemMenu(undefined);
+    setItemDialog(undefined);
     setNumber(undefined);
     file(undefined);
     report("");
@@ -643,13 +570,11 @@ export function Outline({
         data: { targetId, present },
       });
     }
-    pick(undefined);
   }
 
   function moveItem(sourceId: string, parentId: string | null) {
     if (sync.enqueue({ op: "move", itemId: sourceId, data: { parentId } })) {
       expandParent(parentId);
-      pick(undefined);
     }
   }
 
@@ -662,6 +587,7 @@ export function Outline({
     });
     setEditingSidebarId((prev) => (prev === targetId ? undefined : prev));
     setArmedSidebarId((prev) => (prev === targetId ? undefined : prev));
+    setItemDialog((prev) => (prev?.itemId === targetId ? undefined : prev));
     setEditingPreviewIds((prev) => {
       if (!prev.has(targetId)) return prev;
       const next = new Set(prev);
@@ -822,7 +748,7 @@ export function Outline({
             }}
           />
         ) : (
-          <main>
+          <main className="item-view">
             {!item ? (
               <div className="empty">
                 <h1>{id ? "Item unavailable" : "What’s on your mind?"}</h1>
@@ -840,410 +766,314 @@ export function Outline({
                 </button>
               </div>
             ) : (
-              <section key={item.id}>
-                <div className="line">
-                  <small>
-                    {item.parentId && visible.has(item.parentId)
-                      ? path(visible.get(item.parentId)!)
-                      : sync.space.name}{" "}
-                    / {fresh ? "New item" : name(item)}
-                  </small>
-                  {!fresh && (
-                    <button
-                      disabled={!connected || restoring}
-                      onClick={() => archiveItem(item.id)}
-                    >
-                      Archive
-                    </button>
-                  )}
-                </div>
-                <textarea
-                  ref={editor}
-                  className="body"
-                  placeholder="Write something…"
-                  aria-label="Text"
-                  value={item.body}
-                  onPaste={(e) => {
-                    const image = e.clipboardData.files[0];
-                    if (
-                      sync.guest &&
-                      connected &&
-                      image?.type.startsWith("image/")
-                    ) {
-                      e.preventDefault();
-                      void attach(image);
-                    }
-                  }}
-                  maxLength={250000}
-                  readOnly={!sync.editable || restoring || (fresh && uploading)}
-                  disabled={
-                    !sync.guest &&
-                    (!sync.editable || restoring || (fresh && uploading))
-                  }
-                  onChange={(e) => editText(item, e.target.value)}
-                  onBlur={() => {
-                    if (sync.meta.queue.length && sync.online) void sync.sync();
-                  }}
-                  onKeyDown={(e) => {
-                    if (
-                      !fresh &&
-                      e.key === "Enter" &&
-                      (e.metaKey || e.ctrlKey)
-                    ) {
-                      e.preventDefault();
-                      add(e.shiftKey ? item.id : item.parentId);
-                    }
-                  }}
-                />
-                {sync.failed && (
-                  <button
-                    onClick={() =>
-                      void navigator.clipboard.writeText(item.body)
-                    }
-                  >
-                    Copy text
-                  </button>
-                )}
-                <div className="actions">
-                  <button
-                    disabled={!editing || fresh}
-                    onClick={() => add(item.id)}
-                  >
-                    + Child
-                  </button>
-                  <button
-                    disabled={!editing}
-                    onClick={() => add(item.parentId)}
-                  >
-                    + Sibling
-                  </button>
-                  <button
-                    disabled={!editing || fresh}
-                    onClick={() => {
-                      pick("move");
-                      query("");
-                    }}
-                  >
-                    Move under
-                  </button>
-                  <button
-                    disabled={!editing}
-                    onClick={() => {
-                      pick("link");
-                      query("");
-                    }}
-                  >
-                    Link to
-                  </button>
-                  {!sync.guest && (
-                    <button
-                      disabled={!connected || fresh || item.version === "0"}
-                      onClick={() => history(!showHistory)}
-                    >
-                      History
-                    </button>
-                  )}
-                  {!fresh && <ItemActions id={item.id} />}
-                </div>
-                {picker && (
-                  <div
-                    className="picker"
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") pick(undefined);
-                    }}
-                  >
-                    <div className="line">
-                      <input
-                        autoFocus
-                        placeholder="Find an item"
-                        value={term}
-                        onChange={(e) => query(e.target.value)}
-                      />
-                      <button onClick={() => pick(undefined)}>Close</button>
-                    </div>
-                    {picker === "move" ? (
-                      <button onClick={() => moveItem(item.id, null)}>
-                        Workspace root
-                      </button>
-                    ) : (
-                      term.trim() && (
-                        <button
-                          onClick={() => {
-                            const target = uuid();
-                            if (
-                              sync.enqueue({
-                                op: "create",
-                                itemId: target,
-                                data: {
-                                  body: term.trim(),
-                                  parentId: item.parentId,
-                                },
-                              })
-                            ) {
-                              linkItem(item.id, target);
-                            }
-                          }}
-                        >
-                          Create and link “{term}”
-                        </button>
-                      )
-                    )}
-                    {Array.from(visible.values())
-                      .filter(
-                        (i) =>
-                          i.id !== id &&
-                          (picker === "link"
-                            ? !outgoing.get(item.id)?.includes(i.id)
-                            : !wouldCycle(visible, item.id, i.id)) &&
-                          path(i).toLowerCase().includes(term.toLowerCase()),
-                      )
-                      .map((i) => (
-                        <button
-                          key={i.id}
-                          onClick={() =>
-                            picker === "move"
-                              ? moveItem(item.id, i.id)
-                              : linkItem(item.id, i.id)
-                          }
-                        >
-                          {path(i)}
-                        </button>
-                      ))}
-                  </div>
-                )}
-                {showHistory && connected && (
-                  <Versions
-                    sync={sync}
-                    item={item}
-                    close={() => history(false)}
-                  />
-                )}
-                <h3>Details</h3>
-                {!connected && (
-                  <small>
-                    Connect with edit access to change details or files.
-                  </small>
-                )}
-                <fieldset disabled={!connected}>
-                  <label>
-                    Number
-                    <input
-                      inputMode="decimal"
-                      placeholder="0.00"
-                      value={number ?? item.numberValue ?? ""}
-                      onChange={(e) => setNumber(e.target.value)}
-                      onBlur={() => {
-                        if (number === undefined) return;
-                        if (
-                          number &&
-                          !/^-?\d{1,200}(\.\d{1,200})?$/.test(number)
-                        ) {
-                          report("Enter a decimal such as 0.50");
-                          return;
+              (() => {
+                const breadcrumb =
+                  (item.parentId && visible.has(item.parentId)
+                    ? itemBreadcrumb(tree, visible.get(item.parentId)!)
+                    : sync.space.name) +
+                  " / " +
+                  (fresh ? "New item" : name(item));
+                const itemSortMode = tree.modes.get(item.id) ?? defaultSort;
+                const itemChildren = children.get(item.id) ?? [];
+                const itemBacklinks = incoming.get(item.id) ?? [];
+                return (
+                  <section key={item.id}>
+                    <div className="line item-header">
+                      <small className="item-breadcrumb" title={breadcrumb}>
+                        {breadcrumb}
+                      </small>
+                      <button
+                        type="button"
+                        className="item-options"
+                        aria-label="Item options"
+                        aria-haspopup="dialog"
+                        aria-expanded={
+                          itemMenu?.source === "main" && itemMenu.id === item.id
                         }
-                        fields({ numberValue: number || null });
-                        setNumber(undefined);
-                        report("");
+                        title={
+                          fresh
+                            ? "Item options"
+                            : "Item options · Sort: " + sortLabel(itemSortMode)
+                        }
+                        onClick={(e) => {
+                          setSortMenu(undefined);
+                          setItemMenu({
+                            id: item.id,
+                            anchor: e.currentTarget,
+                            source: "main",
+                          });
+                        }}
+                      >
+                        <DotsThree size={20} weight="bold" aria-hidden />
+                      </button>
+                    </div>
+                    <textarea
+                      ref={editor}
+                      className="body"
+                      placeholder="Write something…"
+                      aria-label="Text"
+                      value={item.body}
+                      onPaste={(e) => {
+                        const image = e.clipboardData.files[0];
+                        if (
+                          sync.guest &&
+                          connected &&
+                          image?.type.startsWith("image/")
+                        ) {
+                          e.preventDefault();
+                          void attach(image);
+                        }
+                      }}
+                      maxLength={250000}
+                      readOnly={
+                        !sync.editable || restoring || (fresh && uploading)
+                      }
+                      disabled={
+                        !sync.guest &&
+                        (!sync.editable || restoring || (fresh && uploading))
+                      }
+                      onChange={(e) => editText(item, e.target.value)}
+                      onBlur={() => {
+                        if (sync.meta.queue.length && sync.online)
+                          void sync.sync();
+                      }}
+                      onKeyDown={(e) => {
+                        if (
+                          !fresh &&
+                          e.key === "Enter" &&
+                          (e.metaKey || e.ctrlKey)
+                        ) {
+                          e.preventDefault();
+                          add(e.shiftKey ? item.id : item.parentId);
+                        }
                       }}
                     />
-                  </label>
-                  <label>
-                    Date
-                    <input
-                      type="date"
-                      value={item.dateValue ?? ""}
-                      onChange={(e) =>
-                        fields({ dateValue: e.target.value || null })
-                      }
-                    />
-                  </label>
-                  <label>
-                    Task
-                    <select
-                      value={item.taskStatus ?? ""}
-                      onChange={(e) =>
-                        fields({
-                          taskStatus: (e.target.value ||
-                            null) as Fields["taskStatus"],
-                        })
-                      }
-                    >
-                      <option value="">No task</option>
-                      <option value="open">Open</option>
-                      <option value="done">Done</option>
-                    </select>
-                  </label>
-                  <label>
-                    Due
-                    <input
-                      type="date"
-                      value={item.dueOn ?? ""}
-                      onChange={(e) =>
-                        fields({ dueOn: e.target.value || null })
-                      }
-                    />
-                  </label>
-                </fieldset>
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    disabled={!connected}
-                    checked={item.taskStatus === "done"}
-                    onChange={(e) =>
-                      fields({ taskStatus: e.target.checked ? "done" : "open" })
-                    }
-                  />{" "}
-                  Completed{" "}
-                  {item.completedAt &&
-                    new Date(item.completedAt).toLocaleString()}
-                </label>
-                <h3>Files</h3>
-                {sync.guest && (
-                  <small>
-                    Saved in this browser · 10 MiB per file · 50 MiB total
-                  </small>
-                )}
-                <div className="line">
-                  <input
-                    aria-label="Choose file"
-                    disabled={!connected}
-                    type="file"
-                    onChange={(e) => file(e.target.files?.[0])}
-                  />
-                  <button
-                    disabled={!connected || !selected}
-                    onClick={() => {
-                      if (selected) void attach(selected);
-                    }}
-                  >
-                    Upload
-                  </button>
-                </div>
-                {error && <p role="alert">{error}</p>}
-                {files.get(item.id)?.map((f) => (
-                  <div className="line" key={f.id}>
-                    <Attachment sync={sync} file={f} />
-                    <button
-                      disabled={!connected}
-                      onClick={() =>
-                        sync.enqueue({
-                          op: "removeAttachment",
-                          itemId: item.id,
-                          data: { attachmentId: f.id },
-                        })
-                      }
-                    >
-                      Remove
-                    </button>
-                  </div>
-                ))}
-                <h3>Children</h3>
-                <div className="actions">
-                  {children.get(item.id)?.map((i) => (
-                    <button key={i.id} onClick={() => go(i.id)}>
-                      {name(i)}
-                    </button>
-                  ))}
-                  <button
-                    disabled={!editing || fresh}
-                    onClick={() => add(item.id)}
-                  >
-                    + Add child
-                  </button>
-                  <button
-                    type="button"
-                    disabled={
-                      !editing ||
-                      fresh ||
-                      !(children.get(item.id) ?? []).some(
-                        (i) => i.id !== draft?.id,
-                      )
-                    }
-                    onClick={() =>
-                      setGroupTarget({
-                        target: { kind: "children", parentId: item.id },
-                      })
-                    }
-                  >
-                    Move children into new item…
-                  </button>
-                </div>
-                <h3>Links</h3>
-                {item.unresolved?.map((ref) => (
-                  <div key={ref} className="line">
-                    <span>Outside this backup</span>
-                    {resolveRef === ref ? (
-                      <select
-                        aria-label="Resolve outside link"
-                        value=""
+                    {sync.failed && (
+                      <button
+                        onClick={() =>
+                          void navigator.clipboard.writeText(item.body)
+                        }
+                      >
+                        Copy text
+                      </button>
+                    )}
+                    <h3>Details</h3>
+                    {!connected && (
+                      <small>
+                        Connect with edit access to change details or files.
+                      </small>
+                    )}
+                    <fieldset disabled={!connected}>
+                      <label>
+                        Number
+                        <input
+                          inputMode="decimal"
+                          placeholder="0.00"
+                          value={number ?? item.numberValue ?? ""}
+                          onChange={(e) => setNumber(e.target.value)}
+                          onBlur={() => {
+                            if (number === undefined) return;
+                            if (
+                              number &&
+                              !/^-?\d{1,200}(\.\d{1,200})?$/.test(number)
+                            ) {
+                              report("Enter a decimal such as 0.50");
+                              return;
+                            }
+                            fields({ numberValue: number || null });
+                            setNumber(undefined);
+                            report("");
+                          }}
+                        />
+                      </label>
+                      <label>
+                        Date
+                        <input
+                          type="date"
+                          value={item.dateValue ?? ""}
+                          onChange={(e) =>
+                            fields({ dateValue: e.target.value || null })
+                          }
+                        />
+                      </label>
+                      <label>
+                        Task
+                        <select
+                          value={item.taskStatus ?? ""}
+                          onChange={(e) =>
+                            fields({
+                              taskStatus: (e.target.value ||
+                                null) as Fields["taskStatus"],
+                            })
+                          }
+                        >
+                          <option value="">No task</option>
+                          <option value="open">Open</option>
+                          <option value="done">Done</option>
+                        </select>
+                      </label>
+                      <label>
+                        Due
+                        <input
+                          type="date"
+                          value={item.dueOn ?? ""}
+                          onChange={(e) =>
+                            fields({ dueOn: e.target.value || null })
+                          }
+                        />
+                      </label>
+                    </fieldset>
+                    <label className="check">
+                      <input
+                        type="checkbox"
                         disabled={!connected}
-                        onChange={(e) => {
-                          if (e.target.value)
+                        checked={item.taskStatus === "done"}
+                        onChange={(e) =>
+                          fields({
+                            taskStatus: e.target.checked ? "done" : "open",
+                          })
+                        }
+                      />{" "}
+                      Completed{" "}
+                      {item.completedAt &&
+                        new Date(item.completedAt).toLocaleString()}
+                    </label>
+                    <h3>Files</h3>
+                    {sync.guest && (
+                      <small>
+                        Saved in this browser · 10 MiB per file · 50 MiB total
+                      </small>
+                    )}
+                    <div className="line">
+                      <input
+                        aria-label="Choose file"
+                        disabled={!connected}
+                        type="file"
+                        onChange={(e) => file(e.target.files?.[0])}
+                      />
+                      <button
+                        disabled={!connected || !selected}
+                        onClick={() => {
+                          if (selected) void attach(selected);
+                        }}
+                      >
+                        Upload
+                      </button>
+                    </div>
+                    {error && <p role="alert">{error}</p>}
+                    {files.get(item.id)?.map((f) => (
+                      <div className="line" key={f.id}>
+                        <Attachment sync={sync} file={f} />
+                        <button
+                          disabled={!connected}
+                          onClick={() =>
+                            sync.enqueue({
+                              op: "removeAttachment",
+                              itemId: item.id,
+                              data: { attachmentId: f.id },
+                            })
+                          }
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                    <h3>Children</h3>
+                    {itemChildren.length > 0 ? (
+                      <div className="actions">
+                        {itemChildren.map((i) => (
+                          <button key={i.id} onClick={() => go(i.id)}>
+                            {name(i)}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <small>No children</small>
+                    )}
+                    <h3>Links</h3>
+                    {item.unresolved?.map((ref) => (
+                      <div key={ref} className="line">
+                        <span>Outside this backup</span>
+                        {resolveRef === ref ? (
+                          <select
+                            aria-label="Resolve outside link"
+                            value=""
+                            disabled={!connected}
+                            onChange={(e) => {
+                              if (e.target.value)
+                                sync.enqueue({
+                                  op: "resolveLink",
+                                  itemId: item.id,
+                                  data: {
+                                    referenceId: ref,
+                                    targetId: e.target.value,
+                                  },
+                                });
+                            }}
+                          >
+                            <option value="">Link to an item…</option>
+                            {[...visible.values()]
+                              .filter((n) => n.id !== item.id)
+                              .map((n) => (
+                                <option key={n.id} value={n.id}>
+                                  {itemBreadcrumb(tree, n)}
+                                </option>
+                              ))}
+                          </select>
+                        ) : (
+                          <button
+                            disabled={!connected}
+                            onClick={() => resolve(ref)}
+                          >
+                            Resolve
+                          </button>
+                        )}
+                        <button
+                          disabled={!connected}
+                          onClick={() =>
                             sync.enqueue({
                               op: "resolveLink",
                               itemId: item.id,
-                              data: {
-                                referenceId: ref,
-                                targetId: e.target.value,
-                              },
-                            });
-                        }}
-                      >
-                        <option value="">Link to an item…</option>
-                        {[...visible.values()]
-                          .filter((n) => n.id !== item.id)
-                          .map((n) => (
-                            <option key={n.id} value={n.id}>
-                              {path(n)}
-                            </option>
-                          ))}
-                      </select>
-                    ) : (
-                      <button
-                        disabled={!connected}
-                        onClick={() => resolve(ref)}
-                      >
-                        Resolve
-                      </button>
-                    )}
-                    <button
-                      disabled={!connected}
-                      onClick={() =>
-                        sync.enqueue({
-                          op: "resolveLink",
-                          itemId: item.id,
-                          data: { referenceId: ref, targetId: null },
-                        })
-                      }
-                    >
-                      Remove reference
-                    </button>
-                  </div>
-                ))}
+                              data: { referenceId: ref, targetId: null },
+                            })
+                          }
+                        >
+                          Remove reference
+                        </button>
+                      </div>
+                    ))}
 
-                {outgoing.get(item.id)?.map((k) => (
-                  <div className="line" key={k}>
-                    <button onClick={() => go(k)}>
-                      {name(visible.get(k)!)}
-                    </button>
-                    <button
-                      disabled={!editing}
-                      onClick={() => linkItem(item.id, k, false)}
-                    >
-                      Unlink
-                    </button>
-                  </div>
-                )) ??
-                  (!item.unresolved?.length && (
-                    <small>No outgoing links</small>
-                  ))}
-                <h3>Linked from</h3>
-                {incoming.get(item.id)?.map((k) => (
-                  <button key={k} onClick={() => go(k)}>
-                    {name(visible.get(k)!)}
-                  </button>
-                )) ?? <small>No backlinks</small>}
-              </section>
+                    {outgoing.get(item.id)?.map((k) => (
+                      <div className="line" key={k}>
+                        <button onClick={() => go(k)}>
+                          {name(visible.get(k)!)}
+                        </button>
+                        <button
+                          disabled={!editing}
+                          onClick={() => linkItem(item.id, k, false)}
+                        >
+                          Unlink
+                        </button>
+                      </div>
+                    )) ??
+                      (!item.unresolved?.length && (
+                        <small>No outgoing links</small>
+                      ))}
+                    <h3>Linked from</h3>
+                    {itemBacklinks.length > 0 ? (
+                      <div className="actions">
+                        {itemBacklinks.map((k) => (
+                          <button key={k} onClick={() => go(k)}>
+                            {name(visible.get(k)!)}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <small>No backlinks</small>
+                    )}
+                  </section>
+                );
+              })()
             )}
           </main>
         )}
@@ -1262,8 +1092,9 @@ export function Outline({
           onClose={() => setItemMenu(undefined)}
           onAddChild={(parentId) => add(parentId, false)}
           onAddSibling={(targetItem) => add(targetItem.parentId, false)}
-          onMove={moveItem}
-          onLink={(sourceId, targetId) => linkItem(sourceId, targetId, true)}
+          onOpenMove={(itemId) => setItemDialog({ kind: "move", itemId })}
+          onOpenLink={(itemId) => setItemDialog({ kind: "link", itemId })}
+          onOpenHistory={(itemId) => setItemDialog({ kind: "history", itemId })}
           onWrapChildren={(parentId) =>
             setGroupTarget({ target: { kind: "children", parentId } })
           }
@@ -1273,6 +1104,31 @@ export function Outline({
             go(targetId, undefined, "item");
           }}
           onArchive={archiveItem}
+        />
+      )}
+      {itemDialog &&
+        (itemDialog.kind === "move" || itemDialog.kind === "link") && (
+          <ItemPickerModal
+            key={itemDialog.kind + ":" + itemDialog.itemId}
+            mode={itemDialog.kind}
+            itemId={itemDialog.itemId}
+            tree={tree}
+            sync={sync}
+            editing={editing}
+            draftId={draft?.id}
+            onMove={moveItem}
+            onLink={(sourceId, targetId) => linkItem(sourceId, targetId, true)}
+            close={closeItemDialog}
+          />
+        )}
+      {itemDialog?.kind === "history" && (
+        <HistoryModal
+          key={"history:" + itemDialog.itemId}
+          sync={sync}
+          tree={tree}
+          itemId={itemDialog.itemId}
+          connected={connected}
+          close={closeItemDialog}
         />
       )}
       {sortMenu && (

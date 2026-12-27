@@ -444,9 +444,16 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await click(p, "Sync");
   await click(p, "Published by Blog Agent");
-  await click(p, "History");
-  await p.getByText(/via Blog Agent/).waitFor();
-  await click(p, "Close history");
+  await p.locator("main button.item-options").click();
+  await p
+    .getByRole("dialog", { name: /^Options for / })
+    .getByRole("button", { name: "History", exact: true })
+    .click();
+  const historyDialog = p.getByRole("dialog", { name: "History" });
+  await historyDialog.getByText(/via Blog Agent/).waitFor();
+  await historyDialog
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
 
   // 3. Open Account & security modal at 390px width, inspect 3 active sessions (fixture client + p + p2),
   // revoke one session directly, then change password + revoke API keys!
