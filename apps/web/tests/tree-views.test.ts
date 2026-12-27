@@ -3,6 +3,11 @@ import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { chromium, type Page } from "playwright";
 import type { Snapshot } from "@cms/core/model";
+import {
+  joinFirstLine,
+  normalizeSingleLine,
+  splitFirstLine,
+} from "../src/first-line.ts";
 import { fixture } from "./fixture.ts";
 
 function status(page: Page, text: string) {
@@ -232,10 +237,59 @@ test("T17 · global sidebar on Preview, 1-click unbounded Preview edit, item men
   assert.equal(await nav.count(), 15);
 });
 
-test("T18 · sidebar 2-click inline edit, 2-line height limit, shortcuts, branch focus, resize and offline replay", async (t) => {
+test("T18a · first-line lens preserves multi-line body, leading blank lines, CRLF, and length cap", () => {
+  const multi = splitFirstLine("Trip\n\nRail pass\nHotel");
+  assert.deepEqual(multi, {
+    prefix: "",
+    firstLine: "Trip",
+    rest: "\n\nRail pass\nHotel",
+  });
+  assert.equal(
+    joinFirstLine(multi, "Japan 2027"),
+    "Japan 2027\n\nRail pass\nHotel",
+  );
+
+  const crlf = splitFirstLine("Heading\r\nParagraph 1\r\nParagraph 2");
+  assert.deepEqual(crlf, {
+    prefix: "",
+    firstLine: "Heading",
+    rest: "\r\nParagraph 1\r\nParagraph 2",
+  });
+  assert.equal(
+    joinFirstLine(crlf, "Updated"),
+    "Updated\r\nParagraph 1\r\nParagraph 2",
+  );
+
+  const leadingBlank = splitFirstLine("\n  \nFirst real line\nSecond line");
+  assert.deepEqual(leadingBlank, {
+    prefix: "\n  \n",
+    firstLine: "First real line",
+    rest: "\nSecond line",
+  });
+  assert.equal(
+    joinFirstLine(leadingBlank, "Renamed"),
+    "\n  \nRenamed\nSecond line",
+  );
+
+  assert.equal(
+    normalizeSingleLine("Line A\n\nLine B\r\nLine C"),
+    "Line A Line B Line C",
+  );
+  assert.equal(
+    joinFirstLine({ prefix: "", rest: "\nBody" }, "Hello\nWorld", 12),
+    "Hello W\nBody",
+  );
+  assert.deepEqual(splitFirstLine(""), { prefix: "", firstLine: "", rest: "" });
+});
+
+test("T18 · sidebar 2-click first-line edit, shortcuts, branch focus, resize and offline replay", async (t) => {
   const { page: p, url, login, create, snapshot } = await setup(t);
   const root = await create("Project");
-  const child = await create("Checklist", root, { numberValue: "0" });
+  const child = await create(
+    "Checklist\n\nParagraph 1: keep me safe\nParagraph 2: untouched",
+    root,
+    { numberValue: "0" },
+  );
   const other = await create("Checklist");
 
   // Legacy /text URL normalizes to Item view automatically.
@@ -336,22 +390,82 @@ test("T18 · sidebar 2-click inline edit, 2-line height limit, shortcuts, branch
     { times: 1 },
   );
 
-  // 2nd click on child opens 2-line capped inline textarea.
+  // 2nd click on child opens first-line-only inline editor (preserving lines 2+ on Select All / replace / paste).
   await sidebarRow(p, child).locator("button.title").click();
   const childEdit = sidebarRow(p, child).locator("textarea.sidebar-edit");
   await childEdit.waitFor();
-  await childEdit.fill("Packing\nLine 2\nLine 3\nLine 4\nLine 5");
+  assert.equal(await childEdit.inputValue(), "Checklist");
+  const hintId = await childEdit.getAttribute("aria-describedby");
+  assert(hintId, "Expected multi-line sidebar editor to wire aria-describedby");
+  assert.equal(
+    await sidebarRow(p, child).locator(".sidebar-edit-hint").getAttribute("id"),
+    hintId,
+  );
+  assert.equal(
+    await sidebarRow(p, child).locator(".sidebar-edit-hint").textContent(),
+    "1st line · Enter to finish",
+  );
+
+  // Select all + Backspace holds empty state locally without promoting paragraph 1 or saving blank.
+  await childEdit.press("ControlOrMeta+a");
+  await childEdit.press("Backspace");
+  assert.equal(await childEdit.inputValue(), "");
+  // Pressing Escape while empty reverts cleanly without touching the body.
+  await childEdit.press("Escape");
+  assert.equal(await p.locator("aside textarea.sidebar-edit").count(), 0);
+  assert.equal(
+    await p.getByLabel("Text", { exact: true }).inputValue(),
+    "Checklist\n\nParagraph 1: keep me safe\nParagraph 2: untouched",
+  );
+
+  // Re-open child inline edit: Select All + Backspace + retype replaces only line 1 and keeps lines 2+ intact.
+  await sidebarRow(p, child).locator("button.title").click();
+  await childEdit.waitFor();
+  await childEdit.press("ControlOrMeta+a");
+  await childEdit.press("Backspace");
+  await p.keyboard.type("Temp title");
   await waiting;
-  const sidebarEditHeight = await childEdit.evaluate(
-    (el) => el.getBoundingClientRect().height,
+  assert.equal(
+    await p.getByLabel("Text", { exact: true }).inputValue(),
+    "Temp title\n\nParagraph 1: keep me safe\nParagraph 2: untouched",
+  );
+  // Multi-line paste flattens into line 1 while preserving lines 2+.
+  await childEdit.fill("Packing\nLine 2\nLine 3");
+  assert.equal(await childEdit.inputValue(), "Packing Line 2 Line 3");
+  assert.equal(
+    await p.getByLabel("Text", { exact: true }).inputValue(),
+    "Packing Line 2 Line 3\n\nParagraph 1: keep me safe\nParagraph 2: untouched",
+  );
+  // A long single first line auto-grows cleanly without hiding text behind a clip.
+  const longSingleLine =
+    "A very long single-line heading that wraps across multiple rows inside the sidebar without clipping any text";
+  await childEdit.fill(longSingleLine);
+  const fitsWithoutClip = await childEdit.evaluate(
+    (el) => el.scrollHeight <= el.clientHeight + 4,
   );
   assert(
-    sidebarEditHeight <= 56,
-    `Expected sidebar inline textarea capped at ~2 lines (<= 56px), got ${sidebarEditHeight}`,
+    fitsWithoutClip,
+    "Expected long first line to expand without clipping",
   );
   await childEdit.fill("Packing");
 
-  // Cmd/Ctrl+Shift+Enter adds child inline in sidebar and focuses it.
+  // Plain Enter finishes editing cleanly and returns focus to the row title (no newline inserted).
+  await childEdit.press("Enter");
+  assert.equal(await p.locator("aside textarea.sidebar-edit").count(), 0);
+  await p.waitForFunction(
+    (expected) =>
+      document.activeElement?.closest<HTMLElement>("[data-item-id]")?.dataset
+        .itemId === expected,
+    child,
+  );
+  assert.equal(
+    await p.getByLabel("Text", { exact: true }).inputValue(),
+    "Packing\n\nParagraph 1: keep me safe\nParagraph 2: untouched",
+  );
+
+  // Re-open child inline edit to verify Cmd/Ctrl+Shift+Enter adds a child inline.
+  await sidebarRow(p, child).locator("button.title").click();
+  await childEdit.waitFor();
   await childEdit.press("Control+Shift+Enter");
   const firstGrandchild = p.locator("aside textarea.sidebar-edit");
   await firstGrandchild.waitFor();
@@ -405,14 +519,25 @@ test("T18 · sidebar 2-click inline edit, 2-line height limit, shortcuts, branch
   assert.equal(p.url(), url + "/i/" + child);
   assert.equal(await p.locator("aside textarea.sidebar-edit").count(), 0);
 
-  // Edit root via 2 clicks in sidebar.
+  // Edit root via 2 clicks in sidebar (single-line item should not show multi-line hint).
   await sidebarRow(p, root).locator("button.title").click();
   await sidebarRow(p, root).locator("button.title").click();
-  await sidebarRow(p, root).locator("textarea.sidebar-edit").fill("Project B");
+  const rootEdit = sidebarRow(p, root).locator("textarea.sidebar-edit");
+  await rootEdit.waitFor();
+  assert.equal(await rootEdit.getAttribute("aria-describedby"), null);
+  assert.equal(
+    await sidebarRow(p, root).locator(".sidebar-edit-hint").count(),
+    0,
+  );
+  await rootEdit.fill("Project B");
   gate.resolve();
   await status(p, "Synced");
   const original = await snapshot();
   assert.equal(original.items.length, 5);
+  assert.equal(
+    original.items.find((i) => i.id === child)?.body,
+    "Packing\n\nParagraph 1: keep me safe\nParagraph 2: untouched",
+  );
   assert.equal(original.items.find((i) => i.id === child)?.numberValue, "0");
   assert.equal(original.items.find((i) => i.id === other)?.body, "Checklist");
   assert.deepEqual(
