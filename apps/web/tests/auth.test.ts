@@ -22,6 +22,7 @@ import {
   ownerUsername,
   poolFor,
 } from "../server/config.ts";
+import { storage } from "../server/files.ts";
 
 const sampleSmsConfig: SmsConfig = {
   accountSid: "AC" + "1".repeat(32),
@@ -816,7 +817,7 @@ test("normalizeDatabaseUrl enables libpq sslmode=require compatibility only for 
     "postgres://postgres:pw@SHINKANSEN.PROXY.RLWY.NET.:32122/railway?sslmode=REQUIRE&uselibpqcompat=true",
   );
 
-  // Preserves explicit TLS overrides, stricter verification modes, custom CA certs, non-Railway hosts, and local URLs.
+  // Preserves explicit TLS overrides, stricter verification modes, custom CA certs, non-Railway hosts, and loopback test URLs.
   for (const unchanged of [
     "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway?sslmode=require&uselibpqcompat=true",
     "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway?sslmode=require&uselibpqcompat=false",
@@ -825,10 +826,30 @@ test("normalizeDatabaseUrl enables libpq sslmode=require compatibility only for 
     "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway?sslmode=verify-ca",
     "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway",
     "postgresql://postgres:pw@db.example.com:5432/cms?sslmode=require",
-    "postgresql://localhost/cms_local",
-    "postgresql:///cms_local?host=/tmp",
-    "host=localhost dbname=cms_local",
+    "postgresql://127.0.0.1/postgres",
+    "postgresql:///postgres?host=/tmp",
+    "host=127.0.0.1 dbname=postgres",
   ]) {
     assert.equal(normalizeDatabaseUrl(unchanged), unchanged);
   }
+});
+
+test("storage requires bucket configuration unless tests provide an explicit local directory", () => {
+  assert.throws(() => storage(undefined, {}), /Bucket configuration required/);
+  assert.throws(
+    () => storage(undefined, { BUCKET: "   " }),
+    /Bucket configuration required/,
+  );
+  assert.throws(
+    () =>
+      storage(undefined, {
+        RAILWAY_PROJECT_ID: "proj_1",
+        STORAGE_DIR: "/tmp/cms-test-storage",
+      }),
+    /Bucket configuration required/,
+  );
+  assert.doesNotThrow(() => storage("/tmp/cms-test-storage", {}));
+  assert.doesNotThrow(() =>
+    storage(undefined, { STORAGE_DIR: "/tmp/cms-test-storage" }),
+  );
 });

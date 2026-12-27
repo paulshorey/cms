@@ -14,7 +14,6 @@
     "check": "turbo run check && tsc --noEmit && pnpm format:check",
     "verify": "pnpm check && pnpm build && pnpm test",
     "db:migrate": "pnpm --filter @cms/web db:migrate",
-    "db:seed": "pnpm --filter @cms/web admin seed",
     "files:cleanup": "pnpm --filter @cms/web admin cleanup",
     "format": "prettier --write .",
     "format:check": "prettier --check .",

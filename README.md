@@ -4,7 +4,7 @@ A personal and team CMS for notes, tasks, dates, amounts, cross-links, and files
 
 ## Local setup
 
-**Requirements:** Node 24, pnpm 10.28.1, PostgreSQL 16+ (with matching `pg_dump`/`pg_restore` utilities; local Postgres is used by `pnpm verify` integration tests), and a modern browser.
+**Requirements:** Node 24, pnpm 10.28.1, a modern browser, and—for running `pnpm verify` integration tests locally—PostgreSQL 16+ (with matching `pg_dump`/`pg_restore` utilities; matching GitHub Actions' ephemeral Postgres container).
 
 Skip `.env` creation if already configured:
 
@@ -14,10 +14,9 @@ umask 077
 cp apps/web/.env.example apps/web/.env
 ```
 
-Configure `apps/web/.env` with your development `DATABASE_URL` and separate random values for `SESSION_SECRET` (32+ chars) and `OWNER_PASSWORD` (16+ chars):
+Configure `apps/web/.env` with your Railway `dev` `DATABASE_URL`, Railway `dev` S3 bucket credentials, and separate random values for `SESSION_SECRET` (32+ chars) and `OWNER_PASSWORD` (16+ chars):
 
-- **Shared Railway `dev` database (default):** Point `DATABASE_URL` at Railway `dev` PostgreSQL's TLS TCP proxy (`DATABASE_PUBLIC_URL` / `$DB_CMS_DEV`; `sslmode=require` on `*.proxy.rlwy.net` is normalized automatically for `pg` TLS compatibility), and set `BUCKET`, `ENDPOINT`, `REGION`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY` to Railway `dev`'s `files` bucket so attachments and background transfers stay in sync between localhost and Railway `dev`.
-- **Isolated local database (optional):** Create `cms_local` (`createdb -h localhost cms_local`), set `DATABASE_URL=postgresql://localhost/cms_local`, leave the five S3 variables unset (local uploads go to git-ignored `apps/web/.storage`), and run `pnpm db:migrate` once (`pnpm db:seed` adds a three-level example branch and is restricted to local databases).
+- **Shared Railway `dev` database & storage (required):** Point `DATABASE_URL` at Railway `dev` PostgreSQL's TLS TCP proxy (`DATABASE_PUBLIC_URL` / `$DB_CMS_DEV`; `sslmode=require` on `*.proxy.rlwy.net` is normalized automatically for `pg` TLS compatibility), and set `BUCKET`, `ENDPOINT`, `REGION`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY` to Railway `dev`'s `files` bucket so attachments and background transfers stay in sync between localhost and Railway `dev`. Local development does not use a local app database or `.storage` fallback.
 - **Standalone dev server (`pnpm dev`):** Listens on `0.0.0.0:4380` by default. Set `HOST=127.0.0.1` to bind loopback only, or `TAILSCALE_DEV_HOST=<machine>.<tailnet>.ts.net` to allow same-origin HTTPS writes from that exact private Tailscale hostname (read at startup; restart if Tailscale connects later).
 - **Managed local dev (`local-dev`):** When running through `~/git/local-dev`, CMS runs on port **`5300`** (`http://127.0.0.1:5300` and its Tailscale HTTPS route). Run HTTP dev servers only on trusted machines.
 
@@ -80,14 +79,14 @@ Use **Backup & restore** in the header for a whole workspace, or **… → Backu
 - `apps/web` serves the React shell, `/docs`, and HTTP API from one Node/Express process.
 - `lib/core` owns schema validation, transactions, tree queries, ordering, portable codecs, history, and SQL migrations.
 
-Run the full verification suite locally (requires Chromium installed once and a local PostgreSQL admin connection via `CMS_TEST_ADMIN_URL`, default `postgresql://localhost/postgres`):
+Run the full verification suite locally (requires Chromium installed once and a local PostgreSQL admin connection via `CMS_TEST_ADMIN_URL`, default `postgresql://localhost/postgres`, matching GitHub Actions' ephemeral `postgres:18` service container):
 
 ```sh
 pnpm --filter @cms/web exec playwright install chromium
 pnpm verify
 ```
 
-Integration tests create and drop disposable local databases and temporary storage directories automatically.
+Integration tests never touch the Railway `dev` database—they create and drop disposable local `cms_test_*` databases and temporary storage directories automatically.
 
 ## Documentation
 
