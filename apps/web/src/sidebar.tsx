@@ -15,6 +15,12 @@ import {
 } from "@phosphor-icons/react";
 import type { Item } from "@cms/core/model";
 import { defaultSort, type SortMode } from "@cms/core/order";
+import {
+  MAX_ITEM_BODY_LENGTH,
+  joinFirstLine,
+  normalizeSingleLine,
+  splitFirstLine,
+} from "./first-line";
 import { title, treeRows, type Tree } from "./hierarchy";
 import type { ItemMenuTarget } from "./item-menu";
 import { MenuPopup } from "./popup";
@@ -33,6 +39,146 @@ type SidebarRowActions = {
   addFromInline: (parentId: string | null) => void;
   openMenu: (target: ItemMenuTarget) => void;
 };
+
+function SidebarFirstLineEditor({
+  item,
+  name,
+  fresh,
+  disabled,
+  isBranchRoot,
+  actions,
+}: {
+  item: Item;
+  name: string;
+  fresh: boolean;
+  disabled: boolean;
+  isBranchRoot: boolean;
+  actions: SidebarRowActions;
+}) {
+  const textRef = useRef<HTMLTextAreaElement>(null);
+  const [session, setSession] = useState(() => {
+    const parts = splitFirstLine(item.body);
+    return {
+      prefix: parts.prefix,
+      rest: parts.rest,
+      line: parts.firstLine,
+    };
+  });
+  const lastWrittenBody = useRef(item.body);
+
+  // If an external change (e.g. conflict resolution or history restore)
+  // updates item.body while editing, re-sync the pinned first-line lens.
+  useEffect(() => {
+    if (item.body === lastWrittenBody.current) return;
+    const parts = splitFirstLine(item.body);
+    lastWrittenBody.current = item.body;
+    setSession({
+      prefix: parts.prefix,
+      rest: parts.rest,
+      line: parts.firstLine,
+    });
+  }, [item.body]);
+
+  useLayoutEffect(() => {
+    const field = textRef.current;
+    if (!field) return;
+    field.focus();
+    const end = field.value.length;
+    try {
+      field.setSelectionRange(end, end);
+    } catch {
+      // Ignore if selection isn't supported.
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    const field = textRef.current;
+    if (!field || CSS.supports("field-sizing", "content")) return;
+    field.style.height = "auto";
+    field.style.height = field.scrollHeight + 2 + "px";
+  }, [session.line]);
+
+  const hasMoreLines = session.rest.length > 0;
+  const maxFirstLine = Math.max(
+    0,
+    MAX_ITEM_BODY_LENGTH - session.prefix.length - session.rest.length,
+  );
+
+  return (
+    <div className="sidebar-edit-wrap">
+      <textarea
+        ref={textRef}
+        className="sidebar-edit"
+        rows={1}
+        maxLength={maxFirstLine}
+        placeholder={fresh ? "Type to save…" : name}
+        aria-label={"Sidebar text for " + name}
+        title={
+          hasMoreLines
+            ? "Editing first line only (body below is preserved) · Enter to finish"
+            : "Press Enter to finish"
+        }
+        readOnly={disabled}
+        value={session.line}
+        onChange={(e) => {
+          const nextLine = normalizeSingleLine(e.target.value).slice(
+            0,
+            maxFirstLine,
+          );
+          setSession((prev) => ({ ...prev, line: nextLine }));
+          if (!nextLine.trim()) {
+            // Hold empty input locally during Cmd/Ctrl+A -> Backspace -> retype
+            // so lines below never jump into the title or trigger content_required.
+            if (fresh) {
+              lastWrittenBody.current = nextLine;
+              actions.editText(item, nextLine);
+            }
+            return;
+          }
+          const nextBody = joinFirstLine(session, nextLine);
+          lastWrittenBody.current = nextBody;
+          actions.editText(item, nextBody);
+        }}
+        onBlur={() => actions.finishInlineEdit(item.id)}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Escape") {
+            e.preventDefault();
+            actions.finishInlineEdit(item.id, true);
+            return;
+          }
+          if (e.key === "Enter") {
+            e.preventDefault();
+            if (disabled) return;
+            if (e.ctrlKey || e.metaKey) {
+              if (!fresh) {
+                actions.addFromInline(
+                  e.shiftKey || isBranchRoot ? item.id : item.parentId,
+                );
+              }
+              return;
+            }
+            actions.finishInlineEdit(item.id, true);
+            return;
+          }
+          if (disabled) return;
+          if (e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+            e.preventDefault();
+            actions.stepInlineEdit(item.id, e.key === "ArrowDown" ? 1 : -1);
+          }
+        }}
+      />
+      {hasMoreLines && (
+        <small
+          className="sidebar-edit-hint"
+          aria-label="Editing first line only"
+        >
+          1st line · Enter to finish
+        </small>
+      )}
+    </div>
+  );
+}
 
 const SidebarRow = memo(
   function SidebarRow({
@@ -76,31 +222,7 @@ const SidebarRow = memo(
     mode: SortMode;
     actions: SidebarRowActions;
   }) {
-    const textRef = useRef<HTMLTextAreaElement>(null);
     const shift = useRef(false);
-
-    useLayoutEffect(() => {
-      if (!inlineEditing) return;
-      const field = textRef.current;
-      if (!field) return;
-      field.focus();
-      const end = field.value.length;
-      try {
-        field.setSelectionRange(end, end);
-      } catch {
-        // Ignore if selection isn't supported.
-      }
-    }, [inlineEditing]);
-
-    useLayoutEffect(() => {
-      if (!inlineEditing) return;
-      const field = textRef.current;
-      if (!field || CSS.supports("field-sizing", "content")) return;
-      field.style.height = "auto";
-      const lineHeight = parseFloat(getComputedStyle(field).lineHeight) || 18;
-      const maxHeight = Math.ceil(lineHeight * 2 + 6);
-      field.style.height = Math.min(maxHeight, field.scrollHeight + 2) + "px";
-    }, [inlineEditing, item.body]);
 
     return (
       <div
@@ -156,37 +278,13 @@ const SidebarRow = memo(
           {hasChildren ? (expanded ? "▾" : "▸") : "·"}
         </button>
         {inlineEditing ? (
-          <textarea
-            ref={textRef}
-            className="sidebar-edit"
-            rows={1}
-            maxLength={250000}
-            placeholder={fresh ? "Type to save…" : name}
-            aria-label={"Sidebar text for " + name}
-            readOnly={disabled}
-            value={item.body}
-            onChange={(e) => actions.editText(item, e.target.value)}
-            onBlur={() => actions.finishInlineEdit(item.id)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
-              if (e.key === "Escape") {
-                e.preventDefault();
-                actions.finishInlineEdit(item.id, true);
-                return;
-              }
-              if (disabled) return;
-              if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !fresh) {
-                e.preventDefault();
-                actions.addFromInline(
-                  e.shiftKey || isBranchRoot ? item.id : item.parentId,
-                );
-                return;
-              }
-              if (e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-                e.preventDefault();
-                actions.stepInlineEdit(item.id, e.key === "ArrowDown" ? 1 : -1);
-              }
-            }}
+          <SidebarFirstLineEditor
+            item={item}
+            name={name}
+            fresh={fresh}
+            disabled={disabled}
+            isBranchRoot={isBranchRoot}
+            actions={actions}
           />
         ) : (
           <button
@@ -661,7 +759,8 @@ export function Sidebar({
               <ul>
                 <li>
                   <strong>Sidebar edit:</strong> Click an item once to select,
-                  click a second time to edit inline (auto-saves). Press{" "}
+                  click a second time to edit its first line inline (body below
+                  stays safe; auto-saves). Press <kbd>Enter</kbd> or{" "}
                   <kbd>Esc</kbd> to finish.
                 </li>
                 <li>
@@ -675,7 +774,8 @@ export function Sidebar({
                 <li>
                   <strong>Quick add:</strong> <kbd>Cmd/Ctrl</kbd> +{" "}
                   <kbd>Enter</kbd> adds a sibling (<kbd>+ Shift</kbd> for a
-                  child). <kbd>Enter</kbd> inserts a newline.
+                  child). In Preview and Item view, <kbd>Enter</kbd> inserts a
+                  newline.
                 </li>
                 <li>
                   <strong>Reorder &amp; multi-move:</strong> Toggle{" "}
