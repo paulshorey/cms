@@ -1,6 +1,7 @@
 import {
   memo,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -56,6 +57,7 @@ function SidebarFirstLineEditor({
   actions: SidebarRowActions;
 }) {
   const textRef = useRef<HTMLTextAreaElement>(null);
+  const hintId = useId();
   const [session, setSession] = useState(() => {
     const parts = splitFirstLine(item.body);
     return {
@@ -98,7 +100,7 @@ function SidebarFirstLineEditor({
     field.style.height = field.scrollHeight + 2 + "px";
   }, [session.line]);
 
-  const hasMoreLines = session.rest.length > 0;
+  const hasMoreLines = session.rest.trim().length > 0;
   const maxFirstLine = Math.max(
     0,
     MAX_ITEM_BODY_LENGTH - session.prefix.length - session.rest.length,
@@ -113,6 +115,7 @@ function SidebarFirstLineEditor({
         maxLength={maxFirstLine}
         placeholder={fresh ? "Type to save…" : name}
         aria-label={"Sidebar text for " + name}
+        aria-describedby={hasMoreLines ? hintId : undefined}
         title={
           hasMoreLines
             ? "Editing first line only (body below is preserved) · Enter to finish"
@@ -149,9 +152,8 @@ function SidebarFirstLineEditor({
           }
           if (e.key === "Enter") {
             e.preventDefault();
-            if (disabled) return;
             if (e.ctrlKey || e.metaKey) {
-              if (!fresh) {
+              if (!disabled && !fresh) {
                 actions.addFromInline(
                   e.shiftKey || isBranchRoot ? item.id : item.parentId,
                 );
@@ -169,10 +171,7 @@ function SidebarFirstLineEditor({
         }}
       />
       {hasMoreLines && (
-        <small
-          className="sidebar-edit-hint"
-          aria-label="Editing first line only"
-        >
+        <small id={hintId} className="sidebar-edit-hint">
           1st line · Enter to finish
         </small>
       )}

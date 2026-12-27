@@ -395,9 +395,16 @@ test("T18 · sidebar 2-click first-line edit, shortcuts, branch focus, resize an
   const childEdit = sidebarRow(p, child).locator("textarea.sidebar-edit");
   await childEdit.waitFor();
   assert.equal(await childEdit.inputValue(), "Checklist");
-  await sidebarRow(p, child)
-    .getByLabel("Editing first line only", { exact: true })
-    .waitFor();
+  const hintId = await childEdit.getAttribute("aria-describedby");
+  assert(hintId, "Expected multi-line sidebar editor to wire aria-describedby");
+  assert.equal(
+    await sidebarRow(p, child).locator(".sidebar-edit-hint").getAttribute("id"),
+    hintId,
+  );
+  assert.equal(
+    await sidebarRow(p, child).locator(".sidebar-edit-hint").textContent(),
+    "1st line · Enter to finish",
+  );
 
   // Select all + Backspace holds empty state locally without promoting paragraph 1 or saving blank.
   await childEdit.press("ControlOrMeta+a");
@@ -512,10 +519,17 @@ test("T18 · sidebar 2-click first-line edit, shortcuts, branch focus, resize an
   assert.equal(p.url(), url + "/i/" + child);
   assert.equal(await p.locator("aside textarea.sidebar-edit").count(), 0);
 
-  // Edit root via 2 clicks in sidebar.
+  // Edit root via 2 clicks in sidebar (single-line item should not show multi-line hint).
   await sidebarRow(p, root).locator("button.title").click();
   await sidebarRow(p, root).locator("button.title").click();
-  await sidebarRow(p, root).locator("textarea.sidebar-edit").fill("Project B");
+  const rootEdit = sidebarRow(p, root).locator("textarea.sidebar-edit");
+  await rootEdit.waitFor();
+  assert.equal(await rootEdit.getAttribute("aria-describedby"), null);
+  assert.equal(
+    await sidebarRow(p, root).locator(".sidebar-edit-hint").count(),
+    0,
+  );
+  await rootEdit.fill("Project B");
   gate.resolve();
   await status(p, "Synced");
   const original = await snapshot();
