@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Identity, Space } from "@cms/core/model";
 import { request, uuid, HttpError } from "./http";
@@ -10,7 +10,9 @@ import {
   pending,
   clearAccount,
   quarantine,
+  type SyncNotification,
 } from "./sync";
+import { toast, ToastViewport } from "./toast";
 import { Outline, type ViewMode } from "./outline";
 import { itemPath } from "./hierarchy";
 import { Transfers, resume } from "./transfers";
@@ -103,8 +105,19 @@ function Workspace({
   >(() => {});
   const [sync] = useState(
     () =>
-      new Sync(me.accountId, space, draw, (next, authReason) =>
-        authHandlerRef.current(next, authReason),
+      new Sync(
+        me.accountId,
+        space,
+        draw,
+        (next, authReason) => authHandlerRef.current(next, authReason),
+        (notification: SyncNotification) => {
+          if (notification.type === "dismiss") toast.dismiss(notification.id);
+          else
+            toast.show(notification.message, {
+              id: notification.id,
+              variant: notification.variant,
+            });
+        },
       ),
   );
   const finishAuthLoss = () => {
@@ -138,7 +151,7 @@ function Workspace({
     }
     reportAuthLoss(authReason ?? "session_lost");
   };
-  const [notice, setNotice] = useState("");
+  const [localDirty, setLocalDirty] = useState(false);
   const [transfer, setTransfer] = useState<Intent | undefined>(() =>
     resume(me.accountId),
   );
@@ -281,7 +294,50 @@ function Workspace({
       location.reload();
     }
   }
+  const syncNotice =
+    sync.handoffMessage || (!sync.unsupported ? sync.message : "");
+  useEffect(() => {
+    if (!syncNotice) {
+      toast.dismiss("sync-notice");
+      return;
+    }
+    toast.error(syncNotice, {
+      id: "sync-notice",
+      onDismiss: () => {
+        if (sync.handoffMessage === syncNotice) sync.handoffMessage = "";
+        if (sync.message === syncNotice) sync.message = "";
+        sync.draw();
+      },
+    });
+  }, [sync, syncNotice]);
+  useEffect(
+    () => () => {
+      toast.dismiss("branch-archived");
+      toast.dismiss("branch-restored");
+      toast.dismiss("content-required");
+      toast.dismiss("sync-notice");
+      toast.dismiss("workspace-create-error");
+    },
+    [],
+  );
   const busy = sync.meta.queue.length;
+  const hasUnsavedChanges =
+    !leaving &&
+    (busy > 0 ||
+      sync.hasEmptyDrafts ||
+      sync.saving > 0 ||
+      sync.failed ||
+      sync.protectedChange ||
+      localDirty);
+  useLayoutEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasUnsavedChanges]);
   const unverifiedEditor =
     sync.leader &&
     !sync.guest &&
@@ -305,13 +361,15 @@ function Workspace({
                 ? "Saving…"
                 : busy
                   ? "Saved on this device"
-                  : sync.busy || sync.switching
-                    ? "Syncing…"
-                    : unverifiedEditor && sync.online
-                      ? "Read only · verifying editor"
-                      : sync.online
-                        ? "Synced"
-                        : "Offline";
+                  : sync.hasEmptyDrafts
+                    ? "Content required"
+                    : sync.busy || sync.switching
+                      ? "Syncing…"
+                      : unverifiedEditor && sync.online
+                        ? "Read only · verifying editor"
+                        : sync.online
+                          ? "Synced"
+                          : "Offline";
   const showEditorLockBanner =
     !sync.unsupported &&
     !sync.denied &&
@@ -412,7 +470,9 @@ function Workspace({
               await request("/workspaces", me.accountId, { name, id });
               await go(id);
             } catch {
-              setNotice("Couldn’t create workspace. Try syncing.");
+              toast.error("Couldn’t create workspace. Try syncing.", {
+                id: "workspace-create-error",
+              });
             }
           }}
         >
@@ -440,6 +500,7 @@ function Workspace({
           sync.data &&
           !sync.failed &&
           !sync.saving &&
+          !sync.hasEmptyDrafts &&
           !sync.unsupported
             ? " · Available offline"
             : ""}
@@ -480,9 +541,9 @@ function Workspace({
           Sign out
         </button>
       </header>
-      {(notice || sync.handoffMessage || sync.message) && (
-        <p className="notice">
-          {notice || sync.handoffMessage || sync.message}
+      {sync.unsupported && sync.message && (
+        <p className="notice" role="alert">
+          {sync.message}
         </p>
       )}
       {showEditorLockBanner && (
@@ -523,7 +584,12 @@ function Workspace({
       {sync.denied ? (
         <p className="notice">Access removed. Drafts are locked.</p>
       ) : sync.data ? (
-        <Outline sync={sync} mode={mode} onChangeMode={switchMode} />
+        <Outline
+          sync={sync}
+          mode={mode}
+          onChangeMode={switchMode}
+          onDirtyChange={setLocalDirty}
+        />
       ) : (
         <main>
           {sync.online
@@ -742,8 +808,9 @@ function App() {
       </button>
     </div>
   );
+  let content: React.ReactNode;
   if (isDocsPath(location.pathname)) {
-    return (
+    content = (
       <>
         {updateNotice}
         <DocsBoundary>
@@ -753,10 +820,10 @@ function App() {
         </DocsBoundary>
       </>
     );
-  }
-  if (me === undefined) return <main>Opening Outline…</main>;
-  if (!me)
-    return (
+  } else if (me === undefined) {
+    content = <main>Opening Outline…</main>;
+  } else if (!me) {
+    content = (
       <>
         {updateNotice}
         {guest ? (
@@ -769,20 +836,29 @@ function App() {
         )}
       </>
     );
-  const space =
-    me.workspaces.find((s) => s.id === location.pathname.split("/")[2]) ??
-    me.workspaces[0];
-  if (!space) return <p>No accessible workspaces</p>;
+  } else {
+    const space =
+      me.workspaces.find((s) => s.id === location.pathname.split("/")[2]) ??
+      me.workspaces[0];
+    content = !space ? (
+      <p>No accessible workspaces</p>
+    ) : (
+      <>
+        {updateNotice}
+        <Workspace
+          key={me.accountId + space.id}
+          me={me}
+          space={space}
+          update={update}
+          offlineReady={ready}
+        />
+      </>
+    );
+  }
   return (
     <>
-      {updateNotice}
-      <Workspace
-        key={me.accountId + space.id}
-        me={me}
-        space={space}
-        update={update}
-        offlineReady={ready}
-      />
+      <ToastViewport />
+      {content}
     </>
   );
 }

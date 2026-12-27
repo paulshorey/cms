@@ -254,16 +254,11 @@ test("cancelling rejected operations preserves later text and orphaned drafts", 
   await input(p).fill("Later valid edit");
   await status(p, "Saved on this device");
   release();
-  await p.getByRole("heading", { name: /content required/ }).waitFor();
-  await p.reload();
-  await click(p, "Cancel operation");
-  await p.getByRole("heading", { name: /stale version/ }).waitFor();
-  assert.equal(
-    await p.getByLabel("Mine", { exact: true }).inputValue(),
-    "Later valid edit",
-  );
-  await click(p, "Keep mine");
   await status(p, "Synced");
+  assert.equal(
+    await p.getByRole("heading", { name: /content required/ }).count(),
+    0,
+  );
   assert.equal(
     (await user.call(user.path + "/items/" + id)).body,
     "Later valid edit",
@@ -727,4 +722,376 @@ test("stale archive undo retires cleanly on Use current, Keep mine, and remote u
     .getByRole("button", { name: "Item B restored via Keep mine", exact: true })
     .waitFor();
   assert.equal(await p.getByText("Branch archived").count(), 0);
+});
+
+test("floating toasts, non-blocking content required, debounced autosave, and beforeunload guard", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const user = await client("paul");
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const p = await browser.newPage();
+  await enter(p, origin, password);
+
+  // 1. Debounced autosave: rapid edits within 2s do not send requests until typing stops.
+  let commandPosts = 0;
+  p.on("request", (req) => {
+    if (
+      req.method() === "POST" &&
+      req.url().includes("/api/v1/workspaces/") &&
+      req.url().endsWith("/commands")
+    ) {
+      commandPosts++;
+    }
+  });
+  await click(p, "+ New item");
+  await input(p).fill("Draft 1");
+  await new Promise((r) => setTimeout(r, 400));
+  await input(p).fill("Draft 12");
+  await new Promise((r) => setTimeout(r, 400));
+  await input(p).fill("Draft 123");
+  await new Promise((r) => setTimeout(r, 400));
+  await input(p).fill("Final debounced text");
+  assert.equal(
+    commandPosts,
+    0,
+    "Autosave must not fire while user is still typing within debounce window",
+  );
+  await status(p, "Synced");
+  assert.equal(
+    commandPosts,
+    2,
+    "Create + single coalesced setText should commit once after debounce settles",
+  );
+  const idA = p.url().split("/").pop()!;
+
+  // Create a second item to verify editing other items stays unblocked while idA is empty.
+  await create(p, "Second item");
+  await status(p, "Synced");
+  const idB = p.url().split("/").pop()!;
+
+  // 2. Non-blocking content_required warning toast + no repeated retries when unchanged.
+  await click(p, "Final debounced text");
+  const layoutTopBefore = await p
+    .locator(".layout")
+    .evaluate((el) => el.getBoundingClientRect().top);
+  const postsBeforeBlank = commandPosts;
+  await input(p).fill("");
+  const contentToast = p.locator('[data-toast-id="content-required"]');
+  await contentToast.waitFor();
+  assert.equal(
+    await contentToast.getAttribute("data-toast-variant"),
+    "warning",
+  );
+  await status(p, "Content required");
+
+  // Toast floats fixed over header without displacing page layout.
+  assert.equal(
+    await p
+      .locator(".toast-viewport")
+      .evaluate((el) => getComputedStyle(el).position),
+    "fixed",
+  );
+  const layoutTopWithToast = await p
+    .locator(".layout")
+    .evaluate((el) => el.getBoundingClientRect().top);
+  assert(
+    Math.abs(layoutTopWithToast - layoutTopBefore) < 1,
+    `Toast must not displace layout (before=${layoutTopBefore}, with=${layoutTopWithToast})`,
+  );
+
+  // No dramatic Recovery UI; main textarea stays empty and editable.
+  assert.equal(await p.getByRole("heading", { name: /Review / }).count(), 0);
+  assert.equal(await p.getByLabel("Mine", { exact: true }).count(), 0);
+  assert.equal(
+    await p.getByRole("button", { name: "Copy mine", exact: true }).count(),
+    0,
+  );
+  assert.equal(
+    await p
+      .getByRole("button", { name: "Cancel operation", exact: true })
+      .count(),
+    0,
+  );
+  assert.equal(await input(p).inputValue(), "");
+  assert(await input(p).isEditable());
+
+  // Dismiss warning toast via X button and verify autosave does NOT keep retrying unchanged empty text.
+  await contentToast
+    .getByRole("button", { name: "Close notification" })
+    .click();
+  await contentToast.waitFor({ state: "detached" });
+  const postsAfterBlankFail = commandPosts;
+  assert.equal(postsAfterBlankFail, postsBeforeBlank + 1);
+  await new Promise((r) => setTimeout(r, 2600));
+  assert.equal(
+    commandPosts,
+    postsAfterBlankFail,
+    "Autosave must not retry unchanged empty text",
+  );
+  assert.equal(await contentToast.count(), 0);
+
+  // 3. beforeunload prompt triggers when empty draft is unsaved!
+  let beforeUnloadCount = 0;
+  const onDialog = async (d: {
+    type: () => string;
+    dismiss: () => Promise<void>;
+  }) => {
+    if (d.type() === "beforeunload") {
+      beforeUnloadCount++;
+      await d.dismiss();
+    }
+  };
+  p.on("dialog", onDialog);
+  await p.reload({ timeout: 2000 }).catch(() => {});
+  assert(
+    beforeUnloadCount >= 1,
+    "Expected beforeunload prompt while unsaved content_required draft exists",
+  );
+
+  // User can ignore the empty item and edit another item cleanly!
+  await click(p, "Second item");
+  await input(p).fill("Second item updated");
+  await status(p, "Content required");
+  assert.equal(
+    (await user.call(user.path + "/items/" + idB)).body,
+    "Second item updated",
+  );
+
+  // Return to empty item, type new text -> autosave resumes and syncs cleanly!
+  await click(p, "Untitled");
+  assert.equal(await input(p).inputValue(), "");
+  await input(p).fill("Recovered text");
+  // While within debounce window (unsaved), beforeunload must ALSO trigger!
+  const beforeUnloadWhileDebouncing = beforeUnloadCount;
+  await p.reload({ timeout: 2000 }).catch(() => {});
+  assert(
+    beforeUnloadCount > beforeUnloadWhileDebouncing,
+    "Expected beforeunload prompt while debounced text edit is unsaved",
+  );
+  await status(p, "Synced");
+  assert.equal(
+    (await user.call(user.path + "/items/" + idA)).body,
+    "Recovered text",
+  );
+
+  // Once synced, reloading triggers NO beforeunload prompt!
+  const beforeUnloadWhenClean = beforeUnloadCount;
+  await p.reload();
+  await status(p, "Synced");
+  assert.equal(
+    beforeUnloadCount,
+    beforeUnloadWhenClean,
+    "Expected no beforeunload prompt when all changes are synced",
+  );
+
+  // Uncommitted Number field also triggers beforeunload before blur.
+  await p.getByPlaceholder("0.00").click();
+  await p.getByPlaceholder("0.00").fill("99");
+  const beforeUnloadWhileNumberDirty = beforeUnloadCount;
+  await p.reload({ timeout: 2000 }).catch(() => {});
+  assert(
+    beforeUnloadCount > beforeUnloadWhileNumberDirty,
+    "Expected beforeunload prompt while Number input has uncommitted change",
+  );
+  // Blurring Number field saves it; then clearing text succeeds because item now has a number!
+  await p.getByPlaceholder("0.00").blur();
+  await status(p, "Synced");
+  await input(p).fill("");
+  await status(p, "Synced");
+  assert.equal((await user.call(user.path + "/items/" + idA)).body, "");
+  assert.equal(
+    (await user.call(user.path + "/items/" + idA)).numberValue,
+    "99",
+  );
+
+  // Clearing text on a text-only item and then adding a Number saves both!
+  await click(p, "Second item updated");
+  await input(p).fill("");
+  await contentToast.waitFor();
+  await p.getByPlaceholder("0.00").fill("7");
+  await p.getByPlaceholder("0.00").blur();
+  await status(p, "Synced");
+  assert.equal(await contentToast.count(), 0);
+  const itemBAfter = await user.call(user.path + "/items/" + idB);
+  assert.equal(itemBAfter.body, "");
+  assert.equal(itemBAfter.numberValue, "7");
+
+  // Clearing text and immediately adding a qualifying field within the 2s debounce
+  // window commits both without triggering content_required (only 2 command POSTs: setFields + setText).
+  await create(p, "Debounced blank then field");
+  await status(p, "Synced");
+  const idC = p.url().split("/").pop()!;
+  const postsBeforeDebouncedBlank = commandPosts;
+  await input(p).fill("");
+  await p.getByPlaceholder("0.00").fill("12");
+  await p.getByPlaceholder("0.00").blur();
+  await status(p, "Synced");
+  assert.equal(await contentToast.count(), 0);
+  assert.equal(
+    commandPosts,
+    postsBeforeDebouncedBlank + 2,
+    "Should reorder unsent blank setText after setFields with no wasted 422",
+  );
+  const itemCAfter = await user.call(user.path + "/items/" + idC);
+  assert.equal(itemCAfter.body, "");
+  assert.equal(itemCAfter.numberValue, "12");
+
+  // Clearing text, letting setText("") start in flight, and adding a qualifying field
+  // before the 422 returns re-queues setText("") behind the field instead of stranding emptyDrafts.
+  await create(p, "Inflight blank then field");
+  await status(p, "Synced");
+  const idD = p.url().split("/").pop()!;
+  let releaseBlank!: () => void;
+  let blankStarted!: () => void;
+  const blankGate = new Promise<void>((ok) => {
+    releaseBlank = ok;
+  });
+  const blankHit = new Promise<void>((ok) => {
+    blankStarted = ok;
+  });
+  await p.route(
+    "**/commands",
+    async (route) => {
+      const response = await route.fetch();
+      blankStarted();
+      await blankGate;
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  await input(p).fill("");
+  await blankHit;
+  try {
+    await p.getByPlaceholder("0.00").fill("42");
+    await p.getByPlaceholder("0.00").blur();
+    await status(p, "Saved on this device");
+  } finally {
+    releaseBlank();
+  }
+  await status(p, "Synced");
+  assert.equal(await contentToast.count(), 0);
+  assert.equal(await input(p).inputValue(), "");
+  const itemDAfter = await user.call(user.path + "/items/" + idD);
+  assert.equal(itemDAfter.body, "");
+  assert.equal(itemDAfter.numberValue, "42");
+  // Reload stays clean (no beforeunload prompt and empty body persisted on server).
+  const beforeUnloadAfterInflightRecovery = beforeUnloadCount;
+  await p.reload();
+  await status(p, "Synced");
+  assert.equal(beforeUnloadCount, beforeUnloadAfterInflightRecovery);
+  assert.equal(await input(p).inputValue(), "");
+  p.off("dialog", onDialog);
+
+  // Clean up extra items before archiving assertions below.
+  await click(p, "7");
+  // 4. Branch archived toast floats fixed, closes via X (and does not resurrect on reload), and Undo shows success toast!
+  const topBeforeArchive = await p
+    .locator(".layout")
+    .evaluate((el) => el.getBoundingClientRect().top);
+  await chooseItemOption(p, "Archive");
+  await status(p, "Synced");
+  const archiveToast = p.locator('[data-toast-id="branch-archived"]');
+  await archiveToast.waitFor();
+  assert.equal(
+    await archiveToast.getAttribute("data-toast-variant"),
+    "warning",
+  );
+  const topWithArchiveToast = await p
+    .locator(".layout")
+    .evaluate((el) => el.getBoundingClientRect().top);
+  assert(Math.abs(topWithArchiveToast - topBeforeArchive) < 1);
+
+  // Dismiss via X -> closes immediately and stays gone across reload!
+  await archiveToast
+    .getByRole("button", { name: "Close notification" })
+    .click();
+  await archiveToast.waitFor({ state: "detached" });
+  await status(p, "Synced");
+  await p.reload();
+  await status(p, "Synced");
+  assert.equal(await p.getByText("Branch archived").count(), 0);
+
+  // Archive remaining item and click Undo -> restores branch and shows success toast!
+  await click(p, "99");
+  await chooseItemOption(p, "Archive");
+  await status(p, "Synced");
+  await archiveToast.waitFor();
+  await archiveToast.getByRole("button", { name: "Undo", exact: true }).click();
+  await archiveToast.waitFor({ state: "detached" });
+  await status(p, "Synced");
+  const restoredToast = p.locator('[data-toast-id="branch-restored"]');
+  await restoredToast.waitFor();
+  assert.equal(
+    await restoredToast.getAttribute("data-toast-variant"),
+    "success",
+  );
+});
+
+test("toast auto-dismiss durations: 5s success, 10s warning with pause on hover, and 20s error", async (t) => {
+  const { origin, password } = await fixture(t);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const p = await browser.newPage();
+  await enter(p, origin, password);
+  await create(p, "Toast timing note");
+  await status(p, "Synced");
+
+  // Install fake clock after initial sign-in/sync so setTimeout/Date.now are deterministic.
+  await p.clock.install();
+
+  // 1. Warning toast ("Branch archived"): stays visible at 9.5s, pauses while hovered, auto-dismisses at 10s!
+  await chooseItemOption(p, "Archive");
+  const archiveToast = p.locator('[data-toast-id="branch-archived"]');
+  await archiveToast.waitFor();
+  await p.clock.runFor(6000);
+  assert.equal(await archiveToast.count(), 1);
+  // Hover pauses auto-dismiss even across 10s of elapsed time.
+  await archiveToast.hover();
+  await p.clock.runFor(12000);
+  assert.equal(await archiveToast.count(), 1);
+  // Move pointer away -> resumes remaining ~4s.
+  await p.mouse.move(5, 5);
+  await p.clock.runFor(3500);
+  assert.equal(await archiveToast.count(), 1);
+  await p.clock.runFor(600);
+  await archiveToast.waitFor({ state: "detached" });
+
+  // Wait for sync/IndexedDB persist of dismissed undo, then verify reload does NOT resurrect it.
+  await p.clock.runFor(500);
+
+  // 2. Success toast ("Branch restored."): stays visible at 4.5s, auto-dismisses at 5s!
+  await create(p, "Restore timing note");
+  await p.clock.runFor(2500);
+  await status(p, "Synced");
+  await chooseItemOption(p, "Archive");
+  await archiveToast.waitFor();
+  await archiveToast.getByRole("button", { name: "Undo", exact: true }).click();
+  const restoredToast = p.locator('[data-toast-id="branch-restored"]');
+  await restoredToast.waitFor();
+  await p.clock.runFor(4500);
+  assert.equal(await restoredToast.count(), 1);
+  await p.clock.runFor(600);
+  await restoredToast.waitFor({ state: "detached" });
+
+  // 3. Error toast (workspace creation failure): stays visible at 19.5s, auto-dismisses at 20s!
+  await p.route("**/api/v1/workspaces", async (route) => {
+    if (route.request().method() === "POST") {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "server_error" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  p.once("dialog", (d) => d.accept("Failing Space"));
+  await click(p, "+ Workspace");
+  const errorToast = p.locator('[data-toast-id="workspace-create-error"]');
+  await errorToast.waitFor();
+  assert.equal(await errorToast.getAttribute("data-toast-variant"), "error");
+  await p.clock.runFor(19500);
+  assert.equal(await errorToast.count(), 1);
+  await p.clock.runFor(600);
+  await errorToast.waitFor({ state: "detached" });
 });

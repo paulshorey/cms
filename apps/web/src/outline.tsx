@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { DotsThree } from "@phosphor-icons/react";
 import type { Item, Fields } from "@cms/core/model";
 import { defaultSort } from "@cms/core/order";
@@ -17,6 +23,7 @@ import { Sidebar } from "./sidebar";
 import { SortMenu, sortLabel, type MenuTarget } from "./sort-menu";
 import { captureFile } from "./guest-store";
 import type { Sync } from "./sync";
+import { toast } from "./toast";
 import { indexTree, apply } from "./tree";
 import { useSidebarWidth } from "./use-sidebar-width";
 
@@ -165,10 +172,12 @@ export function Outline({
   sync,
   mode,
   onChangeMode,
+  onDirtyChange,
 }: {
   sync: Sync;
   mode: ViewMode;
   onChangeMode: (next: ViewMode, selectedId?: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [id, select] = useState<string | undefined>(() =>
     currentItemFromLocation(mode),
@@ -223,6 +232,13 @@ export function Outline({
   const { visible, children, files, outgoing, incoming } = tree;
   const item = id ? visible.get(id) : undefined;
   const name = (i: Item) => title(tree, i);
+
+  const numberDirty =
+    number !== undefined && number !== (item?.numberValue ?? "");
+  useLayoutEffect(() => {
+    onDirtyChange?.(numberDirty);
+  }, [numberDirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   function isWithinBranch(itemId: string, rootId: string) {
     let cursor: string | null = itemId;
@@ -609,12 +625,52 @@ export function Outline({
     }
   }
 
-  const pendingArchive = sync.meta.queue.find(
-    (e) => e.command.op === "setArchived" && e.command.data.archived,
+  const undo = sync.activeUndo;
+  const unarchiving = sync.meta.queue.some(
+    (e) => e.command.op === "setArchived" && !e.command.data.archived,
   );
-  const undo = pendingArchive
-    ? { id: pendingArchive.command.itemId, version: "0" }
-    : sync.meta.undo;
+  const undoRef = useRef({ undo, go });
+  undoRef.current = { undo, go };
+  const shownUndoIdRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!undo) {
+      if (shownUndoIdRef.current !== undefined) {
+        shownUndoIdRef.current = undefined;
+        toast.dismiss("branch-archived");
+      }
+      return;
+    }
+    const action = {
+      label: "Undo",
+      disabled: !connected || unarchiving,
+      onClick: () => {
+        const latest = undoRef.current;
+        if (!latest.undo) return;
+        sync.enqueue(
+          {
+            op: "setArchived",
+            itemId: latest.undo.id,
+            data: { archived: false },
+          },
+          undefined,
+          latest.undo.version,
+        );
+        latest.go(latest.undo.id);
+      },
+    };
+    if (shownUndoIdRef.current !== undo.id) {
+      shownUndoIdRef.current = undo.id;
+      const targetId = undo.id;
+      toast.warning("Branch archived", {
+        id: "branch-archived",
+        action,
+        onDismiss: () => sync.dismissUndo(targetId),
+      });
+    } else {
+      toast.update("branch-archived", { action });
+    }
+  }, [sync, undo?.id, undo?.version, connected, unarchiving]);
+  useEffect(() => () => toast.dismiss("branch-archived"), []);
   const restoring = sync.meta.queue.some(
     (e) => e.command.itemId === id && e.command.op === "restoreText",
   );
@@ -642,34 +698,6 @@ export function Outline({
       )}
       {sync.meta.problem && sync.hasEditControl && (
         <Recovery key={sync.meta.queue[0].command.mutationId} sync={sync} />
-      )}
-      {undo && (
-        <div className="notice">
-          Branch archived{" "}
-          <button
-            disabled={
-              !connected ||
-              sync.meta.queue.some(
-                (e) =>
-                  e.command.op === "setArchived" && !e.command.data.archived,
-              )
-            }
-            onClick={() => {
-              sync.enqueue(
-                {
-                  op: "setArchived",
-                  itemId: undo.id,
-                  data: { archived: false },
-                },
-                undefined,
-                undo.version,
-              );
-              go(undo.id);
-            }}
-          >
-            Undo
-          </button>
-        </div>
       )}
       <div
         ref={layoutRef}
@@ -833,10 +861,6 @@ export function Outline({
                         (!sync.editable || restoring || (fresh && uploading))
                       }
                       onChange={(e) => editText(item, e.target.value)}
-                      onBlur={() => {
-                        if (sync.meta.queue.length && sync.online)
-                          void sync.sync();
-                      }}
                       onKeyDown={(e) => {
                         if (
                           !fresh &&

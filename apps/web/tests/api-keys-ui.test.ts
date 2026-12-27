@@ -7622,7 +7622,7 @@ test("confirmed authentication loss forgets offline user/last identity immediate
       await tab
         .locator("textarea")
         .fill("Paul draft preserved across undismissed tab close");
-      for (let i = 0; i < 100 && !heldQueuedDraft; i++) {
+      for (let i = 0; i < 300 && !heldQueuedDraft; i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
       assert.ok(heldQueuedDraft?.mutationId);
