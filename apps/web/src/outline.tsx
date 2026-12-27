@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { DotsThree } from "@phosphor-icons/react";
 import type { Item, Fields } from "@cms/core/model";
 import { defaultSort } from "@cms/core/order";
@@ -227,12 +233,12 @@ export function Outline({
   const item = id ? visible.get(id) : undefined;
   const name = (i: Item) => title(tree, i);
 
-  useEffect(() => {
-    onDirtyChange?.(
-      number !== undefined && number !== (item?.numberValue ?? ""),
-    );
-    return () => onDirtyChange?.(false);
-  }, [number, item?.numberValue, onDirtyChange]);
+  const numberDirty =
+    number !== undefined && number !== (item?.numberValue ?? "");
+  useLayoutEffect(() => {
+    onDirtyChange?.(numberDirty);
+  }, [numberDirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   function isWithinBranch(itemId: string, rootId: string) {
     let cursor: string | null = itemId;

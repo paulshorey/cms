@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Identity, Space } from "@cms/core/model";
 import { request, uuid, HttpError } from "./http";
@@ -329,7 +329,7 @@ function Workspace({
       sync.failed ||
       sync.protectedChange ||
       localDirty);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!hasUnsavedChanges) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();

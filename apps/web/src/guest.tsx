@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useState } from "react";
+import { useEffect, useLayoutEffect, useReducer, useState } from "react";
 import type { Identity } from "@cms/core/model";
 import { Auth, authModalTitle, type AuthMode } from "./auth";
 import { GuestSync, withGuestLock } from "./guest-sync";
@@ -69,13 +69,12 @@ export function Temporary({
       window.removeEventListener("focus", refresh);
     };
   }, [sync]);
+  const set = sync.saved;
+  const has = !!set?.data.items.length;
+  const warning = sync.failed || !!sync.invalid;
   const hasUnsavedChanges =
-    sync.failed ||
-    Boolean(sync.invalid) ||
-    sync.saving > 0 ||
-    sync.protectedChange ||
-    localDirty;
-  useEffect(() => {
+    warning || sync.saving > 0 || sync.protectedChange || localDirty;
+  useLayoutEffect(() => {
     if (!hasUnsavedChanges) return;
     const warn = (e: BeforeUnloadEvent) => {
       e.preventDefault();
@@ -84,7 +83,7 @@ export function Temporary({
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [hasUnsavedChanges]);
-  const guestNotice = !sync.unsupported ? sync.message : "";
+  const guestNotice = !sync.unsupported && !warning ? sync.message : "";
   useEffect(() => {
     if (!guestNotice) {
       toast.dismiss("guest-sync-notice");
@@ -108,9 +107,6 @@ export function Temporary({
     },
     [],
   );
-  const set = sync.saved;
-  const has = !!set?.data.items.length;
-  const warning = sync.failed || !!sync.invalid;
   async function backup(id?: string) {
     wait(true);
     try {
@@ -272,7 +268,7 @@ export function Temporary({
           </>
         )}
       </header>
-      {sync.unsupported && sync.message && (
+      {(sync.unsupported || warning) && sync.message && (
         <p className="notice" role="alert">
           {sync.message}
         </p>

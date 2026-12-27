@@ -885,6 +885,7 @@ test("floating toasts, non-blocking content required, debounced autosave, and be
   );
 
   // Uncommitted Number field also triggers beforeunload before blur.
+  await p.getByPlaceholder("0.00").click();
   await p.getByPlaceholder("0.00").fill("99");
   const beforeUnloadWhileNumberDirty = beforeUnloadCount;
   await p.reload({ timeout: 2000 }).catch(() => {});
