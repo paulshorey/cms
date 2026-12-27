@@ -9,6 +9,12 @@ import { join } from "node:path";
 import type { Snapshot } from "@cms/core/model";
 const click = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true }).first().click();
+async function chooseItemOption(p: Page, name: string) {
+  await p.locator("main button.item-options").click();
+  const menu = p.getByRole("dialog", { name: /^Options for / });
+  await menu.waitFor();
+  await menu.getByRole("button", { name, exact: true }).click();
+}
 const input = (p: Page) => p.getByLabel("Text", { exact: true });
 async function status(p: Page, text: string) {
   await p
@@ -26,7 +32,11 @@ async function enter(p: Page, origin: string, password: string) {
   await status(p, "Synced · Available offline");
 }
 async function create(p: Page, text: string, action = "+ New item") {
-  await click(p, action);
+  if (action === "+ Child" || action === "+ Sibling") {
+    await chooseItemOption(p, action);
+  } else {
+    await click(p, action);
+  }
   await input(p).fill(text);
 }
 test("T06,11,16 · offline standalone restart, tabs and lost upload response", async (t) => {
@@ -46,8 +56,11 @@ test("T06,11,16 · offline standalone restart, tabs and lost upload response", a
   await create(p, "Renew passport", "+ Child");
   const b = p.url().split("/").pop()!;
   await click(p, "Japan trip");
-  await click(p, "Link to");
-  await click(p, "Japan trip / Renew passport");
+  await chooseItemOption(p, "Link to…");
+  await p
+    .getByRole("dialog", { name: "Link to" })
+    .getByRole("button", { name: "Japan trip / Renew passport", exact: true })
+    .click();
   await input(p).fill("Japan trip 2027");
   await status(p, "Saved on this device");
   const url = p.url();
@@ -98,7 +111,7 @@ test("T06,11,16 · offline standalone restart, tabs and lost upload response", a
   const after = await user.call(user.path + "/items/" + a);
   assert.equal(after.attachments.length, 1);
   assert.equal(after.body, "Typed while uploading");
-  await click(p, "Archive");
+  await chooseItemOption(p, "Archive");
   await status(p, "Synced");
   await p.reload();
   await click(p, "Undo");
@@ -169,8 +182,11 @@ test("T07,08,13,15 · delayed writes, stale text, move followed by text, hidden 
   await status(p, "Synced");
   assert.equal(await input(p).inputValue(), "Late");
   await p.context().setOffline(true);
-  await click(p, "Move under");
-  await click(p, "Workspace root");
+  await chooseItemOption(p, "Move under…");
+  await p
+    .getByRole("dialog", { name: "Move under" })
+    .getByRole("button", { name: "Workspace root", exact: true })
+    .click();
   await input(p).fill("Moved draft");
   await status(p, "Saved on this device");
   await remote(id, "setText", { body: "Changed elsewhere" });
@@ -350,7 +366,9 @@ test("restore settles when another device archives it before read-back", async (
   const id = p.url().split("/").pop()!;
   await input(p).fill("Current text");
   await status(p, "Synced");
-  await click(p, "History");
+  await chooseItemOption(p, "History");
+  const historyDialog = p.getByRole("dialog", { name: "History" });
+  await historyDialog.waitFor();
   await p.route(
     "**/commands",
     async (route) => {
@@ -367,7 +385,9 @@ test("restore settles when another device archives it before read-back", async (
     },
     { times: 1 },
   );
-  await click(p, "Restore text v1");
+  await historyDialog
+    .getByRole("button", { name: "Restore text v1", exact: true })
+    .click();
   await p.getByRole("heading", { name: "Item unavailable" }).waitFor();
   await status(p, "Synced");
   assert.equal((await user.call(user.path + "/snapshot")).items.length, 0);
@@ -585,7 +605,7 @@ test("stale archive undo retires cleanly on Use current, Keep mine, and remote u
   const idA = p.url().split("/").pop()!;
   const wsUrl = new URL(`/workspaces/${user.w}`, origin).href;
 
-  await click(p, "Archive");
+  await chooseItemOption(p, "Archive");
   await status(p, "Synced");
   await p.getByText("Branch archived").waitFor();
 
@@ -642,7 +662,7 @@ test("stale archive undo retires cleanly on Use current, Keep mine, and remote u
   await status(p, "Synced");
   const idB = p.url().split("/").pop()!;
 
-  await click(p, "Archive");
+  await chooseItemOption(p, "Archive");
   await status(p, "Synced");
   await p.getByText("Branch archived").waitFor();
 
@@ -691,7 +711,7 @@ test("stale archive undo retires cleanly on Use current, Keep mine, and remote u
 
   // 3. Archive item B again, restore it from another client before clicking Undo, and verify Sync retires the stale Undo banner!
   await click(p, "Item B restored via Keep mine");
-  await click(p, "Archive");
+  await chooseItemOption(p, "Archive");
   await status(p, "Synced");
   await p.getByText("Branch archived").waitFor();
   await user.call(`${user.path}/commands`, {

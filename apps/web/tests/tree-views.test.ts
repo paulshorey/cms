@@ -591,27 +591,35 @@ test("T18 · sidebar 2-click first-line edit, shortcuts, branch focus, resize an
     (i) => i.body === "Sibling note",
   )!.id;
   await sidebarRow(p, siblingId).locator("button.item-options").click();
-  await p
-    .getByRole("dialog", { name: "Options for Sibling note" })
-    .getByRole("button", { name: "Move under…" })
-    .click();
-  const moveDialog = p.getByRole("dialog", { name: "Move under" });
-  await moveDialog.waitFor();
-  // Escape from a sub-panel returns to the main item options panel with focus kept inside the dialog.
-  await p.keyboard.press("Escape");
   const siblingMenu = p.getByRole("dialog", {
     name: "Options for Sibling note",
   });
+  await siblingMenu.waitFor();
+  // Escape from the Sort children sub-panel returns to the main item options panel with focus kept inside the dialog.
+  await siblingMenu.getByRole("button", { name: /^Sort children/ }).click();
+  await p.getByRole("dialog", { name: "Sort children" }).waitFor();
+  await p.keyboard.press("Escape");
   await siblingMenu.waitFor();
   assert(
     await siblingMenu.evaluate((el) => el.contains(document.activeElement)),
     "Expected focus to return inside item options dialog after backing out of sub-panel",
   );
+  // Move under… opens a popup modal; Escape dismisses it cleanly.
+  await siblingMenu.getByRole("button", { name: "Move under…" }).click();
+  const moveDialog = p.locator("dialog.transfer[open]", {
+    has: p.getByRole("heading", { name: "Move under", exact: true }),
+  });
+  await moveDialog.waitFor();
+  await p.keyboard.press("Escape");
+  await moveDialog.waitFor({ state: "detached" });
+  await sidebarRow(p, siblingId).locator("button.item-options").click();
+  await siblingMenu.waitFor();
   await siblingMenu.getByRole("button", { name: "Move under…" }).click();
   await moveDialog.waitFor();
   await moveDialog
     .getByRole("button", { name: "Project B", exact: true })
     .click();
+  await moveDialog.waitFor({ state: "detached" });
   await status(p, "Synced");
   assert.equal(
     (await snapshot()).items.find((i) => i.id === siblingId)?.parentId,
@@ -622,11 +630,14 @@ test("T18 · sidebar 2-click first-line edit, shortcuts, branch focus, resize an
     .getByRole("dialog", { name: "Options for Sibling note" })
     .getByRole("button", { name: "Link to…" })
     .click();
-  const linkDialog = p.getByRole("dialog", { name: "Link to" });
+  const linkDialog = p.locator("dialog.transfer[open]", {
+    has: p.getByRole("heading", { name: "Link to", exact: true }),
+  });
   await linkDialog.waitFor();
   await linkDialog
     .getByRole("button", { name: "Project B / Packing", exact: true })
     .click();
+  await linkDialog.waitFor({ state: "detached" });
   await status(p, "Synced");
   assert(
     (await snapshot()).links.some(
@@ -640,6 +651,197 @@ test("T18 · sidebar 2-click first-line edit, shortcuts, branch focus, resize an
     .click();
   await status(p, "Synced");
   assert(!(await snapshot()).items.some((i) => i.id === siblingId));
+});
+
+test("T18b · Item view unified … options menu, popup modals for Move under / Link to / History, draft Link to, and enlarged editor", async (t) => {
+  const { page: p, login, create, snapshot } = await setup(t);
+  const folder = await create("Notes");
+  const note = await create("Original body", folder);
+  const target = await create("Reference");
+
+  await login("/i/" + note);
+
+  const main = p.locator("main");
+  // Single … item-options button in <main>; legacy inline action buttons are removed.
+  assert.equal(await main.locator("button.item-options").count(), 1);
+  for (const removed of [
+    "+ Child",
+    "+ Sibling",
+    "Move under",
+    "Link to",
+    "History",
+    "Backup",
+    "Restore",
+    "Archive",
+    "+ Add child",
+    "Move children into new item…",
+  ]) {
+    assert.equal(
+      await main.getByRole("button", { name: removed, exact: true }).count(),
+      0,
+      `Legacy inline button "${removed}" should not appear in <main>`,
+    );
+  }
+
+  // Enlarged text editor gives a much taller writing canvas on desktop.
+  const editor = p.getByLabel("Text", { exact: true });
+  const desktopHeight = (await editor.boundingBox())!.height;
+  assert(
+    desktopHeight >= 380,
+    `Expected enlarged desktop textarea.body height >= 380px, got ${desktopHeight}`,
+  );
+
+  // Edit body so version history has v1 and v2.
+  await editor.fill("Updated body");
+  await status(p, "Synced");
+
+  const openMainMenu = async () => {
+    await main.locator("button.item-options").click();
+    const menu = p.getByRole("dialog", { name: /^Options for / });
+    await menu.waitFor();
+    return menu;
+  };
+
+  // History opens as a modal dialog from <main> … menu and restores v1 text.
+  let menu = await openMainMenu();
+  await menu.getByRole("button", { name: "History", exact: true }).click();
+  const historyDialog = p.locator("dialog.transfer[open]", {
+    has: p.getByRole("heading", { name: "History", exact: true }),
+  });
+  await historyDialog.waitFor();
+  await historyDialog.getByText("Original body").waitFor();
+  await historyDialog
+    .getByRole("button", { name: "Restore text v1", exact: true })
+    .click();
+  await historyDialog.waitFor({ state: "detached" });
+  await status(p, "Synced");
+  assert.equal(await editor.inputValue(), "Original body");
+
+  // History is also accessible from the sidebar … menu for another item.
+  await sidebarRow(p, target).locator("button.item-options").click();
+  await p
+    .getByRole("dialog", { name: "Options for Reference" })
+    .getByRole("button", { name: "History", exact: true })
+    .click();
+  await historyDialog.waitFor();
+  await historyDialog.getByText("Reference").waitFor();
+  await historyDialog
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
+  await historyDialog.waitFor({ state: "detached" });
+
+  // Move under opens as a modal with focused search input and moves item under Reference.
+  menu = await openMainMenu();
+  await menu.getByRole("button", { name: "Move under…", exact: true }).click();
+  const moveDialog = p.locator("dialog.transfer[open]", {
+    has: p.getByRole("heading", { name: "Move under", exact: true }),
+  });
+  await moveDialog.waitFor();
+  const moveSearch = moveDialog.getByLabel("Find an item");
+  assert(
+    await moveSearch.evaluate((el) => document.activeElement === el),
+    "Expected Move under search input to be focused",
+  );
+  await moveSearch.fill("Ref");
+  await moveDialog
+    .getByRole("button", { name: "Reference", exact: true })
+    .click();
+  await moveDialog.waitFor({ state: "detached" });
+  await status(p, "Synced");
+  assert.equal(
+    (await snapshot()).items.find((i) => i.id === note)?.parentId,
+    target,
+  );
+
+  // Link to opens as a modal and supports Create and link.
+  menu = await openMainMenu();
+  await menu.getByRole("button", { name: "Link to…", exact: true }).click();
+  const linkDialog = p.locator("dialog.transfer[open]", {
+    has: p.getByRole("heading", { name: "Link to", exact: true }),
+  });
+  await linkDialog.waitFor();
+  await linkDialog.getByLabel("Find an item").fill("Brand new target");
+  await linkDialog
+    .getByRole("button", { name: "Create and link “Brand new target”" })
+    .click();
+  await linkDialog.waitFor({ state: "detached" });
+  await status(p, "Synced");
+  const afterCreateLink = await snapshot();
+  const createdTarget = afterCreateLink.items.find(
+    (i) => i.body === "Brand new target",
+  );
+  assert(createdTarget, "Expected Create and link to create target item");
+  assert(
+    afterCreateLink.links.some(
+      (l) => l.sourceId === note && l.targetId === createdTarget.id,
+    ),
+  );
+
+  // Fresh blank draft in <main>: saved-only actions disabled, Link to… creates a link-only item.
+  await button(p, "+ New item").click();
+  menu = await openMainMenu();
+  assert.equal(await menu.getAttribute("aria-label"), "Options for New item");
+  for (const disabledAction of [
+    "+ Child",
+    "Move under…",
+    "Focus branch",
+    "History",
+    "Backup branch",
+    "Restore under item",
+    "Archive",
+  ]) {
+    assert(
+      await menu
+        .getByRole("button", { name: disabledAction, exact: true })
+        .isDisabled(),
+      `Expected "${disabledAction}" to be disabled on a blank draft`,
+    );
+  }
+  assert(
+    await menu
+      .getByRole("button", { name: "+ Sibling", exact: true })
+      .isEnabled(),
+  );
+  await menu.getByRole("button", { name: "Link to…", exact: true }).click();
+  await linkDialog.waitFor();
+  await linkDialog.getByRole("button", { name: "Notes", exact: true }).click();
+  await linkDialog.waitFor({ state: "detached" });
+  await status(p, "Synced");
+  const afterDraftLink = await snapshot();
+  const linkedDraft = afterDraftLink.items.find((i) => i.body === "");
+  assert(linkedDraft, "Expected Link to on blank draft to save link-only item");
+  assert(
+    afterDraftLink.links.some(
+      (l) => l.sourceId === linkedDraft.id && l.targetId === folder,
+    ),
+  );
+
+  // 390px mobile layout: enlarged editor and modals fit without horizontal overflow.
+  await p.setViewportSize({ width: 390, height: 844 });
+  await sidebarRow(p, note).locator("button.title").click();
+  const mobileHeight = (await editor.boundingBox())!.height;
+  assert(
+    mobileHeight >= 260,
+    `Expected mobile textarea.body height >= 260px, got ${mobileHeight}`,
+  );
+  for (const [actionLabel, heading] of [
+    ["Move under…", "Move under"],
+    ["Link to…", "Link to"],
+    ["History", "History"],
+  ] as const) {
+    menu = await openMainMenu();
+    await menu.getByRole("button", { name: actionLabel, exact: true }).click();
+    const modal = p.locator("dialog.transfer[open]", {
+      has: p.getByRole("heading", { name: heading, exact: true }),
+    });
+    await modal.waitFor();
+    assert(
+      await modal.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      `Expected ${heading} modal not to overflow horizontally at 390px`,
+    );
+    await modal.getByRole("button", { name: "Close", exact: true }).click();
+    await modal.waitFor({ state: "detached" });
+  }
 });
 
 test("T19 · resolving a stale parent preserves interleaved edits on children and siblings", async (t) => {

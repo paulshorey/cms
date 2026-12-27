@@ -1,14 +1,12 @@
 import { useContext, useEffect, useRef, useState } from "react";
 import {
-  ArrowLeft,
   ArrowSquareOut,
   CaretRight,
   SortAscending,
 } from "@phosphor-icons/react";
-import { wouldCycle, type Item } from "@cms/core/model";
+import type { Item } from "@cms/core/model";
 import { defaultSort } from "@cms/core/order";
 import { itemPath, title, type Tree } from "./hierarchy";
-import { uuid } from "./http";
 import { MenuPopup } from "./popup";
 import { SortPanel, sortLabel } from "./sort-menu";
 import type { Sync } from "./sync";
@@ -17,10 +15,10 @@ import { TransferContext } from "./transfer-actions";
 export type ItemMenuTarget = {
   id: string;
   anchor: HTMLButtonElement;
-  source: "sidebar" | "preview";
+  source: "sidebar" | "preview" | "main";
 };
 
-type SubPanel = "actions" | "move" | "link" | "sort";
+type SubPanel = "actions" | "sort";
 
 export function ItemMenu({
   target: { id, anchor, source },
@@ -34,8 +32,9 @@ export function ItemMenu({
   onClose,
   onAddChild,
   onAddSibling,
-  onMove,
-  onLink,
+  onOpenMove,
+  onOpenLink,
+  onOpenHistory,
   onWrapChildren,
   onFocusBranch,
   onOpenItem,
@@ -52,15 +51,15 @@ export function ItemMenu({
   onClose: () => void;
   onAddChild: (itemId: string) => void;
   onAddSibling: (item: Item) => void;
-  onMove: (itemId: string, parentId: string | null) => void;
-  onLink: (itemId: string, targetId: string) => void;
+  onOpenMove: (itemId: string) => void;
+  onOpenLink: (itemId: string) => void;
+  onOpenHistory: (itemId: string) => void;
   onWrapChildren: (itemId: string) => void;
   onFocusBranch: (itemId?: string) => void;
   onOpenItem: (itemId: string) => void;
   onArchive: (itemId: string) => void;
 }) {
   const [panel, setPanel] = useState<SubPanel>("actions");
-  const [term, setTerm] = useState("");
   const actionsRef = useRef<HTMLDivElement>(null);
   const previousPanelRef = useRef<SubPanel>("actions");
   const transfers = useContext(TransferContext);
@@ -76,24 +75,13 @@ export function ItemMenu({
   const item = tree.visible.get(id);
   if (!item || !anchor.isConnected) return null;
 
-  const itemName = title(tree, item);
+  const isDraft = item.id === draftId;
+  const itemName = isDraft ? "New item" : title(tree, item);
   const mode = tree.modes.get(item.id) ?? defaultSort;
   const childCount = (tree.children.get(item.id) ?? []).filter(
     (i) => i.id !== draftId,
   ).length;
   const isFocusedBranch = branchRoot === item.id;
-
-  function itemBreadcrumb(targetItem: Item) {
-    const parts = [title(tree, targetItem)];
-    let p = targetItem.parentId;
-    while (p) {
-      const parent = tree.visible.get(p);
-      if (!parent) break;
-      parts.unshift(title(tree, parent));
-      p = parent.parentId;
-    }
-    return parts.join(" / ");
-  }
 
   return (
     <MenuPopup
@@ -115,109 +103,6 @@ export function ItemMenu({
           onBack={() => setPanel("actions")}
           draftId={draftId}
         />
-      ) : panel === "move" || panel === "link" ? (
-        <div
-          className="item-menu-panel"
-          role="dialog"
-          aria-label={panel === "move" ? "Move under" : "Link to"}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              e.stopPropagation();
-              setPanel("actions");
-            }
-          }}
-        >
-          <div className="sort-heading">
-            <button
-              type="button"
-              className="menu-back"
-              onClick={() => setPanel("actions")}
-              aria-label="Back to item options"
-            >
-              <ArrowLeft size={14} aria-hidden />
-              Back
-            </button>
-            <strong>{panel === "move" ? "Move under" : "Link to"}</strong>
-            <small>{itemName}</small>
-          </div>
-          <input
-            className="menu-search"
-            autoFocus
-            type="search"
-            placeholder="Find an item…"
-            aria-label="Find an item"
-            value={term}
-            onChange={(e) => setTerm(e.target.value)}
-          />
-          <div className="menu-picker-list">
-            {panel === "move" ? (
-              <button
-                type="button"
-                className="menu-item"
-                disabled={!editing}
-                onClick={() => {
-                  onMove(item.id, null);
-                  onClose();
-                }}
-              >
-                Workspace root
-              </button>
-            ) : (
-              term.trim() && (
-                <button
-                  type="button"
-                  className="menu-item"
-                  disabled={!editing}
-                  onClick={() => {
-                    const targetId = uuid();
-                    if (
-                      sync.enqueue({
-                        op: "create",
-                        itemId: targetId,
-                        data: {
-                          body: term.trim(),
-                          parentId: item.parentId,
-                        },
-                      })
-                    ) {
-                      onLink(item.id, targetId);
-                    }
-                    onClose();
-                  }}
-                >
-                  Create and link “{term.trim()}”
-                </button>
-              )
-            )}
-            {Array.from(tree.visible.values())
-              .filter(
-                (candidate) =>
-                  candidate.id !== item.id &&
-                  candidate.id !== draftId &&
-                  (panel === "link"
-                    ? !tree.outgoing.get(item.id)?.includes(candidate.id)
-                    : !wouldCycle(tree.visible, item.id, candidate.id)) &&
-                  itemBreadcrumb(candidate)
-                    .toLowerCase()
-                    .includes(term.trim().toLowerCase()),
-              )
-              .map((candidate) => (
-                <button
-                  key={candidate.id}
-                  type="button"
-                  className="menu-item"
-                  disabled={!editing}
-                  onClick={() => {
-                    if (panel === "move") onMove(item.id, candidate.id);
-                    else onLink(item.id, candidate.id);
-                    onClose();
-                  }}
-                >
-                  {itemBreadcrumb(candidate)}
-                </button>
-              ))}
-          </div>
-        </div>
       ) : (
         <div
           ref={actionsRef}
@@ -232,7 +117,7 @@ export function ItemMenu({
             <button
               type="button"
               className="menu-item"
-              disabled={!editing}
+              disabled={!editing || isDraft}
               onClick={() => {
                 onClose();
                 onAddChild(item.id);
@@ -254,33 +139,31 @@ export function ItemMenu({
             <button
               type="button"
               className="menu-item"
-              disabled={!editing}
+              disabled={!editing || isDraft}
               onClick={() => {
-                setTerm("");
-                setPanel("move");
+                onClose();
+                onOpenMove(item.id);
               }}
             >
               <span>Move under…</span>
-              <CaretRight size={13} aria-hidden />
             </button>
             <button
               type="button"
               className="menu-item"
               disabled={!editing}
               onClick={() => {
-                setTerm("");
-                setPanel("link");
+                onClose();
+                onOpenLink(item.id);
               }}
             >
               <span>Link to…</span>
-              <CaretRight size={13} aria-hidden />
             </button>
           </div>
           <div className="menu-group">
             <button
               type="button"
               className="menu-item"
-              disabled={!editing}
+              disabled={!editing || isDraft}
               onClick={() => setPanel("sort")}
             >
               <span className="menu-item-label">
@@ -295,11 +178,13 @@ export function ItemMenu({
             <button
               type="button"
               className="menu-item"
-              disabled={!editing || childCount === 0}
+              disabled={!editing || isDraft || childCount === 0}
               title={
-                childCount === 0
-                  ? "Add children to this item first"
-                  : "Create a new child item and move all children inside it"
+                isDraft
+                  ? "Save this item first"
+                  : childCount === 0
+                    ? "Add children to this item first"
+                    : "Create a new child item and move all children inside it"
               }
               onClick={() => {
                 onClose();
@@ -316,6 +201,7 @@ export function ItemMenu({
             <button
               type="button"
               className="menu-item"
+              disabled={isDraft}
               onClick={() => {
                 onClose();
                 onFocusBranch(isFocusedBranch ? undefined : item.id);
@@ -349,11 +235,32 @@ export function ItemMenu({
             </div>
           )}
           <div className="menu-group">
+            {!sync.guest && (
+              <button
+                type="button"
+                className="menu-item"
+                disabled={!connected || isDraft || item.version === "0"}
+                title={
+                  isDraft || item.version === "0"
+                    ? "Save this item before viewing history"
+                    : !connected
+                      ? "Connect to view history"
+                      : undefined
+                }
+                onClick={() => {
+                  onClose();
+                  onOpenHistory(item.id);
+                }}
+              >
+                <span>History</span>
+              </button>
+            )}
             {transfers && (
               <>
                 <button
                   type="button"
                   className="menu-item"
+                  disabled={isDraft}
                   onClick={() => {
                     onClose();
                     transfers.open({
@@ -369,11 +276,13 @@ export function ItemMenu({
                   <button
                     type="button"
                     className="menu-item"
-                    disabled={!transfers.canRestore}
+                    disabled={!transfers.canRestore || isDraft}
                     title={
-                      transfers.canRestore
-                        ? "Restore under this item"
-                        : "Requires edit access"
+                      isDraft
+                        ? "Save this item first"
+                        : transfers.canRestore
+                          ? "Restore under this item"
+                          : "Requires edit access"
                     }
                     onClick={() => {
                       onClose();
@@ -392,7 +301,7 @@ export function ItemMenu({
             <button
               type="button"
               className="menu-item menu-danger"
-              disabled={!connected || restoring}
+              disabled={!connected || restoring || isDraft}
               onClick={() => {
                 onClose();
                 onArchive(item.id);

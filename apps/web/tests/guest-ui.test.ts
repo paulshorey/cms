@@ -8,6 +8,12 @@ import type { Snapshot } from "@cms/core/model";
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
 const click = (p: Page, name: string) => button(p, name).click();
+async function chooseItemOption(p: Page, name: string) {
+  await p.locator("main button.item-options").click();
+  const menu = p.getByRole("dialog", { name: /^Options for / });
+  await menu.waitFor();
+  await menu.getByRole("button", { name, exact: true }).click();
+}
 const text = (p: Page) => p.getByLabel("Text", { exact: true });
 const banner = (p: Page) => p.getByRole("region", { name: "Temporary edits" });
 const count = (p: Page, s: string) =>
@@ -108,14 +114,14 @@ test("temporary tree, offline ZIP, rejected login and confirmed nested merge wit
   await count(p, "1 item, 0 files");
   await p.getByLabel("Number", { exact: true }).fill("0.00");
   await text(p).focus();
-  await click(p, "+ Child");
+  await chooseItemOption(p, "+ Child");
   await attach();
   await count(p, "2 items, 1 file");
-  await click(p, "+ Child");
+  await chooseItemOption(p, "+ Child");
   await text(p).fill("Flight");
-  await click(p, "Link to");
+  await chooseItemOption(p, "Link to…");
   await p
-    .locator(".picker")
+    .getByRole("dialog", { name: "Link to" })
     .getByRole("button", { name: "Trip", exact: true })
     .click();
   await click(p, "+ New item");
@@ -219,7 +225,7 @@ test("first visits share a writer, stale discard checks, failed saves block cros
     .waitFor({ state: "detached" });
   await button(reader, "Discard anonymous content").waitFor();
   await click(reader, "Discard anonymous content");
-  await click(writer, "+ Child");
+  await chooseItemOption(writer, "+ Child");
   await text(writer).fill("Second");
   await button(reader, "Review updated counts").waitFor();
   await click(reader, "Cancel");
@@ -270,7 +276,7 @@ test("bound sets stay separate after sign-out, review before discard and merge m
   await p.getByLabel("Password").waitFor();
   await p.getByText("Write without signing in").click();
   await text(p).fill("Second");
-  await click(p, "+ Child");
+  await chooseItemOption(p, "+ Child");
   await text(p).fill("Child");
   await count(p, "2 items, 0 files");
   await login();
@@ -348,7 +354,7 @@ test("invalid file-only parent can be repaired, changed audience needs new conse
   await text(p).waitFor();
   await attach("broken.png", "not an image");
   await count(p, "1 item, 1 file");
-  await click(p, "+ Child");
+  await chooseItemOption(p, "+ Child");
   await text(p).fill("Line item");
   await login();
   await load(p);
@@ -675,13 +681,13 @@ test("six items and two files, image preview, branch ZIP and root order", async 
   });
   await click(p, "Upload");
   await count(p, "1 item, 1 file");
-  await click(p, "+ Child");
+  await chooseItemOption(p, "+ Child");
   await text(p).fill("Invoice");
   await attach();
   await count(p, "2 items, 2 files");
   const [zip] = await Promise.all([
     p.waitForEvent("download"),
-    click(p, "Backup"),
+    chooseItemOption(p, "Backup branch"),
   ]);
   const archive = await readArchive(
     await zip.path(),

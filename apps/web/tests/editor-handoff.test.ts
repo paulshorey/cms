@@ -25,7 +25,14 @@ async function signIn(
 }
 
 async function createItem(p: Page, body: string, action = "+ New item") {
-  await click(p, action);
+  if (action === "+ Child" || action === "+ Sibling") {
+    await p.locator("main button.item-options").click();
+    const menu = p.getByRole("dialog", { name: /^Options for / });
+    await menu.waitFor();
+    await menu.getByRole("button", { name: action, exact: true }).click();
+  } else {
+    await click(p, action);
+  }
   await input(p).fill(body);
 }
 

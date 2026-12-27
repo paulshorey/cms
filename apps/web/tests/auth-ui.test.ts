@@ -18,6 +18,12 @@ const sampleSmsConfig: SmsConfig = {
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
 const click = (p: Page, name: string) => button(p, name).click();
+async function chooseItemOption(p: Page, name: string) {
+  await p.locator("main button.item-options").click();
+  const menu = p.getByRole("dialog", { name: /^Options for / });
+  await menu.waitFor();
+  await menu.getByRole("button", { name, exact: true }).click();
+}
 const text = (p: Page) => p.getByLabel("Text", { exact: true });
 const banner = (p: Page) => p.getByRole("region", { name: "Temporary edits" });
 const count = (p: Page, s: string) =>
@@ -146,14 +152,14 @@ test("create account from Temporary automatically creates Personal workspace and
   await count(p, "1 item, 0 files");
   await p.getByLabel("Number", { exact: true }).fill("0.00");
   await text(p).focus();
-  await click(p, "+ Child");
+  await chooseItemOption(p, "+ Child");
   await attach(p, "notes.txt", "Itinerary");
   await count(p, "2 items, 1 file");
-  await click(p, "+ Child");
+  await chooseItemOption(p, "+ Child");
   await text(p).fill("Flight");
-  await click(p, "Link to");
+  await chooseItemOption(p, "Link to…");
   await p
-    .locator(".picker")
+    .getByRole("dialog", { name: "Link to" })
     .getByRole("button", { name: "Trip", exact: true })
     .click();
   await click(p, "+ New item");
@@ -219,7 +225,7 @@ test("create account auto-merge falls back to banner for invalid file repair and
   await text(p).waitFor();
   await attach(p, "broken.png", "not-a-png");
   await count(p, "1 item, 1 file");
-  await click(p, "+ Child");
+  await chooseItemOption(p, "+ Child");
   await text(p).fill("Line item");
   await count(p, "2 items, 1 file");
 

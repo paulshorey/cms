@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowLeft, ArrowUp, Check } from "@phosphor-icons/react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { defaultSort, descending, type SortMode } from "@cms/core/order";
 import type { Sync } from "./sync";
 import { title, treeRows, type Tree } from "./hierarchy";
@@ -47,6 +47,14 @@ export function SortPanel({
   const [selected, set] = useState(original);
   const [reset, replace] = useState(false);
   const [error, warn] = useState("");
+  const panelRef = useRef<HTMLDivElement>(null);
+  const hasBack = Boolean(onBack);
+  useEffect(() => {
+    if (!hasBack) return;
+    panelRef.current
+      ?.querySelector<HTMLElement>("button:not(:disabled)")
+      ?.focus();
+  }, [hasBack]);
   if (id && !item) return null;
   const inherited = tree.modes.get(item?.parentId ?? null) ?? defaultSort;
   const value = selected ?? inherited;
@@ -83,6 +91,7 @@ export function SortPanel({
   }
   return (
     <div
+      ref={panelRef}
       className="sort-panel"
       role="dialog"
       aria-label={item ? "Sort children" : "Sort workspace"}
