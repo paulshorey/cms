@@ -428,6 +428,92 @@ test("editor-lease HTTP API: session-only, claim/block/force/release, X-Editor-I
     { editorId: randomUUID(), force: true },
     403,
   );
+
+  // Re-claiming the same active editorId under a new session (e.g. after natural
+  // session expiry + re-sign-in) preserves epoch while rebinding session_hash so
+  // revoke-others keeps this lease alive and logout releases it cleanly.
+  const editorRebind = randomUUID();
+  const rawRebind1 = await loginRaw("paul");
+  const claimedRebind1 = await callWithEditor(
+    rawRebind1.cookie,
+    rawRebind1.accountId,
+    `/workspaces/${w}/editor-lease`,
+    { editorId: editorRebind, force: true },
+  );
+  assert.equal(claimedRebind1.status, 200);
+  assert.equal(claimedRebind1.body.owner, true);
+  assert.equal(claimedRebind1.body.epoch, "6");
+
+  const rawRebind2 = await loginRaw("paul");
+  const reclaimedSameEditor = await callWithEditor(
+    rawRebind2.cookie,
+    rawRebind2.accountId,
+    `/workspaces/${w}/editor-lease`,
+    { editorId: editorRebind, force: false },
+  );
+  assert.equal(reclaimedSameEditor.status, 200);
+  assert.equal(reclaimedSameEditor.body.owner, true);
+  assert.equal(reclaimedSameEditor.body.epoch, "6");
+
+  // Revoking other sessions from rawRebind2 must NOT release the rebound lease
+  // (and rotates rawRebind2's session cookie + rebinds its lease session_hash).
+  const revokeOthersRaw = await fetch(
+    origin + "/api/v1/sessions/revoke-others",
+    {
+      method: "POST",
+      headers: {
+        Cookie: rawRebind2.cookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": rawRebind2.accountId,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({}),
+    },
+  );
+  assert.equal(revokeOthersRaw.status, 200);
+  const rotatedCookie =
+    revokeOthersRaw.headers.getSetCookie()[0]?.split(";")[0] ??
+    rawRebind2.cookie;
+  const stillHeldRes = await fetch(
+    `${origin}/api/v1/workspaces/${w}/editor-lease?editorId=${editorRebind}`,
+    {
+      headers: {
+        Cookie: rotatedCookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": rawRebind2.accountId,
+      },
+    },
+  );
+  assert.equal(stillHeldRes.status, 200);
+  const stillHeldAfterRevokeOthers =
+    (await stillHeldRes.json()) as EditorLeaseStatus;
+  assert.equal(stillHeldAfterRevokeOthers.active, true);
+  assert.equal(stillHeldAfterRevokeOthers.owner, true);
+
+  // Logging out the rotated session MUST release the rebound lease.
+  const logoutRebind2 = await callWithEditor(
+    rotatedCookie,
+    rawRebind2.accountId,
+    "/logout",
+    {},
+  );
+  assert.equal(logoutRebind2.status, 200);
+  const freshCheck = await loginRaw("paul");
+  const releasedRes = await fetch(
+    `${origin}/api/v1/workspaces/${w}/editor-lease?editorId=${editorRebind}`,
+    {
+      headers: {
+        Cookie: freshCheck.cookie,
+        "X-CMS": "1",
+        "X-Expected-Account-Id": freshCheck.accountId,
+      },
+    },
+  );
+  assert.equal(releasedRes.status, 200);
+  const releasedAfterRebindLogout =
+    (await releasedRes.json()) as EditorLeaseStatus;
+  assert.equal(releasedAfterRebindLogout.active, false);
+  assert.equal(releasedAfterRebindLogout.owner, false);
 });
 
 test("same-browser multi-tab switching (2 tabs, 3 tabs, offline draft transfer, and reload continuity)", async (t) => {
@@ -716,7 +802,10 @@ test("offline inline editing stays open during slow /me probes, transient 500/42
   // Reload while offline so the tab starts unverified and transitions to explicit offline edit mode.
   await offlineCtx.setOffline(true);
   await page.reload();
-  await status(page, "Offline");
+  await page
+    .getByRole("status")
+    .filter({ hasText: /^Offline/ })
+    .waitFor();
 
   // Intercept /me with a slow hanging probe that aborts after 1s to prove sync.busy never closes inline editors.
   let probeStarted = 0;
@@ -814,7 +903,8 @@ test("offline inline editing stays open during slow /me probes, transient 500/42
     0,
   );
 
-  // 3. Transient 500 on POST /editor-lease on reload never shows "Synced" and displays read-only Retry feedback.
+  // 3. Transient 500 on POST /editor-lease on reload never shows "Synced", displays read-only Retry feedback,
+  // and clears the stale verification notice when transitioning to offline OR recovering as other_device / active.
   let failLease500 = true;
   await page.route("**/api/v1/workspaces/*/editor-lease", async (route) => {
     if (failLease500 && route.request().method() === "POST") {
@@ -829,17 +919,78 @@ test("offline inline editing stays open during slow /me probes, transient 500/42
   });
   await page.reload();
   await status(page, "Read only · couldn’t verify editor");
+  await page
+    .getByText(/Couldn’t verify editing control right now\. Retrying…/)
+    .waitFor();
   assert(await input(page).isDisabled());
   await button(page, "Retry").waitFor();
   assert.equal(
     await page.getByRole("status").filter({ hasText: "Synced" }).count(),
     0,
   );
+
+  // Going offline from a failed 500 verification clears the stale notice and enters editable offline mode.
+  await offlineCtx.setOffline(true);
+  await click(page, "Retry");
+  await page
+    .getByRole("status")
+    .filter({ hasText: /^Offline/ })
+    .waitFor();
+  assert(await input(page).isEditable());
+  assert.equal(
+    await page.getByText(/Couldn’t verify editing control/).count(),
+    0,
+  );
+
+  // Reloading online under 500 again, then recovering while another device holds the lease clears the notice.
+  await offlineCtx.setOffline(false);
+  await page.reload();
+  await status(page, "Read only · couldn’t verify editor");
+  await page
+    .getByText(/Couldn’t verify editing control right now\. Retrying…/)
+    .waitFor();
+  const remoteOwnerId = randomUUID();
+  await paul.call(paul.path + "/editor-lease", {
+    editorId: remoteOwnerId,
+    force: true,
+  });
   failLease500 = false;
   await click(page, "Retry");
+  await status(page, "Read only · another device");
+  assert.equal(
+    await page.getByText(/Couldn’t verify editing control/).count(),
+    0,
+  );
+  await click(page, "Switch editing to this tab");
   await status(page, "Synced");
   assert(await input(page).isEditable());
   await page.unroute("**/api/v1/workspaces/*/editor-lease");
+
+  // 4. Non-leader second tab experiencing transient 500 on /me never shows misleading editor-verification notices.
+  const secondLocalTab = await offlineCtx.newPage();
+  await secondLocalTab.goto(page.url());
+  await status(secondLocalTab, "Read only · another tab");
+  let failSecondTabMe = true;
+  await secondLocalTab.route("**/api/v1/me", async (route) => {
+    if (failSecondTabMe) {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "server_error" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await click(secondLocalTab, "Sync");
+  await status(secondLocalTab, "Read only · another tab");
+  assert.equal(
+    await secondLocalTab.getByText(/Couldn’t verify editing control/).count(),
+    0,
+  );
+  failSecondTabMe = false;
+  await secondLocalTab.unroute("**/api/v1/me");
+  await secondLocalTab.close();
 
   // 4. Separate device: 429 on Switch surfaces rate-limit feedback, and offline tab switch cannot bypass other_device.
   const otherCtx = await browser.newContext();

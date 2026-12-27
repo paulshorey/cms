@@ -10,6 +10,7 @@ import type { EditorLeaseStatus } from "./model.ts";
 
 type LeaseRow = {
   editorId: string;
+  sessionHash: string | null;
   epoch: string;
   claimedAt: string;
   releasedAt: string | null;
@@ -26,7 +27,7 @@ export async function getEditorLease(
     async (db) => {
       await access(db, actor, workspaceId, "viewer");
       const row = (
-        await db.query<LeaseRow>(
+        await db.query<Omit<LeaseRow, "sessionHash">>(
           `SELECT editor_id AS "editorId",
                   epoch::text AS epoch,
                   claimed_at AS "claimedAt",
@@ -79,6 +80,7 @@ export async function claimEditorLease(
     const existing = (
       await db.query<LeaseRow>(
         `SELECT editor_id AS "editorId",
+                session_hash AS "sessionHash",
                 epoch::text AS epoch,
                 claimed_at AS "claimedAt",
                 released_at AS "releasedAt"
@@ -90,6 +92,8 @@ export async function claimEditorLease(
     ).rows[0];
 
     if (!existing) {
+      // access(..., true) holds FOR NO KEY UPDATE on workspaces, serializing
+      // concurrent first-time claims for the same workspace without PK races.
       const inserted = (
         await db.query<{ epoch: string; claimedAt: string }>(
           `INSERT INTO workspace_editor_leases(
@@ -116,6 +120,20 @@ export async function claimEditorLease(
     }
 
     if (existing.releasedAt === null && existing.editorId === input.editorId) {
+      if (sessionHash !== null && existing.sessionHash !== sessionHash) {
+        await db.query(
+          `UPDATE workspace_editor_leases
+           SET session_hash = $3
+           WHERE workspace_id = $1 AND account_id = $2`,
+          [workspaceId, actor, sessionHash],
+        );
+        await finalizeLiveWriteCredential(
+          db,
+          actor,
+          workspaceId,
+          credentialGuard,
+        );
+      }
       return {
         workspaceId,
         active: true,
@@ -128,7 +146,6 @@ export async function claimEditorLease(
     const canClaim =
       Boolean(input.force) ||
       existing.releasedAt !== null ||
-      existing.editorId === input.editorId ||
       Boolean(
         input.previousEditorId && existing.editorId === input.previousEditorId,
       );

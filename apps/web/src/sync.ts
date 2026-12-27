@@ -1021,6 +1021,7 @@ export class Sync {
           : fallbackBlocked;
         this.leaseEpoch = status.epoch;
         this.leaseCheckError = undefined;
+        this.handoffMessage = "";
       }
       this.draw();
     };
@@ -1082,7 +1083,10 @@ export class Sync {
           this.leaseEpoch = status.epoch;
           await this.writeStoredEditor(this.editorId, status.epoch);
         }
+        return;
       }
+
+      this.leaseCheckError = undefined;
     } catch (err) {
       if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
       if (
@@ -1122,7 +1126,10 @@ export class Sync {
         this.leaseState = "unverified";
         this.leaseEpoch = "0";
       }
-      this.leaseCheckError = undefined;
+      if (this.leaseCheckError) {
+        this.leaseCheckError = undefined;
+        this.handoffMessage = "";
+      }
       if (!space || this.data?.role !== "viewer") {
         this.data = undefined;
         this.prepared = false;
@@ -1136,15 +1143,19 @@ export class Sync {
     this.identity(me);
     if (space) this.space = space;
     if (!space) {
-      this.leaseCheckError = undefined;
+      if (this.leaseCheckError) {
+        this.leaseCheckError = undefined;
+        this.handoffMessage = "";
+      }
       this.online = true;
       return false;
     }
     if (this.leader && !this.guest && space.role !== "viewer") {
       await this.reconcileServerLease(startHandoffEpoch);
       if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return false;
-    } else {
+    } else if (this.leaseCheckError) {
       this.leaseCheckError = undefined;
+      this.handoffMessage = "";
     }
     this.online = true;
     return true;
@@ -1567,24 +1578,28 @@ export class Sync {
           await this.save();
         } else this.message = e.code;
       } else {
+        const tracksLease =
+          this.leader && !this.guest && this.space.role !== "viewer";
         if (
           e instanceof HttpError &&
+          tracksLease &&
           (this.pendingForceClaim || this.leaseState === "unverified")
         ) {
           this.leaseCheckError = e;
         }
         if (
           !(e instanceof HttpError) &&
-          this.leader &&
-          !this.guest &&
+          tracksLease &&
           this.leaseState === "unverified" &&
           !this.pendingForceClaim
         ) {
           this.leaseState = "offline";
           this.leaseCheckError = undefined;
+          this.handoffMessage = "";
         }
         this.retry(e instanceof HttpError ? e.delay : 0);
         if (
+          tracksLease &&
           this.leaseCheckError &&
           this.leaseState === "unverified" &&
           !this.switching
