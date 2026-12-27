@@ -72,7 +72,8 @@ test("formatEnvValue round-trips special characters cleanly through Node --env-f
   const cases: Record<string, string> = {
     PLAIN: "files-dev-123",
     WITH_HASH: "abc#def$ghi\\jkl",
-    WITH_SINGLE: "p'w#1$2",
+    WITH_SINGLE: "p'w#1$2\\nliteral",
+    WITH_SINGLE_AND_BACKTICK: "p'w`1#2",
     WITH_BOTH: `mix'and"quote#ok`,
     URL_VAL:
       "postgresql://postgres:p#w@shinkansen.proxy.rlwy.net:32122/railway?sslmode=require",
@@ -106,13 +107,13 @@ test("mergeEnvContent updates Railway dev keys while preserving local settings a
     SECRET_ACCESS_KEY: "sk#456",
   };
 
-  // Existing stale .env with local DB, valid SESSION_SECRET, custom comment & PORT
+  // Existing stale .env with export prefix, local DB, valid SESSION_SECRET, custom comment & PORT
   const existing = [
     "# custom note",
-    "DATABASE_URL=postgresql:///cms_local?host=/tmp",
+    "export DATABASE_URL=postgresql:///cms_local?host=/tmp",
     "DATABASE_URL=postgresql://localhost/dup",
     "PORT=4390",
-    "SESSION_SECRET=" + "a".repeat(64),
+    "export SESSION_SECRET=" + "a".repeat(64),
     "TAILSCALE_DEV_HOST=mac.tailnet.ts.net",
   ].join("\n");
 
@@ -123,11 +124,14 @@ test("mergeEnvContent updates Railway dev keys while preserving local settings a
   assert.equal(updated.generatedSessionSecret, false);
   assert.match(updated.content, /^# custom note/m);
   assert.match(updated.content, /^PORT=4390$/m);
-  assert.match(updated.content, /^SESSION_SECRET=a{64}$/m);
+  assert.match(updated.content, /^export SESSION_SECRET=a{64}$/m);
   assert.match(updated.content, /^TAILSCALE_DEV_HOST=mac\.tailnet\.ts\.net$/m);
   assert.match(updated.content, /^BUCKET=files-dev$/m);
   assert.match(updated.content, /^SECRET_ACCESS_KEY='sk#456'$/m);
-  assert.equal(updated.content.match(/^DATABASE_URL=/gm)?.length, 1);
+  assert.equal(
+    updated.content.match(/^(?:export\s+)?DATABASE_URL=/gm)?.length,
+    1,
+  );
 
   // Fresh creation generates a local SESSION_SECRET and default PORT.
   const fresh = mergeEnvContent(null, updates, {

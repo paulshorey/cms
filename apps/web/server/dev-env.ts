@@ -162,10 +162,10 @@ export function formatEnvValue(value: string): string {
     return value;
   }
   if (!value.includes("'")) return `'${value}'`;
-  if (!value.includes('"')) return `"${value}"`;
   if (!value.includes("`")) return `\`${value}\``;
+  if (!value.includes('"') && !value.includes("\\n")) return `"${value}"`;
   throw new Error(
-    "Environment value contains single quote, double quote, and backtick and cannot be safely quoted for Node --env-file",
+    "Environment value cannot be safely quoted for Node --env-file",
   );
 }
 
@@ -189,7 +189,7 @@ export function mergeEnvContent(
       const trimmed = rawLine.trim();
       const match =
         trimmed && !trimmed.startsWith("#")
-          ? /^([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/.exec(trimmed)
+          ? /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/.exec(trimmed)
           : null;
       if (!match) {
         lines.push(rawLine);
@@ -489,9 +489,11 @@ async function syncCommand() {
   }
 
   let s3Status = "bucket reachable";
+  let s3Failed = false;
   try {
     await checkS3Access(synced);
   } catch {
+    s3Failed = true;
     s3Status = "bucket check failed (verify credentials/network)";
   }
 
@@ -503,6 +505,7 @@ async function syncCommand() {
   console.log(
     `  session: ${generatedSessionSecret ? "generated new local SESSION_SECRET" : "preserved existing SESSION_SECRET"}`,
   );
+  if (s3Failed) process.exitCode = 1;
 }
 
 type CheckResult = {
@@ -686,17 +689,20 @@ async function doctorCommand(args: string[]) {
     }
 
     // 5. pg_dump & pg_restore version parity
+    const minPgToolMajor = Math.max(localPgMajor ?? 16, 16);
     for (const tool of ["pg_dump", "pg_restore"] as const) {
       try {
         const { stdout } = await exec(tool, ["--version"]);
         const versionText = stdout.trim();
         const major = parsePgToolMajorVersion(versionText);
-        if (localPgMajor && major && major < localPgMajor) {
+        if (major !== null && major < minPgToolMajor) {
           record({
             level: "fail",
             label: tool,
-            detail: `${versionText} is older than local PostgreSQL ${localPgMajor}`,
-            fix: `Ensure PostgreSQL ${localPgMajor}'s bin directory precedes older versions on PATH`,
+            detail: localPgMajor
+              ? `${versionText} is older than local PostgreSQL ${localPgMajor}`
+              : `${versionText} is older than required PostgreSQL 16+`,
+            fix: `Ensure PostgreSQL ${minPgToolMajor}'s bin directory precedes older versions on PATH`,
           });
         } else {
           record({
