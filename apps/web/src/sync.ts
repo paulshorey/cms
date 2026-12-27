@@ -252,6 +252,9 @@ export class Sync {
   get leaseCheckFailed() {
     return Boolean(this.leaseCheckError);
   }
+  private currentLeaseCheckError(): HttpError | undefined {
+    return this.leaseCheckError;
+  }
   get hasEditControl() {
     return (
       this.leader &&
@@ -627,11 +630,10 @@ export class Sync {
       if (!this.leader) {
         const acquired = await this.acquireLocalLock(true);
         if (!acquired || this.stopped) return false;
-      } else {
-        this.pendingForceClaim = true;
       }
       while (this.cycle && !this.stopped) await this.cycle;
       if (this.stopped) return false;
+      if (this.leaseState !== "active") this.pendingForceClaim = true;
       await this.sync(true);
       if (this.stopped) return false;
       if (
@@ -642,10 +644,11 @@ export class Sync {
         this.leaseState !== "active"
       ) {
         this.pendingForceClaim = false;
-        if (this.leaseCheckError) {
+        const leaseError = this.currentLeaseCheckError();
+        if (leaseError) {
           this.handoffMessage =
-            this.leaseCheckError.status === 429
-              ? rateLimitMessage(this.leaseCheckError, "editor switch requests")
+            leaseError.status === 429
+              ? rateLimitMessage(leaseError, "editor switch requests")
               : "Couldn’t switch editing to this tab right now. Try again.";
           this.draw();
           return false;
