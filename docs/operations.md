@@ -39,7 +39,7 @@ A small, feature-owned reference data change can use stable IDs and idempotent S
   2. Run `pnpm railway:plan` and inspect the full diff.
   3. Apply approved changes with `railway config apply --file .railway/railway.ts`, then re-run `pnpm railway:plan`.
   4. Verify daily backup schedules directly on each volume (the CLI can report a schedule missing when the live API has one).
-- **CI vs. deploys:** GitHub Actions runs `pnpm verify` without infrastructure credentials. Source pushes reuse the applied Railway configuration. Verify Wait for CI on both deployment triggers separately. The CLI can omit `source.checkSuites` changes from a plan. The pre-deploy hook remains mandatory even when a push workflow is skipped.
+- **CI vs. deploys:** GitHub Actions runs `pnpm verify` without infrastructure credentials. Source pushes reuse the applied Railway configuration. Verify Wait for CI on both deployment triggers separately. Keep `type: "github"` in the source definition. SDK 3.26.0 drops `checkSuites` from shorthand sources and would clear the gate during a future apply. The pre-deploy hook remains mandatory even when a push workflow is skipped.
 - **Post-release checks:** Confirm the deployed source SHA, deployment status, `GET /api/health` (HTTP `200`, `"ok": true`, and `"commit"` matching the expected SHA—never use `/health`, which serves the SPA HTML shell), authenticated snapshot reads, and attachment upload/download.
 - **Rollbacks:** Roll back to a known-good app commit only when the schema stays compatible. For destructive changes, stop writes and use a tested restore or forward fix.
 

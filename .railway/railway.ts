@@ -31,7 +31,13 @@ export default defineRailway((ctx) => {
     region: "iad",
   });
   const web = service("apps/web", {
-    source: { repo: "paulshorey/cms", branch, checkSuites: true },
+    // The SDK drops checkSuites from shorthand sources without an explicit type.
+    source: {
+      type: "github",
+      repo: "paulshorey/cms",
+      branch,
+      checkSuites: true,
+    },
     env: {
       OWNER_PASSWORD: preserve(),
       SESSION_SECRET: preserve(),
