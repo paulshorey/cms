@@ -1,13 +1,22 @@
 import { z } from "zod";
 import { provision } from "@cms/core";
-import { install, hash, poolFor } from "./config.ts";
+import {
+  hash,
+  install,
+  poolFor,
+  validateDatabaseTargetForEnv,
+} from "./config.ts";
 import { storage } from "./files.ts";
-const pool = poolFor();
+
+const { databaseUrl, databaseTarget } = validateDatabaseTargetForEnv(
+  process.env,
+);
+const pool = poolFor(databaseUrl);
 try {
   const command = process.argv[2];
   if (command === "migrate") {
     await install(pool);
-    console.log("Database ready");
+    console.log(`Database ready (${databaseTarget})`);
   } else if (command === "cleanup") {
     const result = await storage().cleanup(pool);
     console.log(result);

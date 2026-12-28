@@ -12,7 +12,8 @@
         "PGPASSWORD",
         "PGPORT",
         "CI",
-        "CMS_TEST_ADMIN_URL"
+        "CMS_TEST_ADMIN_URL",
+        "CMS_MIGRATION_BASE"
       ]
     },
     "dev": { "cache": false, "persistent": true },

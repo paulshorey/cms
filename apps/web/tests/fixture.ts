@@ -1,3 +1,4 @@
+import { testAdminUrl } from "../server/test-database.ts";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,7 +7,7 @@ import { type TestContext } from "node:test";
 import { once } from "node:events";
 import assert from "node:assert/strict";
 import { migrate, provision } from "@cms/core";
-import { poolFor, hash } from "../server/config.ts";
+import { describeDatabaseTarget, poolFor, hash } from "../server/config.ts";
 import { storage } from "../server/files.ts";
 import { application } from "../server/app.ts";
 import type { SmsConfig } from "../server/sms.ts";
@@ -28,13 +29,20 @@ export async function fixture(
     };
   } = {},
 ) {
-  const adminURL = new URL(
-    process.env.CMS_TEST_ADMIN_URL ?? "postgresql://127.0.0.1/postgres",
-  );
-  assert(["localhost", "127.0.0.1", "[::1]"].includes(adminURL.hostname));
+  const adminURL = testAdminUrl();
   const admin = poolFor(adminURL.href),
     name = "cms_test_" + randomUUID().replaceAll("-", "");
-  await admin.query("CREATE DATABASE " + name);
+  try {
+    await admin.query("CREATE DATABASE " + name);
+  } catch (err) {
+    await admin.end().catch(() => {});
+    const target = describeDatabaseTarget(adminURL.href);
+    const code = (err as { code?: string })?.code;
+    throw new Error(
+      `Failed to connect to local test PostgreSQL (${target}${code ? `, ${code}` : ""}). Start PostgreSQL 16+ locally (e.g. brew services start postgresql@18) or set CMS_TEST_ADMIN_URL.`,
+      { cause: err },
+    );
+  }
   const url = new URL(adminURL);
   url.pathname = "/" + name;
   const db = poolFor(url.href);

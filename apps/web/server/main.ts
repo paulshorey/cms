@@ -1,18 +1,43 @@
 import { SchemaError, verifySchema } from "@cms/core";
 import { application } from "./app.ts";
-import { poolFor, serverConfig } from "./config.ts";
+import { ConfigError, poolFor, validateStartupConfig } from "./config.ts";
 import { storage } from "./files.ts";
-import { z } from "zod";
-const pool = poolFor();
+
+const env = process.env;
+let config: ReturnType<typeof validateStartupConfig>;
+try {
+  config = validateStartupConfig(env);
+} catch (err) {
+  console.error(
+    JSON.stringify({
+      event: "startup_failed",
+      reason: "config",
+      ...(err instanceof ConfigError && err.target
+        ? { target: err.target }
+        : {}),
+      message: err instanceof Error ? err.message : "Invalid configuration",
+    }),
+  );
+  process.exit(1);
+}
+
+const pool = poolFor(config.databaseUrl);
 try {
   await verifySchema(pool);
 } catch (err) {
   console.error(
     JSON.stringify(
       err instanceof SchemaError
-        ? { event: "startup_failed", reason: "schema", message: err.message }
+        ? {
+            event: "startup_failed",
+            reason: "schema",
+            target: config.databaseTarget,
+            message: err.message,
+          }
         : {
             event: "startup_failed",
+            reason: "database",
+            target: config.databaseTarget,
             kind: err instanceof Error ? err.name : "error",
             code: (err as { code?: string })?.code,
           },
@@ -21,38 +46,29 @@ try {
   await pool.end().catch(() => {});
   process.exit(1);
 }
-const env = process.env;
-const {
-  secure,
-  host,
-  port,
-  tailscaleHost,
-  trustProxyHops,
-  registration,
-  signupCode,
-} = serverConfig(env);
+
 const app = application({
   pool,
-  secret: env.SESSION_SECRET ?? "",
+  secret: config.sessionSecret,
   storage: storage(),
-  secure,
-  tailscaleHost,
-  trustProxyHops,
-  registration,
-  signupCode,
-  limit: z.coerce
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .parse(env.UPLOAD_LIMIT_BYTES),
+  secure: config.secure,
+  tailscaleHost: config.tailscaleHost,
+  trustProxyHops: config.trustProxyHops,
+  registration: config.registration,
+  signupCode: config.signupCode,
+  limit: config.limit,
 });
 let timer: NodeJS.Timeout | undefined;
 if (app.locals.transferWorker) {
   app.locals.transferWorker();
   timer = setInterval(app.locals.transferWorker, 30000).unref();
 }
-const server = app.listen(port, host, () => console.log("CMS ready"));
+const displayHost = config.host === "0.0.0.0" ? "localhost" : config.host;
+const server = app.listen(config.port, config.host, () =>
+  console.log(
+    `CMS ready on http://${displayHost}:${config.port} (db: ${config.databaseTarget}, storage: ${config.bucket ? `s3:${config.bucket}` : "local"})`,
+  ),
+);
 server.requestTimeout = 180000;
 let shuttingDown = false;
 function shutdown() {

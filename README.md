@@ -4,31 +4,22 @@ A personal and team CMS for notes, tasks, dates, amounts, cross-links, and files
 
 ## Local setup
 
-**Requirements:** Node 24, pnpm 10.28.1, a modern browser, and—for running `pnpm verify` integration tests locally—PostgreSQL 16+ (with matching `pg_dump`/`pg_restore` utilities; matching GitHub Actions' ephemeral Postgres container).
-
-Skip `.env` creation if already configured:
+Use Node 24 and pnpm 10.28.1. Run these commands from the repository root on a new machine or once when upgrading an older checkout.
 
 ```sh
+nvm use
 pnpm install --frozen-lockfile
-umask 077
-cp apps/web/.env.example apps/web/.env
-```
-
-Configure `apps/web/.env` with your Railway `dev` `DATABASE_URL`, Railway `dev` S3 bucket credentials, and separate random values for `SESSION_SECRET` (32+ chars) and `OWNER_PASSWORD` (16+ chars):
-
-- **Shared Railway `dev` database & storage (required):** Point `DATABASE_URL` at Railway `dev` PostgreSQL's TLS TCP proxy (`DATABASE_PUBLIC_URL` / `$DB_CMS_DEV`; `sslmode=require` on `*.proxy.rlwy.net` is normalized automatically for `pg` TLS compatibility), and set `BUCKET`, `ENDPOINT`, `REGION`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY` to Railway `dev`'s `files` bucket so attachments and background transfers stay in sync between localhost and Railway `dev`. Local development does not use a local app database or `.storage` fallback.
-- **Standalone dev server (`pnpm dev`):** Listens on `0.0.0.0:4380` by default. Set `HOST=127.0.0.1` to bind loopback only, or `TAILSCALE_DEV_HOST=<machine>.<tailnet>.ts.net` to allow same-origin HTTPS writes from that exact private Tailscale hostname (read at startup; restart if Tailscale connects later).
-- **Managed local dev (`local-dev`):** When running through `~/git/local-dev`, CMS runs on port **`5300`** (`http://127.0.0.1:5300` and its Tailscale HTTPS route). Run HTTP dev servers only on trusted machines.
-
-Start the app:
-
-```sh
+pnpm env:sync
 pnpm dev
 ```
 
-- `pnpm dev` builds the client shell and starts the server (`pnpm start`), checking `schema_migrations` before listening and exiting non-zero if required migrations are missing. It does **not** run `pnpm db:migrate` automatically so restarts and feature-branch previews cannot mutate the shared Railway `dev` schema unexpectedly—run `pnpm db:migrate` explicitly when applying pending migrations.
-- Open [http://localhost:4380](http://localhost:4380) (or `:5300` under `local-dev`) to type immediately in **Temporary**, or sign in with an account in the configured database (initial migration provisions `OWNER_USERNAME`, default `paul`, once when `OWNER_PASSWORD` is set; changing it later leaves the existing account unchanged).
-- Development serves the same offline service worker as production. Rebuild after frontend edits and click **Update now** (or close and reopen all tabs) to activate the waiting shell.
+**Everyday use** — Run `pnpm dev` and open [localhost:4380](http://localhost:4380). Sign in to the same account and workspace as [Railway dev](https://appsweb-dev-aa22e353.up.railway.app). Both hosts read and write **the same development database and attachments**. Sync saved changes and refresh when switching hosts. Guest data and offline drafts stay in their browser. Production has separate storage and credentials.
+
+- `pnpm env:sync` uses `RAILWAY_API_TOKEN` from your shell or `~/.secrets.sh` to obtain the dev PostgreSQL proxy and S3 settings. It pins their nonsecret routing details in `CMS_DEV_TARGET`, generates a local session secret if needed and preserves other settings in `apps/web/.env` (mode 0600). Re-run after credential rotation or a change of targets. The worktree setup helper honors `.worktreeinclude`. Plain Git worktrees need their own sync.
+- `pnpm env:check --dev` checks local configuration, schema and bucket connectivity. Use `pnpm env:check` for test prerequisites too. No local PostgreSQL server is needed for manual development.
+- `pnpm dev` builds the shell and checks the schema without migrating. If a branch needs a new column, use `pnpm db:verify` in isolation or merge a compatible migration first. See [the release workflow](docs/operations.md#schema-changes-and-releases).
+- The standalone server defaults to `0.0.0.0:4380`. Set `HOST=127.0.0.1` for loopback only. Managed local development uses port 5300 and its private Tailscale HTTPS route. Set `TAILSCALE_DEV_HOST` to the exact private hostname for same-origin writes. Restart after Tailscale connects.
+- The offline service worker also runs in development. Rebuild after frontend changes and choose **Update now** or reopen all tabs.
 
 ## Start without an account
 
@@ -79,14 +70,15 @@ Use **Backup & restore** in the header for a whole workspace, or **… → Backu
 - `apps/web` serves the React shell, `/docs`, and HTTP API from one Node/Express process.
 - `lib/core` owns schema validation, transactions, tree queries, ordering, portable codecs, history, and SQL migrations.
 
-Run the full verification suite locally (requires Chromium installed once and a local PostgreSQL admin connection via `CMS_TEST_ADMIN_URL`, default `postgresql://localhost/postgres`, matching GitHub Actions' ephemeral `postgres:18` service container):
+| Command          | What it checks                                                                                  |
+| ---------------- | ----------------------------------------------------------------------------------------------- |
+| `pnpm quick`     | Types, formatting, core tests and build. No database or browser required.                       |
+| `pnpm db:verify` | Disposable clean installation, populated upgrade, rollback on failure and structural contracts. |
+| `pnpm verify`    | Full checks including HTTP, database, backup/restore and Chromium tests.                        |
 
-```sh
-pnpm --filter @cms/web exec playwright install chromium
-pnpm verify
-```
+For full verification, install Chromium once with `pnpm --filter @cms/web exec playwright install chromium`. Put PostgreSQL 16+ tools on PATH (18 recommended, including matching `pg_dump` and `pg_restore`). Use a local test admin with database creation privileges. The default is `postgresql://127.0.0.1/postgres`. Override with a loopback-only `CMS_TEST_ADMIN_URL` without query parameters.
 
-Integration tests never touch the Railway `dev` database—they create and drop disposable local `cms_test_*` databases and temporary storage directories automatically.
+If no server is listening, the test commands start a private PostgreSQL cluster using `initdb` and `pg_ctl` and remove it on exit. To force this mode, unset `CMS_TEST_ADMIN_URL` and set `CMS_TEST_ISOLATED=1`. Tests create and drop disposable databases and use temporary file storage.
 
 ## Documentation
 

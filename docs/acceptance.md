@@ -2,6 +2,8 @@
 
 Local verification uses **Node 24**, **PostgreSQL 18**, and **Playwright Chromium** (tested on Apple M1 Max). HTTP tests run against disposable local databases, real session cookies or Bearer tokens, and temporary object storage. Browser tests run against the production build with isolated browser profiles.
 
+[Migration tests](../apps/web/tests/migrations.test.ts) replay the target migration history on disposable PostgreSQL, compare clean and upgraded schemas, preserve a synthetic workspace with archived content, files, links, history and receipts, and check transactional failure. Compatibility evidence covers the prior ledger and a representative query. It does not boot an older application binary. [Startup tests](../apps/web/tests/auth.test.ts) and [environment tests](../apps/web/tests/dev-env.test.ts) cover target pairing, loopback isolation, configuration preservation and missing or changed migrations.
+
 Run `pnpm verify` after installing Chromium (`pnpm --filter @cms/web exec playwright install chromium`).
 
 ---

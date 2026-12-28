@@ -1,3 +1,4 @@
+import { pgEnv } from "../server/test-database.ts";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -21,14 +22,6 @@ test("restore logical dump and private object copy into independent targets", as
   file.set("file", new Blob(["local drill"]), "drill.txt");
   await call(path + "/items/" + id + "/attachments", file);
   const dump = join(source.dir, "db.dump");
-  const pgEnv = (url: URL) => ({
-    ...process.env,
-    PGHOST: url.hostname,
-    PGPORT: url.port || "5432",
-    PGDATABASE: url.pathname.slice(1),
-    ...(url.username ? { PGUSER: decodeURIComponent(url.username) } : {}),
-    ...(url.password ? { PGPASSWORD: decodeURIComponent(url.password) } : {}),
-  });
   await exec(
     "pg_dump",
     ["--format=custom", "--exclude-table-data=public.session", "--file", dump],

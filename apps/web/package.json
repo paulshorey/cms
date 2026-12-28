@@ -9,6 +9,8 @@
     "check": "tsc",
     "admin": "node --env-file-if-exists=.env --import tsx server/admin.ts",
     "db:migrate": "pnpm admin migrate",
+    "env:sync": "bash --noprofile --norc -c 'if [[ -z \"$RAILWAY_API_TOKEN\" && -f \"$HOME/.secrets.sh\" ]]; then RAILWAY_API_TOKEN=$(source \"$HOME/.secrets.sh\" >/dev/null 2>&1 && printf %s \"$RAILWAY_API_TOKEN\") || exit 1; export RAILWAY_API_TOKEN; fi; exec node --import tsx server/dev-env.ts sync'",
+    "env:check": "node --env-file-if-exists=.env --import tsx server/dev-env.ts check",
     "test": "node --import tsx --test --test-concurrency=1 tests/*.test.ts"
   },
   "dependencies": {
