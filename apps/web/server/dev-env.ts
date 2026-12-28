@@ -3,155 +3,46 @@ import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   access as fsAccess,
-  chmod,
-  open,
+  writeFile,
   readFile,
   rename,
   stat,
   unlink,
 } from "node:fs/promises";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { parseEnv, promisify } from "node:util";
 import { SchemaError, verifySchema } from "@cms/core";
 import {
   describeDatabaseTarget,
-  isLocalDatabaseUrl,
-  isRailwayInternalDatabaseUrl,
+  CMS_RAILWAY_DEV_ENVIRONMENT_ID,
+  CMS_RAILWAY_PROJECT_ID,
+  devTarget,
+  S3_KEYS,
+  validateDevUrl,
   poolFor,
   validateStartupConfig,
 } from "./config.ts";
+import { testAdminUrl } from "./test-database.ts";
 
 const exec = promisify(execFile);
 
-export const CMS_RAILWAY_PROJECT_ID = "4aca05eb-4793-4607-b6d1-fbfa4b0087b4";
-export const CMS_RAILWAY_DEV_ENVIRONMENT_ID =
-  "e48e3940-d2e1-4d5a-9b4e-5f07aebd9cab";
 export const RAILWAY_GRAPHQL_ENDPOINT =
   "https://backboard.railway.com/graphql/v2";
 
-export const SYNCED_DEV_KEYS = [
-  "DATABASE_URL",
-  "BUCKET",
-  "ENDPOINT",
-  "REGION",
-  "ACCESS_KEY_ID",
-  "SECRET_ACCESS_KEY",
-] as const;
-
+const SYNCED_DEV_KEYS = ["DATABASE_URL", ...S3_KEYS] as const;
 export type SyncedDevEnv = Record<(typeof SYNCED_DEV_KEYS)[number], string>;
 
-const STRONG_SSL_MODES = new Set(["require", "verify-ca", "verify-full"]);
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_ENV_PATH = join(WEB_ROOT, ".env");
 
-function stripUnquotedComment(raw: string, nodeEnv: boolean): string {
-  if (nodeEnv) {
-    const hash = raw.indexOf("#");
-    return (hash === -1 ? raw : raw.slice(0, hash)).trim();
-  }
-  for (let i = 0; i < raw.length; i++) {
-    if (raw[i] === "#" && (i === 0 || /\s/.test(raw[i - 1]))) {
-      return raw.slice(0, i).trim();
-    }
-  }
-  return raw.trim();
-}
-
-function unquoteEnvValue(raw: string, nodeEnv = false): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  const quote = trimmed[0];
-  if (quote === "'" || (nodeEnv && (quote === '"' || quote === "`"))) {
-    const close = trimmed.indexOf(quote, 1);
-    if (close !== -1) {
-      const rest = trimmed.slice(close + 1).trim();
-      if (!rest || rest.startsWith("#")) return trimmed.slice(1, close);
-    }
-  } else if (quote === '"') {
-    let out = "";
-    for (let i = 1; i < trimmed.length; i++) {
-      const ch = trimmed[i];
-      if (ch === "\\" && i + 1 < trimmed.length) {
-        const next = trimmed[i + 1];
-        if (next === "n") {
-          out += "\n";
-          i++;
-          continue;
-        }
-        if (['"', "\\", "$", "`"].includes(next)) {
-          out += next;
-          i++;
-          continue;
-        }
-      }
-      if (ch === '"') {
-        const rest = trimmed.slice(i + 1).trim();
-        if (!rest || rest.startsWith("#")) return out;
-        break;
-      }
-      out += ch;
-    }
-  }
-  return stripUnquotedComment(trimmed, nodeEnv);
-}
-
-export function extractShellSecret(
-  content: string,
-  name: string,
-): string | undefined {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-    throw new Error(`Invalid environment variable name: ${name}`);
-  }
-  let found: string | undefined;
-  const pattern = new RegExp(`^(?:export\\s+)?${name}\\s*=(.*)$`);
-  for (const line of content.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const match = pattern.exec(trimmed);
-    if (!match) continue;
-    const val = unquoteEnvValue(match[1], false);
-    if (val) found = val;
-  }
-  return found;
-}
-
-export function ensureRequiredSslMode(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.includes("${{")) {
-    throw new Error("DATABASE_PUBLIC_URL is missing or unresolved");
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error("DATABASE_PUBLIC_URL is not a valid PostgreSQL URL");
-  }
-  if (parsed.protocol !== "postgresql:" && parsed.protocol !== "postgres:") {
-    throw new Error(
-      "DATABASE_PUBLIC_URL must use postgresql:// or postgres://",
-    );
-  }
-  if (isLocalDatabaseUrl(trimmed)) {
-    throw new Error("DATABASE_PUBLIC_URL must not point to a local database");
-  }
-  if (isRailwayInternalDatabaseUrl(trimmed)) {
-    throw new Error(
-      "DATABASE_PUBLIC_URL must not point to a private *.railway.internal host",
-    );
-  }
-  const modes = parsed.searchParams
-    .getAll("sslmode")
-    .map((m) => m.trim().toLowerCase());
-  if (modes.length === 0) {
-    parsed.searchParams.set("sslmode", "require");
-  } else if (modes.length !== 1 || !STRONG_SSL_MODES.has(modes[0])) {
-    throw new Error(
-      "DATABASE_PUBLIC_URL must use sslmode=require, verify-ca, or verify-full",
-    );
-  }
-  return parsed.toString();
+export function ensureRequiredSslMode(raw: string): string {
+  const url = URL.parse(raw);
+  if (!url || raw.includes("${{"))
+    throw new Error("Missing or invalid Railway dev DATABASE_PUBLIC_URL.");
+  if (!url.searchParams.has("sslmode"))
+    url.searchParams.set("sslmode", "require");
+  return validateDevUrl(url.href).href;
 }
 
 export function formatEnvValue(value: string): string {
@@ -174,83 +65,39 @@ export function mergeEnvContent(
   updates: SyncedDevEnv,
   defaults: { port: string; sessionSecret: string },
 ): { content: string; generatedSessionSecret: boolean } {
-  const syncedSet = new Set<string>(SYNCED_DEV_KEYS);
-  const seen = new Set<string>();
-  const lines: string[] = [];
-  let hasValidSessionSecret = false;
-  let generatedSessionSecret = false;
+  const source = existing ?? "# Synced from Railway dev by pnpm env:sync";
+  const current = parseEnv(source);
+  const generatedSessionSecret =
+    (current.SESSION_SECRET?.trim().length ?? 0) < 32;
+  const values = new Map<string, string>();
+  if (!current.PORT?.trim()) values.set("PORT", defaults.port);
+  if (generatedSessionSecret)
+    values.set("SESSION_SECRET", defaults.sessionSecret);
 
-  if (existing === null) {
-    lines.push(
-      "# Synced from Railway dev by `pnpm env:sync` (see apps/web/.env.example for optional overrides).",
-    );
-  } else {
-    for (const rawLine of existing.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      const match =
-        trimmed && !trimmed.startsWith("#")
-          ? /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/.exec(trimmed)
-          : null;
-      if (!match) {
-        lines.push(rawLine);
-        continue;
-      }
-      const key = match[1];
-      const value = unquoteEnvValue(match[2], true);
-      if (syncedSet.has(key)) {
-        if (!seen.has(key)) {
-          lines.push(
-            `${key}=${formatEnvValue(updates[key as keyof SyncedDevEnv])}`,
-          );
-          seen.add(key);
-        }
-        continue;
-      }
-      if (key === "SESSION_SECRET") {
-        if (seen.has(key)) continue;
-        seen.add(key);
-        if (value.length >= 32) {
-          hasValidSessionSecret = true;
-          lines.push(rawLine);
-        } else {
-          generatedSessionSecret = true;
-          hasValidSessionSecret = true;
-          lines.push(
-            `SESSION_SECRET=${formatEnvValue(defaults.sessionSecret)}`,
-          );
-        }
-        continue;
-      }
-      if (key === "PORT") {
-        if (seen.has(key)) continue;
-        seen.add(key);
-        lines.push(value ? rawLine : `PORT=${formatEnvValue(defaults.port)}`);
-        continue;
-      }
-      seen.add(key);
-      lines.push(rawLine);
-    }
-    while (lines.length && lines[lines.length - 1] === "") lines.pop();
-  }
+  for (const key of SYNCED_DEV_KEYS) values.set(key, updates[key]);
+  values.set("CMS_DEV_TARGET", devTarget(updates));
 
-  for (const key of SYNCED_DEV_KEYS) {
-    if (!seen.has(key)) {
-      lines.push(`${key}=${formatEnvValue(updates[key])}`);
-      seen.add(key);
-    }
+  // Retain comments and unrelated overrides verbatim. Confirm Node parses the
+  // resulting file exactly as intended before replacing a working config.
+  const lines = source.split(/\r?\n/).filter((line) => {
+    const key = /^\s*(?:export\s+)?(\w+)\s*=/.exec(line)?.[1];
+    return !key || !values.has(key);
+  });
+  while (lines.at(-1) === "") lines.pop();
+  for (const [key, value] of values)
+    lines.push(key + "=" + formatEnvValue(value));
+  const content = lines.join("\n") + "\n";
+  const parsed = parseEnv(content);
+  for (const [key, value] of Object.entries({
+    ...current,
+    ...Object.fromEntries(values),
+  })) {
+    if (parsed[key] !== value)
+      throw new Error(
+        "Cannot safely update apps/web/.env. Check multiline assignments.",
+      );
   }
-  if (!seen.has("PORT")) {
-    lines.push(`PORT=${formatEnvValue(defaults.port)}`);
-  }
-  if (!hasValidSessionSecret) {
-    generatedSessionSecret = true;
-    lines.push(`SESSION_SECRET=${formatEnvValue(defaults.sessionSecret)}`);
-  }
-
-  return {
-    content: lines.join("\n") + "\n",
-    generatedSessionSecret,
-  };
+  return { content, generatedSessionSecret };
 }
 
 export function parsePgToolMajorVersion(output: string): number | null {
@@ -282,12 +129,10 @@ async function railwayGraphql<T>(
     data?: T;
     errors?: { message?: string }[];
   };
-  if (payload.errors?.length) {
-    const messages = payload.errors
-      .map((e) => e.message ?? "GraphQL error")
-      .join("; ");
-    throw new Error(`Railway API error: ${messages}`);
-  }
+  if (payload.errors?.length)
+    throw new Error(
+      "Railway API could not read the CMS dev configuration. Check token access.",
+    );
   if (!payload.data) {
     throw new Error("Railway API returned an empty response");
   }
@@ -318,7 +163,7 @@ export async function resolveRailwayDevConfig(
     { projectId: CMS_RAILWAY_PROJECT_ID },
     fetchImpl,
   );
-  if (!meta.project) {
+  if (meta.project?.id !== CMS_RAILWAY_PROJECT_ID) {
     throw new Error("CMS Railway project not found for the provided token");
   }
   const envNode = meta.project.environments.edges
@@ -355,15 +200,8 @@ export async function resolveRailwayDevConfig(
   );
 
   const databaseUrl = ensureRequiredSslMode(vars.pg?.DATABASE_PUBLIC_URL ?? "");
-  const requiredWebKeys = [
-    "BUCKET",
-    "ENDPOINT",
-    "REGION",
-    "ACCESS_KEY_ID",
-    "SECRET_ACCESS_KEY",
-  ] as const;
-  const webValues = {} as Record<(typeof requiredWebKeys)[number], string>;
-  for (const key of requiredWebKeys) {
+  const webValues = {} as Record<(typeof S3_KEYS)[number], string>;
+  for (const key of S3_KEYS) {
     const raw = (vars.web?.[key] ?? "").trim();
     if (!raw || raw.includes("${{")) {
       throw new Error(
@@ -372,66 +210,26 @@ export async function resolveRailwayDevConfig(
     }
     webValues[key] = raw;
   }
-  if (webValues.BUCKET.toLowerCase().startsWith("production-")) {
+  if (!webValues.BUCKET.startsWith("files-"))
     throw new Error(
-      `Refusing to sync production bucket (${webValues.BUCKET}) into local dev .env`,
+      "Refusing to sync production bucket or unknown bucket into local dev.",
     );
-  }
-  const endpointUrl = new URL(webValues.ENDPOINT);
-  if (endpointUrl.protocol !== "https:") {
-    throw new Error("Railway dev S3 ENDPOINT must use https://");
-  }
-
-  return {
-    DATABASE_URL: databaseUrl,
-    ...webValues,
-  };
-}
-
-async function loadRailwayApiToken(env: NodeJS.ProcessEnv = process.env) {
-  const direct = env.RAILWAY_API_TOKEN?.trim();
-  if (direct) return direct;
-  const secretsPath = join(homedir(), ".secrets.sh");
-  try {
-    const content = await readFile(secretsPath, "utf8");
-    const extracted = extractShellSecret(content, "RAILWAY_API_TOKEN");
-    if (extracted) return extracted;
-  } catch {
-    // Fall through to actionable error below.
-  }
-  throw new Error(
-    "Missing RAILWAY_API_TOKEN. Export RAILWAY_API_TOKEN or add it to ~/.secrets.sh, or copy Railway dev's DATABASE_PUBLIC_URL and files bucket variables into apps/web/.env manually.",
-  );
+  return { DATABASE_URL: databaseUrl, ...webValues };
 }
 
 async function writePrivateFileAtomic(path: string, content: string) {
   const tmpPath = join(dirname(path), `.env.sync.${randomUUID()}`);
-  const handle = await open(tmpPath, "wx", 0o600);
   try {
-    await handle.writeFile(content, "utf8");
-    await handle.sync();
-  } catch (err) {
-    await handle.close().catch(() => {});
-    await unlink(tmpPath).catch(() => {});
-    throw err;
-  }
-  await handle.close();
-  try {
-    await chmod(tmpPath, 0o600);
+    await writeFile(tmpPath, content, { flag: "wx", mode: 0o600, flush: true });
     await rename(tmpPath, path);
   } catch (err) {
-    await unlink(tmpPath).catch(() => {});
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST")
+      await unlink(tmpPath).catch(() => {});
     throw err;
   }
 }
 
-async function checkS3Access(env: {
-  BUCKET: string;
-  ENDPOINT: string;
-  REGION: string;
-  ACCESS_KEY_ID: string;
-  SECRET_ACCESS_KEY: string;
-}) {
+async function checkS3Access(env: SyncedDevEnv) {
   const client = new S3Client({
     endpoint: env.ENDPOINT,
     region: env.REGION,
@@ -451,15 +249,57 @@ async function checkS3Access(env: {
   }
 }
 
-async function syncCommand() {
-  const token = await loadRailwayApiToken();
-  const synced = await resolveRailwayDevConfig(token);
-  let existing: string | null = null;
+// Configuration and connectivity are prerequisites for installing credentials.
+// Report schema readiness separately for branches ahead of deployed dev.
+function localDevConfig(env: NodeJS.ProcessEnv) {
+  if (
+    env.RAILWAY_PROJECT_ID ||
+    env.RAILWAY_ENVIRONMENT_ID ||
+    env.NODE_ENV === "test"
+  )
+    throw new Error(
+      "Unset Railway runtime selectors and test mode before checking local dev.",
+    );
+  const { databaseTarget } = validateStartupConfig(env);
+  return { databaseTarget, settings: env as SyncedDevEnv };
+}
+
+async function probeDev(env: SyncedDevEnv) {
+  let newer = 0;
+  let schemaError: SchemaError | undefined;
+  const pool = poolFor(env.DATABASE_URL);
   try {
-    existing = await readFile(DEFAULT_ENV_PATH, "utf8");
+    newer = await verifySchema(pool);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    if (!(err instanceof SchemaError))
+      throw new Error(
+        "Cannot connect to Railway dev PostgreSQL. Check credentials and network.",
+      );
+    schemaError = err;
+  } finally {
+    await pool.end().catch(() => {});
   }
+  try {
+    await checkS3Access(env);
+  } catch {
+    throw new Error(
+      "Cannot access the Railway dev bucket. Check credentials and network.",
+    );
+  }
+  return { schemaError, newer };
+}
+
+export async function syncDevEnv(
+  path: string,
+  synced: SyncedDevEnv,
+  probe = probeDev,
+) {
+  const existing = await readFile(path, "utf8").catch(
+    (err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    },
+  );
   const { content, generatedSessionSecret } = mergeEnvContent(
     existing,
     synced,
@@ -468,302 +308,163 @@ async function syncCommand() {
       sessionSecret: randomBytes(32).toString("hex"),
     },
   );
-  await writePrivateFileAtomic(DEFAULT_ENV_PATH, content);
-
-  const dbTarget = describeDatabaseTarget(synced.DATABASE_URL);
-  const endpointHost = new URL(synced.ENDPOINT).hostname;
-  let schemaStatus = "schema verified";
-  const pool = poolFor(synced.DATABASE_URL);
-  try {
-    await verifySchema(pool);
-  } catch (err) {
-    if (err instanceof SchemaError) {
-      schemaStatus = `schema needs attention: ${err.message}`;
-    } else {
-      throw new Error(
-        `Synced apps/web/.env, but could not connect to Railway dev database (${dbTarget})`,
-      );
-    }
-  } finally {
-    await pool.end().catch(() => {});
-  }
-
-  let s3Status = "bucket reachable";
-  let s3Failed = false;
-  try {
-    await checkS3Access(synced);
-  } catch {
-    s3Failed = true;
-    s3Status = "bucket check failed (verify credentials/network)";
-  }
-
-  console.log(`Synced apps/web/.env (mode 0600)`);
-  console.log(`  db:      ${dbTarget} (${schemaStatus})`);
-  console.log(
-    `  storage: s3:${synced.BUCKET} (${synced.REGION}, ${endpointHost}; ${s3Status})`,
-  );
-  console.log(
-    `  session: ${generatedSessionSecret ? "generated new local SESSION_SECRET" : "preserved existing SESSION_SECRET"}`,
-  );
-  if (s3Failed) process.exitCode = 1;
+  const { settings } = localDevConfig(parseEnv(content));
+  const status = await probe(settings);
+  await writePrivateFileAtomic(path, content);
+  return { ...status, generatedSessionSecret };
 }
 
-type CheckResult = {
-  level: "ok" | "warn" | "fail";
-  label: string;
-  detail: string;
-  fix?: string;
-};
+function reportSchema({
+  newer,
+  schemaError,
+}: Awaited<ReturnType<typeof probeDev>>) {
+  if (schemaError) {
+    console.error("[fail] " + schemaError.message);
+    process.exitCode = 1;
+  } else if (newer) {
+    console.warn(
+      "[warn] Database has " +
+        newer +
+        " newer migration(s). Required migrations verified.",
+    );
+  } else console.log("[ok] Required migrations verified.");
+}
+
+async function syncCommand() {
+  const token = process.env.RAILWAY_API_TOKEN?.trim();
+  if (!token)
+    throw new Error(
+      "Export RAILWAY_API_TOKEN or set it in ~/.secrets.sh before running pnpm env:sync.",
+    );
+  const synced = await resolveRailwayDevConfig(token);
+  const status = await syncDevEnv(DEFAULT_ENV_PATH, synced);
+  console.log(
+    "Synced apps/web/.env (0600). Railway dev PostgreSQL and S3 are reachable.",
+  );
+  console.log(
+    status.generatedSessionSecret
+      ? "Generated local SESSION_SECRET."
+      : "Preserved local SESSION_SECRET.",
+  );
+  reportSchema(status);
+}
+
+function fail(message: string) {
+  console.error("[fail] " + message);
+  process.exitCode = 1;
+}
 
 async function doctorCommand(args: string[]) {
-  const devOnly = args.includes("--dev");
-  const results: CheckResult[] = [];
-  const record = (result: CheckResult) => {
-    results.push(result);
-    const tag =
-      result.level === "ok"
-        ? "[ok]  "
-        : result.level === "warn"
-          ? "[warn]"
-          : "[fail]";
-    console.log(`${tag} ${result.label}: ${result.detail}`);
-    if (result.fix) console.log(`       fix: ${result.fix}`);
-  };
+  if (Number(process.versions.node.split(".")[0]) !== 24)
+    fail("Expected Node 24. Run nvm use.");
+  else console.log("[ok] Node " + process.versions.node);
 
-  // 1. Node runtime
-  const nodeMajor = Number(process.versions.node.split(".")[0]);
-  if (nodeMajor === 24) {
-    record({
-      level: "ok",
-      label: "Node runtime",
-      detail: `v${process.versions.node}`,
-    });
-  } else {
-    record({
-      level: "fail",
-      label: "Node runtime",
-      detail: `v${process.versions.node} (expected 24.x)`,
-      fix: "nvm use",
-    });
-  }
+  const info = await stat(DEFAULT_ENV_PATH).catch(() => null);
+  if (!info) fail("Missing apps/web/.env. Run pnpm env:sync.");
+  else if (info.mode & 0o077)
+    console.warn(
+      "[warn] Group or other users can read apps/web/.env. Run chmod 600 apps/web/.env.",
+    );
+  else console.log("[ok] Private apps/web/.env");
 
-  // 2. apps/web/.env presence & mode
   try {
-    const info = await stat(DEFAULT_ENV_PATH);
-    const mode = info.mode & 0o777;
-    if ((mode & 0o077) !== 0) {
-      record({
-        level: "warn",
-        label: "apps/web/.env",
-        detail: `present (mode 0${mode.toString(8)}, group/other readable)`,
-        fix: "chmod 600 apps/web/.env",
-      });
-    } else {
-      record({
-        level: "ok",
-        label: "apps/web/.env",
-        detail: `present (mode 0${mode.toString(8)})`,
-      });
-    }
-  } catch {
-    record({
-      level: "fail",
-      label: "apps/web/.env",
-      detail: "missing",
-      fix: "pnpm env:sync",
-    });
-  }
-
-  // 3. Startup config + Railway dev DB + S3 bucket
-  let startup: ReturnType<typeof validateStartupConfig> | null = null;
-  try {
-    startup = validateStartupConfig(process.env);
-    record({
-      level: "ok",
-      label: "Dev config",
-      detail: `db=${startup.databaseTarget}, bucket=${startup.bucket ?? "local"}`,
-    });
+    const { databaseTarget, settings } = localDevConfig(process.env);
+    const status = await probeDev(settings);
+    console.log(
+      "[ok] Railway dev PostgreSQL " +
+        databaseTarget +
+        " and bucket " +
+        settings.BUCKET +
+        " reachable.",
+    );
+    reportSchema(status);
   } catch (err) {
-    record({
-      level: "fail",
-      label: "Dev config",
-      detail: err instanceof Error ? err.message : "Invalid configuration",
-      fix: "pnpm env:sync",
-    });
+    fail(
+      err instanceof Error ? err.message : "Invalid Railway dev configuration.",
+    );
   }
+  if (args.includes("--dev")) return;
 
-  if (startup) {
-    const pool = poolFor(startup.databaseUrl);
+  const useCluster =
+    !process.env.CMS_TEST_ADMIN_URL &&
+    (process.env.CMS_TEST_ISOLATED === "1" ||
+      !(await exec("pg_isready", [
+        "-q",
+        "-h",
+        "127.0.0.1",
+        "-p",
+        "5432",
+        "-d",
+        "postgres",
+        "-t",
+        "1",
+      ]).then(
+        () => true,
+        () => false,
+      )));
+  let major = 0;
+  if (useCluster) {
+    console.log(
+      "[ok] Tests can start a disposable PostgreSQL cluster with the following tools.",
+    );
+  } else
     try {
-      await verifySchema(pool);
-      record({
-        level: "ok",
-        label: "Railway dev DB",
-        detail: `${startup.databaseTarget} connected and migrations verified`,
-      });
-    } catch (err) {
-      record({
-        level: "fail",
-        label: "Railway dev DB",
-        detail:
-          err instanceof SchemaError
-            ? `${startup.databaseTarget}: ${err.message}`
-            : `Failed to connect to ${startup.databaseTarget} (${(err as { code?: string })?.code ?? "connection error"})`,
-        fix:
-          err instanceof SchemaError
-            ? "pnpm db:migrate"
-            : "pnpm env:sync (or verify Railway dev network access)",
-      });
-    } finally {
-      await pool.end().catch(() => {});
-    }
-
-    if (startup.bucket) {
+      const url = testAdminUrl();
+      const admin = poolFor(url.href);
       try {
-        await checkS3Access({
-          BUCKET: startup.bucket,
-          ENDPOINT: process.env.ENDPOINT!.trim(),
-          REGION: process.env.REGION!.trim(),
-          ACCESS_KEY_ID: process.env.ACCESS_KEY_ID!.trim(),
-          SECRET_ACCESS_KEY: process.env.SECRET_ACCESS_KEY!.trim(),
-        });
-        record({
-          level: "ok",
-          label: "Railway dev S3",
-          detail: `bucket ${startup.bucket} reachable`,
-        });
-      } catch (err) {
-        record({
-          level: "fail",
-          label: "Railway dev S3",
-          detail: `Could not access bucket ${startup.bucket} (${err instanceof Error ? err.name : "error"})`,
-          fix: "pnpm env:sync",
-        });
-      }
-    }
-  }
-
-  if (!devOnly) {
-    // 4. Local Postgres for pnpm verify
-    const testUrlRaw =
-      process.env.CMS_TEST_ADMIN_URL ?? "postgresql://127.0.0.1/postgres";
-    const testTarget = describeDatabaseTarget(testUrlRaw);
-    let localPgMajor: number | null = null;
-    try {
-      const parsed = new URL(testUrlRaw);
-      if (!["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname)) {
-        throw new Error("CMS_TEST_ADMIN_URL must target a loopback host");
-      }
-      const admin = poolFor(parsed.href);
-      try {
-        const res = await admin.query<{ server_version_num: string }>(
-          "SHOW server_version_num",
-        );
-        localPgMajor = Math.floor(
-          Number(res.rows[0]?.server_version_num ?? "0") / 10000,
-        );
-        if (localPgMajor >= 16) {
-          record({
-            level: "ok",
-            label: "Local test Postgres",
-            detail: `${testTarget} (PostgreSQL ${localPgMajor})`,
-          });
-        } else {
-          record({
-            level: "fail",
-            label: "Local test Postgres",
-            detail: `${testTarget} is PostgreSQL ${localPgMajor} (requires 16+)`,
-            fix: "brew install postgresql@18 && brew services start postgresql@18",
-          });
-        }
+        const result = await admin.query("SHOW server_version_num");
+        major = Math.floor(Number(result.rows[0].server_version_num) / 10000);
+        if (major < 16) fail("Local tests require PostgreSQL 16+.");
+        else
+          console.log(
+            "[ok] Test PostgreSQL " +
+              major +
+              " on " +
+              describeDatabaseTarget(url.href),
+          );
       } finally {
         await admin.end().catch(() => {});
       }
-    } catch (err) {
-      record({
-        level: "fail",
-        label: "Local test Postgres",
-        detail: `Cannot connect to ${testTarget} (${(err as { code?: string })?.code ?? (err instanceof Error ? err.message : "error")})`,
-        fix: "brew services start postgresql@18 (or set CMS_TEST_ADMIN_URL)",
-      });
-    }
-
-    // 5. pg_dump & pg_restore version parity
-    const minPgToolMajor = Math.max(localPgMajor ?? 16, 16);
-    for (const tool of ["pg_dump", "pg_restore"] as const) {
-      try {
-        const { stdout } = await exec(tool, ["--version"]);
-        const versionText = stdout.trim();
-        const major = parsePgToolMajorVersion(versionText);
-        if (major !== null && major < minPgToolMajor) {
-          record({
-            level: "fail",
-            label: tool,
-            detail: localPgMajor
-              ? `${versionText} is older than local PostgreSQL ${localPgMajor}`
-              : `${versionText} is older than required PostgreSQL 16+`,
-            fix: `Ensure PostgreSQL ${minPgToolMajor}'s bin directory precedes older versions on PATH`,
-          });
-        } else {
-          record({
-            level: "ok",
-            label: tool,
-            detail: versionText,
-          });
-        }
-      } catch {
-        record({
-          level: "fail",
-          label: tool,
-          detail: "not found on PATH",
-          fix: "Add PostgreSQL 18 bin directory to PATH (e.g. /opt/homebrew/opt/postgresql@18/bin)",
-        });
-      }
-    }
-
-    // 6. Playwright Chromium
-    try {
-      const { chromium } = await import("playwright");
-      const execPath = chromium.executablePath();
-      await fsAccess(execPath);
-      record({
-        level: "ok",
-        label: "Playwright Chromium",
-        detail: "installed",
-      });
     } catch {
-      record({
-        level: "fail",
-        label: "Playwright Chromium",
-        detail: "not installed",
-        fix: "pnpm --filter @cms/web exec playwright install chromium",
-      });
+      fail(
+        "Cannot connect to local test PostgreSQL. Check CMS_TEST_ADMIN_URL and the loopback server.",
+      );
+    }
+  const tools = ["pg_dump", "pg_restore"];
+  if (useCluster) tools.unshift("initdb", "pg_ctl");
+  for (const tool of tools) {
+    try {
+      const { stdout } = await exec(tool, ["--version"]);
+      const version = parsePgToolMajorVersion(stdout);
+      if (useCluster && version && !major) major = version;
+      if (!version || version < 16 || (major && version !== major))
+        fail("Use " + tool + " matching your local PostgreSQL major version.");
+      else console.log("[ok] " + stdout.trim());
+    } catch {
+      fail("Add " + tool + " to PATH.");
     }
   }
-
-  if (results.some((r) => r.level === "fail")) {
-    process.exitCode = 1;
+  try {
+    const { chromium } = await import("playwright");
+    await fsAccess(chromium.executablePath());
+    console.log("[ok] Playwright Chromium");
+  } catch {
+    fail(
+      "Install Chromium with pnpm --filter @cms/web exec playwright install chromium.",
+    );
   }
 }
 
-async function main() {
-  const [command, ...rest] = process.argv.slice(2);
-  if (command === "sync") {
-    await syncCommand();
-  } else if (command === "check" || command === "doctor") {
-    await doctorCommand(rest);
-  } else {
-    throw new Error("Expected 'sync' or 'check'");
-  }
-}
-
-const isEntrypoint =
+if (
   process.argv[1] &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isEntrypoint) {
-  main().catch((err) => {
-    console.error(err instanceof Error ? err.message : String(err));
-    process.exit(1);
-  });
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  try {
+    const [command, ...args] = process.argv.slice(2);
+    if (command === "sync") await syncCommand();
+    else if (command === "check") await doctorCommand(args);
+    else throw new Error("Expected sync or check.");
+  } catch (err) {
+    fail(err instanceof Error ? err.message : "Unable to verify environment.");
+  }
 }

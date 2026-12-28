@@ -1,4 +1,5 @@
 import pg from "pg";
+import { validateTestUrl } from "./test-database.ts";
 import { promisify } from "node:util";
 import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import {
@@ -54,8 +55,13 @@ export function verifySignupCode(expected: string, provided?: string) {
 }
 
 const RAILWAY_PROXY_HOST = /^[a-z0-9-]+\.proxy\.rlwy\.net$/i;
-const LOCAL_HOSTS = new Set(["", "localhost", "127.0.0.1", "::1", "[::1]"]);
-const REQUIRED_S3_ENV_KEYS = [
+export const CMS_RAILWAY_PROJECT_ID = "4aca05eb-4793-4607-b6d1-fbfa4b0087b4";
+export const CMS_RAILWAY_DEV_ENVIRONMENT_ID =
+  "e48e3940-d2e1-4d5a-9b4e-5f07aebd9cab";
+export const CMS_RAILWAY_PROD_ENVIRONMENT_ID =
+  "416d1151-7baa-4709-80a1-83409cba630e";
+export const S3_KEYS = [
+  "BUCKET",
   "ENDPOINT",
   "REGION",
   "ACCESS_KEY_ID",
@@ -73,137 +79,158 @@ export class ConfigError extends Error {
 }
 
 function parsePgUrl(raw: string): URL | null {
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "postgresql:" || parsed.protocol === "postgres:"
-      ? parsed
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function parseLibpqKeyword(raw: string, key: string): string | undefined {
-  const match = new RegExp(
-    `(?:^|\\s)${key}=(?:'([^']*)'|"([^"]*)"|(\\S+))`,
-  ).exec(raw);
-  return match?.[1] ?? match?.[2] ?? match?.[3];
-}
-
-function normalizedHost(host: string): string {
-  return host.trim().toLowerCase().replace(/\.$/, "");
+  const parsed = URL.parse(raw);
+  return parsed?.protocol === "postgresql:" || parsed?.protocol === "postgres:"
+    ? parsed
+    : null;
 }
 
 export function describeDatabaseTarget(url: string): string {
-  const trimmed = url.trim();
-  const parsed = parsePgUrl(trimmed);
-  if (parsed) {
-    const host = normalizedHost(parsed.hostname);
-    const dbPath =
-      parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/";
-    if (host) {
-      return `${host}${parsed.port ? `:${parsed.port}` : ""}${dbPath}`;
-    }
-    return `local-socket${dbPath}`;
-  }
-  const host = parseLibpqKeyword(trimmed, "host");
-  const port = parseLibpqKeyword(trimmed, "port");
-  const dbname = parseLibpqKeyword(trimmed, "dbname");
-  if (host || dbname) {
-    const hostLabel =
-      !host || host.startsWith("/")
-        ? "local-socket"
-        : `${normalizedHost(host)}${port ? `:${port}` : ""}`;
-    return `${hostLabel}/${dbname ?? ""}`;
-  }
-  return "database";
+  const parsed = parsePgUrl(url);
+  if (
+    !parsed ||
+    !/^[\w.:\[\]-]*$/.test(parsed.hostname) ||
+    !/^\/[\w.-]*$/.test(parsed.pathname)
+  )
+    return "database";
+  return (parsed.host || "local-socket") + parsed.pathname;
 }
 
-export function isLocalDatabaseUrl(url: string): boolean {
-  const trimmed = url.trim();
-  const parsed = parsePgUrl(trimmed);
-  if (parsed) {
-    const host = normalizedHost(parsed.hostname);
-    if (LOCAL_HOSTS.has(host)) return true;
-    const queryHost = parsed.searchParams.get("host")?.trim();
-    if (
-      queryHost &&
-      (queryHost.startsWith("/") || LOCAL_HOSTS.has(normalizedHost(queryHost)))
+// Pin the non-secret routing information obtained from the dev environment.
+// Detect stale or overridden settings without requiring Railway access at boot.
+export function devTarget(env: NodeJS.ProcessEnv): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        describeDatabaseTarget(env.DATABASE_URL ?? ""),
+        env.BUCKET,
+        env.ENDPOINT,
+        env.REGION,
+      ]),
     )
-      return true;
-    return false;
-  }
-  const host = parseLibpqKeyword(trimmed, "host");
-  if (!host) return true;
-  return host.startsWith("/") || LOCAL_HOSTS.has(normalizedHost(host));
+    .digest("hex");
 }
 
-export function isRailwayInternalDatabaseUrl(url: string): boolean {
-  const parsed = parsePgUrl(url.trim());
-  if (parsed) {
-    return normalizedHost(parsed.hostname).endsWith(".railway.internal");
-  }
-  const host = parseLibpqKeyword(url.trim(), "host");
-  return !!host && normalizedHost(host).endsWith(".railway.internal");
-}
-
-export function validateDatabaseTargetForEnv(
-  env: NodeJS.ProcessEnv,
-  options: { allowLocalFlag?: boolean } = {},
-): { databaseUrl: string; databaseTarget: string } {
-  const databaseUrl = env.DATABASE_URL?.trim();
-  if (!databaseUrl) {
+export function validateDevUrl(raw: string): URL {
+  const url = parsePgUrl(raw);
+  // pg accepts host, port and other connection overrides in the query.
+  // Permit only the TLS settings used with the public proxy.
+  if (
+    !url ||
+    !RAILWAY_PROXY_HOST.test(url.hostname) ||
+    !url.port ||
+    url.pathname !== "/railway" ||
+    url.hash ||
+    !["require", "verify-ca", "verify-full"].includes(
+      url.searchParams.get("sslmode") ?? "",
+    ) ||
+    [...url.searchParams.keys()].some(
+      (key) =>
+        !["sslmode", "sslrootcert", "uselibpqcompat"].includes(key) ||
+        url.searchParams.getAll(key).length !== 1,
+    )
+  )
     throw new ConfigError(
-      "Missing DATABASE_URL. Run pnpm env:sync to configure apps/web/.env for Railway dev.",
+      "Expected Railway dev DATABASE_PUBLIC_URL with TLS. Check shell overrides and run pnpm env:sync.",
+    );
+  return url;
+}
+
+export function validateDatabaseTargetForEnv(env: NodeJS.ProcessEnv) {
+  const databaseUrl = env.DATABASE_URL?.trim();
+  if (!databaseUrl)
+    throw new ConfigError(
+      "Missing DATABASE_URL. For local development run pnpm env:sync.",
+    );
+  const databaseTarget = describeDatabaseTarget(databaseUrl);
+  const onRailway = !!(env.RAILWAY_PROJECT_ID || env.RAILWAY_ENVIRONMENT_ID);
+  const bucket = env.BUCKET?.trim();
+  if (env.NODE_ENV === "test") {
+    try {
+      validateTestUrl(databaseUrl);
+    } catch {
+      throw new ConfigError(
+        "Tests require a loopback PostgreSQL URL without query parameters.",
+      );
+    }
+    if (
+      onRailway ||
+      !env.STORAGE_DIR?.trim() ||
+      S3_KEYS.some((key) => env[key]?.trim())
+    )
+      throw new ConfigError(
+        "Tests require temporary STORAGE_DIR and no Railway or S3 settings.",
+      );
+    return { databaseUrl, databaseTarget, bucket: undefined };
+  }
+
+  if (env.STORAGE_DIR?.trim())
+    throw new ConfigError(
+      "STORAGE_DIR is reserved for isolated tests. Unset it and run pnpm env:sync.",
+    );
+  if (!onRailway) validateDevUrl(databaseUrl);
+  const missing = S3_KEYS.filter((key) => !env[key]?.trim());
+  if (missing.length)
+    throw new ConfigError(
+      "Missing S3 configuration (" +
+        missing.join(", ") +
+        "). For local development run pnpm env:sync.",
+      databaseTarget,
+    );
+  const endpoint = URL.parse(env.ENDPOINT!);
+  if (
+    !endpoint ||
+    endpoint.protocol !== "https:" ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.hash ||
+    endpoint.search ||
+    endpoint.pathname !== "/"
+  )
+    throw new ConfigError(
+      "Expected an HTTPS S3 ENDPOINT without credentials, path or query.",
+    );
+
+  if (onRailway) {
+    // Railway private DNS is scoped to this service's environment.
+    const production =
+      env.RAILWAY_ENVIRONMENT_ID === CMS_RAILWAY_PROD_ENVIRONMENT_ID;
+    const parsed = parsePgUrl(databaseUrl);
+    if (
+      env.RAILWAY_PROJECT_ID !== CMS_RAILWAY_PROJECT_ID ||
+      (!production &&
+        env.RAILWAY_ENVIRONMENT_ID !== CMS_RAILWAY_DEV_ENVIRONMENT_ID) ||
+      !parsed ||
+      parsed.host !== "postgres.railway.internal:5432" ||
+      parsed.pathname !== "/railway" ||
+      parsed.search ||
+      parsed.hash ||
+      !bucket?.startsWith(production ? "production-files-" : "files-")
+    )
+      throw new ConfigError(
+        "Check the CMS Railway environment and private database and bucket references.",
+      );
+  } else if (
+    !bucket?.startsWith("files-") ||
+    env.CMS_DEV_TARGET !== devTarget(env)
+  ) {
+    throw new ConfigError(
+      "Database and bucket must match the synced Railway dev settings. Check shell overrides and run pnpm env:sync.",
+      databaseTarget,
     );
   }
-  const databaseTarget = describeDatabaseTarget(databaseUrl);
-  const onRailway = !!env.RAILWAY_PROJECT_ID;
-  const allowLocal =
-    !!env.STORAGE_DIR?.trim() ||
-    (!!options.allowLocalFlag && env.CMS_ALLOW_LOCAL_DB === "1");
-  if (!onRailway && !allowLocal) {
-    if (isLocalDatabaseUrl(databaseUrl)) {
-      throw new ConfigError(
-        `DATABASE_URL points to a local database (${databaseTarget}), but local development uses the shared Railway dev database and S3 bucket. Run pnpm env:sync to update apps/web/.env.`,
-        databaseTarget,
-      );
-    }
-    if (isRailwayInternalDatabaseUrl(databaseUrl)) {
-      throw new ConfigError(
-        `DATABASE_URL points to a private Railway hostname (${databaseTarget}) that is unreachable outside Railway. Run pnpm env:sync or use Railway's DATABASE_PUBLIC_URL.`,
-        databaseTarget,
-      );
-    }
-  }
-  return { databaseUrl, databaseTarget };
+  return { databaseUrl, databaseTarget, bucket };
 }
 
 export function validateStartupConfig(env: NodeJS.ProcessEnv) {
-  const { databaseUrl, databaseTarget } = validateDatabaseTargetForEnv(env);
+  const { databaseUrl, databaseTarget, bucket } =
+    validateDatabaseTargetForEnv(env);
   const sessionSecret = env.SESSION_SECRET?.trim() ?? "";
   if (sessionSecret.length < 32) {
     throw new ConfigError(
       "SESSION_SECRET must be at least 32 characters. Run pnpm env:sync or set a random 32+ character value in apps/web/.env.",
       databaseTarget,
     );
-  }
-  const bucket = env.BUCKET?.trim() || undefined;
-  const localDir = env.STORAGE_DIR?.trim() || undefined;
-  if (!bucket && (env.RAILWAY_PROJECT_ID || !localDir)) {
-    throw new ConfigError(
-      "Missing S3 bucket configuration (BUCKET, ENDPOINT, REGION, ACCESS_KEY_ID, SECRET_ACCESS_KEY). Run pnpm env:sync to configure apps/web/.env for Railway dev.",
-      databaseTarget,
-    );
-  }
-  if (bucket) {
-    const missing = REQUIRED_S3_ENV_KEYS.filter((key) => !env[key]?.trim());
-    if (missing.length) {
-      throw new ConfigError(
-        `Missing S3 configuration (${missing.join(", ")}). Run pnpm env:sync to configure apps/web/.env for Railway dev.`,
-        databaseTarget,
-      );
-    }
   }
   let server: ReturnType<typeof serverConfig>;
   let limit: number | undefined;
@@ -239,7 +266,7 @@ export function validateStartupConfig(env: NodeJS.ProcessEnv) {
 export function normalizeDatabaseUrl(url: string): string {
   const parsed = parsePgUrl(url);
   if (!parsed) return url;
-  const host = normalizedHost(parsed.hostname);
+  const host = parsed.hostname.replace(/\.$/, "");
   const sslModes = parsed.searchParams.getAll("sslmode");
   if (
     !RAILWAY_PROXY_HOST.test(host) ||

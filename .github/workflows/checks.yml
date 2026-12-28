@@ -23,10 +23,12 @@ jobs:
           --health-cmd "pg_isready -U postgres" --health-interval 5s
           --health-timeout 3s --health-retries 10
     env:
+      CMS_MIGRATION_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       CMS_TEST_ADMIN_URL: postgresql://postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4

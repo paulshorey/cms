@@ -51,7 +51,7 @@ Read [Content Backups](docs/backups.md), [Temporary Editing](docs/temporary.md),
 
 ### Verification before handoff
 
-Local development (`pnpm dev`) targets the shared Railway `dev` database and S3 bucket (`apps/web/.env`, synced with `pnpm env:sync` and copied into worktrees via `.worktreeinclude`; checked with `pnpm env:check --dev`), whereas `pnpm verify` requires Node 24 (`.nvmrc`), pnpm 10.28.1, Playwright Chromium, and a local PostgreSQL 16+ admin connection that can create disposable `cms_test_*` databases (`CMS_TEST_ADMIN_URL`, default `postgresql://127.0.0.1/postgres`, matching GitHub Actions' ephemeral `postgres:18` container):
+Use `pnpm env:sync` once for a new or stale local checkout, then `pnpm env:check --dev`. Local `pnpm dev` uses the shared Railway dev database and files bucket. Never migrate shared dev just to run a feature branch. Use `pnpm quick` for database-free checks and `pnpm db:verify` for a disposable upgrade. Read [Schema changes and releases](docs/operations.md#schema-changes-and-releases) before changing migrations. Full verification uses Node 24, pnpm 10.28.1, Chromium and PostgreSQL 16+ tools. With no configured loopback admin or running server, the test wrapper creates a temporary cluster.
 
 ```sh
 nvm use

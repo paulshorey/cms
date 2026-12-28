@@ -8,7 +8,10 @@ pg.types.setTypeParser(1114, (s) => new Date(s.replace(" ", "T") + "Z"));
 pg.types.setTypeParser(1184, (s) => new Date(s).toISOString());
 export type DB = pg.PoolClient;
 export class SchemaError extends Error {
-  constructor(message: string) {
+  constructor(
+    public readonly reason: "missing" | "modified" | "invalid",
+    message: string,
+  ) {
     super(message);
     this.name = "SchemaError";
   }
@@ -58,69 +61,113 @@ export async function transaction<T>(
     await wait(20 * (attempt + 1) + Math.random() * 40);
   }
 }
-async function migrationEntries() {
+export type Migration = { name: string; sql: string };
+export async function readMigrations(): Promise<Migration[]> {
   const path = new URL("../migrations/", import.meta.url);
   const names = (await readdir(path)).filter((n) => n.endsWith(".sql")).sort();
   return Promise.all(
-    names.map(async (name) => {
-      const sql = await readFile(new URL(name, path), "utf8");
-      const hash = createHash("sha256").update(sql).digest("hex");
-      return { name, sql, hash };
-    }),
+    names.map(async (name) => ({
+      name,
+      sql: await readFile(new URL(name, path), "utf8"),
+    })),
   );
 }
-export async function verifySchema(pool: pg.Pool) {
-  const entries = await migrationEntries();
-  let rows: { name: string; sha: string }[];
+
+// The optional file set lets disposable tests replay an earlier release through
+// the same runner. Always compute the hashes here, including for older releases.
+function migrationEntries(files: readonly Migration[]) {
+  if (!files.length) throw new SchemaError("invalid", "No migrations found.");
+  return files.map(({ name, sql }, index) => {
+    if (
+      !/^\d{3}_[a-z][a-z0-9_]*\.sql$/.test(name) ||
+      Number(name.slice(0, 3)) !== index + 1 ||
+      !sql.trim()
+    )
+      throw new SchemaError(
+        "invalid",
+        "Expected non-empty SQL migrations numbered consecutively from 001. Check " +
+          name,
+      );
+    return { name, sql, hash: createHash("sha256").update(sql).digest("hex") };
+  });
+}
+
+async function migrationStatus(
+  db: pg.Pool | DB,
+  entries: ReturnType<typeof migrationEntries>,
+) {
+  let rows: { name: string; sha: string }[] = [];
   try {
     rows = (
-      await pool.query<{ name: string; sha: string }>(
+      await db.query<{ name: string; sha: string }>(
         "SELECT name, sha FROM schema_migrations",
       )
     ).rows;
   } catch (err) {
-    if ((err as pg.DatabaseError).code === "42P01") {
-      throw new SchemaError(
-        "Database is missing required migrations: " +
-          entries.map((e) => e.name).join(", ") +
-          ". Run pnpm db:migrate.",
-      );
-    }
-    throw err;
+    if ((err as pg.DatabaseError).code !== "42P01") throw err;
   }
   const applied = new Map(rows.map((r) => [r.name, r.sha]));
-  const missing: string[] = [];
-  for (const { name, hash } of entries) {
+  // Applied files must be a prefix. Never insert a missing step retroactively.
+  let gap = false;
+  const pending = entries.filter(({ name, hash }, index) => {
     const sha = applied.get(name);
-    if (sha === undefined) missing.push(name);
-    else if (sha !== hash) throw new SchemaError("Modified migration " + name);
+    if (sha === undefined) {
+      if (index < rows.length) gap = true;
+      return true;
+    }
+    if (sha !== hash)
+      throw new SchemaError(
+        "modified",
+        "Modified migration " +
+          name +
+          ". Restore the original SQL and add a forward migration.",
+      );
+    applied.delete(name);
+    return false;
+  });
+  // An older release may still serve traffic after a compatible upgrade.
+  for (const name of applied.keys()) {
+    if (!/^\d{3}_/.test(name) || Number(name.slice(0, 3)) <= entries.length)
+      throw new SchemaError(
+        "invalid",
+        "Migration history diverged. Check the target and original SQL before deploying.",
+      );
   }
-  if (missing.length) {
+  return { pending, gap, newer: applied.size };
+}
+export async function verifySchema(
+  pool: pg.Pool,
+  files?: readonly Migration[],
+) {
+  const entries = migrationEntries(files ?? (await readMigrations()));
+  const { pending, newer } = await migrationStatus(pool, entries);
+  if (pending.length) {
     throw new SchemaError(
+      "missing",
       "Database is missing required migrations: " +
-        missing.join(", ") +
-        ". Run pnpm db:migrate.",
+        pending.map((e) => e.name).join(", ") +
+        ". Check the target and Railway deployment. Test unreleased migrations in isolation.",
     );
   }
+  return newer;
 }
-export async function migrate(pool: pg.Pool) {
-  const entries = await migrationEntries();
+export async function migrate(pool: pg.Pool, files?: readonly Migration[]) {
+  const entries = migrationEntries(files ?? (await readMigrations()));
   await transaction(pool, async (db) => {
+    await db.query(
+      "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '60s'",
+    );
     await db.query("SELECT pg_advisory_xact_lock(1891401521)");
     await db.query(
       "CREATE TABLE IF NOT EXISTS schema_migrations(name text primary key, sha text not null, applied_at timestamptz default now())",
     );
-    for (const { name, sql, hash } of entries) {
-      const existing = (
-        await db.query("SELECT sha FROM schema_migrations WHERE name=$1", [
-          name,
-        ])
-      ).rows[0];
-      if (existing) {
-        if (existing.sha !== hash)
-          throw new SchemaError("Modified migration " + name);
-        continue;
-      }
+    const { pending, gap } = await migrationStatus(db, entries);
+    if (gap)
+      throw new SchemaError(
+        "invalid",
+        "Migration history has gaps. Check the ledger before deploying.",
+      );
+    for (const { name, sql, hash } of pending) {
       await db.query(sql);
       await db.query("INSERT INTO schema_migrations(name,sha) VALUES($1,$2)", [
         name,

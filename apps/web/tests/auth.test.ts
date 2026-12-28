@@ -1,3 +1,4 @@
+import { testAdminUrl, validateTestUrl } from "../server/test-database.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -20,8 +21,8 @@ import {
   ConfigError,
   describeDatabaseTarget,
   hash,
-  isLocalDatabaseUrl,
-  isRailwayInternalDatabaseUrl,
+  devTarget,
+  validateDatabaseTargetForEnv,
   normalizeDatabaseUrl,
   ownerUsername,
   poolFor,
@@ -547,10 +548,7 @@ test("password reset enforces global 5-per-15-minute and 20-per-day caps under c
 });
 
 test("verifySchema and server startup enforce required migrations, allow rollback rows and handle duplicate SIGTERM", async (t) => {
-  const adminURL = new URL(
-    process.env.CMS_TEST_ADMIN_URL ?? "postgresql://127.0.0.1/postgres",
-  );
-  assert(["localhost", "127.0.0.1", "[::1]"].includes(adminURL.hostname));
+  const adminURL = testAdminUrl();
   const admin = poolFor(adminURL.href);
   const name = "cms_schema_test_" + randomUUID().replaceAll("-", "");
   await admin.query("CREATE DATABASE " + name);
@@ -581,7 +579,7 @@ test("verifySchema and server startup enforce required migrations, allow rollbac
     (err) =>
       err instanceof SchemaError &&
       /001_baseline\.sql/.test(err.message) &&
-      /pnpm db:migrate/.test(err.message),
+      /missing required migrations/.test(err.message),
   );
 
   const secret = "s".repeat(40);
@@ -596,7 +594,9 @@ test("verifySchema and server startup enforce required migrations, allow rollbac
         cwd: new URL("..", import.meta.url),
         env: {
           ...process.env,
+          NODE_ENV: "test",
           RAILWAY_PROJECT_ID: "",
+          RAILWAY_ENVIRONMENT_ID: "",
           BUCKET: "",
           ENDPOINT: "",
           REGION: "",
@@ -620,7 +620,7 @@ test("verifySchema and server startup enforce required migrations, allow rollbac
 
   // Server refuses local database URL in non-test dev mode (no STORAGE_DIR) before connecting.
   {
-    const child = runServer("0", { STORAGE_DIR: "" });
+    const child = runServer("0", { NODE_ENV: "development", STORAGE_DIR: "" });
     let stderr = "";
     child.stderr.on("data", (chunk) => (stderr += String(chunk)));
     const [code] = await new Promise<[number | null, NodeJS.Signals | null]>(
@@ -646,7 +646,7 @@ test("verifySchema and server startup enforce required migrations, allow rollbac
     assert.equal(code, 1);
     assert.equal(stdout.includes("CMS ready"), false);
     assert.match(stderr, /startup_failed/);
-    assert.match(stderr, /pnpm db:migrate/);
+    assert.match(stderr, /missing required migrations/);
     assert.equal(stderr.includes(secret), false);
     assert.equal(stderr.includes(url.href), false);
   }
@@ -873,7 +873,8 @@ test("storage requires bucket configuration unless tests provide an explicit loc
   assert.throws(
     () =>
       storage(undefined, {
-        RAILWAY_PROJECT_ID: "proj_1",
+        RAILWAY_PROJECT_ID: "4aca05eb-4793-4607-b6d1-fbfa4b0087b4",
+        RAILWAY_ENVIRONMENT_ID: "e48e3940-d2e1-4d5a-9b4e-5f07aebd9cab",
         STORAGE_DIR: "/tmp/cms-test-storage",
       }),
     /Bucket configuration required/,
@@ -884,7 +885,7 @@ test("storage requires bucket configuration unless tests provide an explicit loc
   );
 });
 
-test("describeDatabaseTarget, host classifiers, and validateStartupConfig fail closed without leaking credentials", () => {
+test("describeDatabaseTarget and validateStartupConfig fail closed without leaking credentials", () => {
   const railwayPublic =
     "postgresql://postgres:supersecret@shinkansen.proxy.rlwy.net:32122/railway?sslmode=require";
   const railwayInternal =
@@ -899,26 +900,11 @@ test("describeDatabaseTarget, host classifiers, and validateStartupConfig fail c
     "local-socket/cms_local",
   );
   assert.equal(
-    describeDatabaseTarget(
-      "host=localhost port=5432 dbname=cms_local password=secret",
-    ),
-    "localhost:5432/cms_local",
-  );
-  assert.equal(
     describeDatabaseTarget(railwayPublic).includes("supersecret"),
     false,
   );
 
-  assert.equal(isLocalDatabaseUrl(railwayPublic), false);
-  assert.equal(isLocalDatabaseUrl(railwayInternal), false);
-  assert.equal(isLocalDatabaseUrl("postgresql://localhost/cms_local"), true);
-  assert.equal(isLocalDatabaseUrl("postgresql://127.0.0.1/postgres"), true);
-  assert.equal(isLocalDatabaseUrl("postgresql:///cms_local?host=/tmp"), true);
-  assert.equal(isLocalDatabaseUrl("host=127.0.0.1 dbname=cms_local"), true);
-  assert.equal(isRailwayInternalDatabaseUrl(railwayInternal), true);
-  assert.equal(isRailwayInternalDatabaseUrl(railwayPublic), false);
-
-  const validDevEnv = {
+  const dev = {
     DATABASE_URL: railwayPublic,
     SESSION_SECRET: "s".repeat(32),
     BUCKET: "files-dev",
@@ -927,6 +913,7 @@ test("describeDatabaseTarget, host classifiers, and validateStartupConfig fail c
     ACCESS_KEY_ID: "ak_test",
     SECRET_ACCESS_KEY: "sk_test",
   };
+  const validDevEnv = { ...dev, CMS_DEV_TARGET: devTarget(dev) };
   const cfg = validateStartupConfig(validDevEnv);
   assert.equal(cfg.databaseTarget, "shinkansen.proxy.rlwy.net:32122/railway");
   assert.equal(cfg.bucket, "files-dev");
@@ -966,7 +953,8 @@ test("describeDatabaseTarget, host classifiers, and validateStartupConfig fail c
   // Railway runtime allows private internal DB host.
   const prodCfg = validateStartupConfig({
     ...validDevEnv,
-    RAILWAY_PROJECT_ID: "proj_1",
+    RAILWAY_PROJECT_ID: "4aca05eb-4793-4607-b6d1-fbfa4b0087b4",
+    RAILWAY_ENVIRONMENT_ID: "e48e3940-d2e1-4d5a-9b4e-5f07aebd9cab",
     DATABASE_URL: railwayInternal,
   });
   assert.equal(prodCfg.secure, true);
@@ -977,10 +965,63 @@ test("describeDatabaseTarget, host classifiers, and validateStartupConfig fail c
 
   // Explicit test STORAGE_DIR allows local loopback DB without S3 credentials.
   const testCfg = validateStartupConfig({
+    NODE_ENV: "test",
     DATABASE_URL: "postgresql://127.0.0.1/cms_test_1",
     SESSION_SECRET: "s".repeat(32),
     STORAGE_DIR: "/tmp/cms-test-storage",
   });
   assert.equal(testCfg.databaseTarget, "127.0.0.1/cms_test_1");
   assert.equal(testCfg.bucket, undefined);
+});
+
+test("only explicit loopback test databases can be used for destructive fixtures", () => {
+  for (const host of ["localhost", "127.0.0.1", "[::1]"])
+    assert.equal(
+      validateTestUrl(`postgresql://${host}:5432/postgres`).hostname,
+      host,
+    );
+  for (const raw of [
+    "postgresql://other.invalid/postgres",
+    "postgresql://127.0.0.1/postgres?host=other.invalid",
+    "postgresql://127.0.0.1/postgres?dbname=other",
+    "https://localhost/postgres",
+    "postgres:///postgres",
+    "invalid",
+  ])
+    assert.throws(() => validateTestUrl(raw), /loopback/);
+});
+
+test("server and admin both reject dev target mixups before connecting", () => {
+  const dev = {
+    DATABASE_URL:
+      "postgresql://dev.proxy.rlwy.net:12345/railway?sslmode=require",
+    BUCKET: "files-dev",
+    ENDPOINT: "https://t3.storageapi.dev",
+    REGION: "iad",
+    ACCESS_KEY_ID: "test",
+    SECRET_ACCESS_KEY: "test",
+    SESSION_SECRET: "x".repeat(32),
+  };
+  const synced = { ...dev, CMS_DEV_TARGET: devTarget(dev) };
+  for (const override of [
+    { BUCKET: "production-files-example" },
+    { BUCKET: "files-other" },
+    { ENDPOINT: "https://other.invalid" },
+    { REGION: "other" },
+    { DATABASE_URL: dev.DATABASE_URL.replace("12345", "43210") },
+    { DATABASE_URL: dev.DATABASE_URL + "&host=other.invalid" },
+    { DATABASE_URL: dev.DATABASE_URL.replace("require", "disable") },
+    { STORAGE_DIR: "/tmp/files", BUCKET: "" },
+    {
+      NODE_ENV: "test",
+      STORAGE_DIR: "/tmp/files",
+      DATABASE_URL: "postgresql://localhost/cms_test_1",
+    },
+  ]) {
+    for (const validate of [
+      validateStartupConfig,
+      validateDatabaseTargetForEnv,
+    ])
+      assert.throws(() => validate({ ...synced, ...override }), ConfigError);
+  }
 });

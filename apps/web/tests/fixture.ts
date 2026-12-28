@@ -1,3 +1,4 @@
+import { testAdminUrl } from "../server/test-database.ts";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -28,10 +29,7 @@ export async function fixture(
     };
   } = {},
 ) {
-  const adminURL = new URL(
-    process.env.CMS_TEST_ADMIN_URL ?? "postgresql://127.0.0.1/postgres",
-  );
-  assert(["localhost", "127.0.0.1", "[::1]"].includes(adminURL.hostname));
+  const adminURL = testAdminUrl();
   const admin = poolFor(adminURL.href),
     name = "cms_test_" + randomUUID().replaceAll("-", "");
   try {

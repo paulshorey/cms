@@ -10,7 +10,6 @@ import { storage } from "./files.ts";
 
 const { databaseUrl, databaseTarget } = validateDatabaseTargetForEnv(
   process.env,
-  { allowLocalFlag: true },
 );
 const pool = poolFor(databaseUrl);
 try {

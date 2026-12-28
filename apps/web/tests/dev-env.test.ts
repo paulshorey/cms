@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, stat, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { promisify } from "node:util";
+import { parseEnv, promisify } from "node:util";
 import {
   CMS_RAILWAY_DEV_ENVIRONMENT_ID,
   CMS_RAILWAY_PROJECT_ID,
+  CMS_RAILWAY_PROD_ENVIRONMENT_ID,
+  validateStartupConfig,
+  validateDatabaseTargetForEnv,
+} from "../server/config.ts";
+import {
   ensureRequiredSslMode,
-  extractShellSecret,
+  syncDevEnv,
   formatEnvValue,
   mergeEnvContent,
   parsePgToolMajorVersion,
@@ -19,25 +24,7 @@ import {
 
 const exec = promisify(execFile);
 
-test("extractShellSecret parses POSIX exports without executing shell commands", () => {
-  const file = [
-    "# comment",
-    "export OTHER_KEY=123",
-    "export RAILWAY_API_TOKEN='first-token'",
-    'export RAILWAY_API_TOKEN="second#token\\$value" # inline comment',
-    "PLAIN_VAL=abc#notcomment # trailing comment",
-  ].join("\n");
-
-  assert.equal(
-    extractShellSecret(file, "RAILWAY_API_TOKEN"),
-    "second#token$value",
-  );
-  assert.equal(extractShellSecret(file, "PLAIN_VAL"), "abc#notcomment");
-  assert.equal(extractShellSecret(file, "MISSING_KEY"), undefined);
-  assert.throws(() => extractShellSecret(file, "BAD;NAME"));
-});
-
-test("ensureRequiredSslMode validates Railway public URLs and enforces strong sslmode", () => {
+test("ensureRequiredSslMode validates Railway public URLs and requires encrypted transport", () => {
   assert.equal(
     ensureRequiredSslMode(
       "postgresql://postgres:pw@shinkansen.proxy.rlwy.net:32122/railway",
@@ -226,4 +213,85 @@ test("resolveRailwayDevConfig resolves dev services and blocks production bucket
       resolveRailwayDevConfig("tok", mockFetch("production-files-should-fail")),
     /Refusing to sync production bucket/,
   );
+});
+
+const dev = {
+  DATABASE_URL: "postgresql://dev.proxy.rlwy.net:1000/railway?sslmode=require",
+  BUCKET: "files-dev",
+  REGION: "iad",
+  ENDPOINT: "https://t3.storageapi.dev",
+  ACCESS_KEY_ID: "test",
+  SECRET_ACCESS_KEY: "test",
+};
+
+test("sync installs the checked dev pair atomically and preserves working configuration if a probe fails", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cms-sync-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, ".env");
+  const success = async () => ({ newer: 0, schemaError: undefined });
+  await syncDevEnv(path, dev, success);
+  const initial = await readFile(path, "utf8");
+  const env = parseEnv(initial);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.equal(validateStartupConfig(env).bucket, dev.BUCKET);
+  await assert.rejects(
+    syncDevEnv(path, { ...dev, BUCKET: "files-new" }, async () => {
+      throw Error("no connectivity");
+    }),
+    /no connectivity/,
+  );
+  assert.equal(await readFile(path, "utf8"), initial);
+  await syncDevEnv(path, dev, success);
+  assert.equal(await readFile(path, "utf8"), initial);
+  for (const params of [
+    "&database=prod",
+    "&port=5432",
+    "&hostaddr=127.0.0.1",
+    "&sslmode=disable",
+    "&host=localhost",
+    "&options=foo",
+  ]) {
+    assert.throws(() =>
+      validateDatabaseTargetForEnv({
+        ...env,
+        DATABASE_URL: dev.DATABASE_URL + params,
+      }),
+    );
+  }
+  assert.throws(() => validateDatabaseTargetForEnv(dev), /pnpm env:sync/);
+  assert.throws(
+    () =>
+      validateDatabaseTargetForEnv({
+        ...env,
+        NODE_ENV: "test",
+        STORAGE_DIR: dir,
+        BUCKET: "",
+      }),
+    /loopback/,
+  );
+});
+
+test("deployed runtime must pair the private CMS database with the environment's bucket", () => {
+  const deployed = {
+    ...dev,
+    DATABASE_URL: "postgresql://postgres.railway.internal:5432/railway",
+    RAILWAY_PROJECT_ID: CMS_RAILWAY_PROJECT_ID,
+    RAILWAY_ENVIRONMENT_ID: CMS_RAILWAY_PROD_ENVIRONMENT_ID,
+    BUCKET: "production-files-example",
+  };
+  assert.doesNotThrow(() => validateDatabaseTargetForEnv(deployed));
+  for (const override of [
+    { RAILWAY_PROJECT_ID: "wrong-project" },
+    { RAILWAY_ENVIRONMENT_ID: CMS_RAILWAY_DEV_ENVIRONMENT_ID },
+    { RAILWAY_ENVIRONMENT_ID: "wrong-environment" },
+    { DATABASE_URL: dev.DATABASE_URL },
+    { DATABASE_URL: deployed.DATABASE_URL + "?host=other.invalid" },
+    { BUCKET: "files-dev" },
+    { ENDPOINT: "https://user:pass@example.invalid" },
+    { STORAGE_DIR: "/tmp" },
+    { NODE_ENV: "test" },
+  ])
+    assert.throws(() =>
+      validateDatabaseTargetForEnv({ ...deployed, ...override }),
+    );
 });
