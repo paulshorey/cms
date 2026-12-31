@@ -2,9 +2,11 @@ import { Picker } from "./picker";
 import {
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
+  type Ref,
 } from "react";
 import { DotsThree } from "@phosphor-icons/react";
 import { taskStatusSchema, type Item, type Fields } from "@cms/core/model";
@@ -172,16 +174,22 @@ function Recovery({ sync }: { sync: Sync }) {
   );
 }
 
+export type OutlineHandle = {
+  addRoot: () => void;
+};
+
 export function Outline({
   sync,
   mode,
   onChangeMode,
   onDirtyChange,
+  actionsRef,
 }: {
   sync: Sync;
   mode: ViewMode;
   onChangeMode: (next: ViewMode, selectedId?: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  actionsRef?: Ref<OutlineHandle>;
 }) {
   const [id, select] = useState<string | undefined>(() =>
     currentItemFromLocation(mode),
@@ -429,6 +437,10 @@ export function Outline({
     focus.current = true;
     go(blank.id, blank, "item");
   }
+
+  useImperativeHandle(actionsRef, () => ({
+    addRoot: () => add(null, false),
+  }));
 
   function discardBlankDraft(draftItemId: string): string | undefined {
     if (!draft || draft.id !== draftItemId || draft.body.trim()) return;

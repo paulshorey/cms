@@ -1,4 +1,4 @@
-import { pick } from "./picker.ts";
+import { headerAction, openAccountMenu, pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
@@ -6,9 +6,18 @@ import { chromium, firefox, webkit, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
 import { readArchive } from "../server/archive.ts";
 import type { Snapshot } from "@cms/core/model";
+const HEADER_MENU_ITEMS = new Set([
+  "Sync",
+  "Backup & restore",
+  "API keys",
+  "API docs",
+  "Account",
+  "Sign out",
+]);
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
-const click = (p: Page, name: string) => button(p, name).click();
+const click = (p: Page, name: string) =>
+  HEADER_MENU_ITEMS.has(name) ? headerAction(p, name) : button(p, name).click();
 async function chooseItemOption(p: Page, name: string) {
   await p.locator("main button.item-options").click();
   const menu = p.getByRole("dialog", { name: /^Options for / });
@@ -64,8 +73,11 @@ async function setup(t: TestContext) {
     username = "paul",
     password: string = f.password,
   ) {
-    if (!(await page.getByLabel("Password").isVisible()))
-      await click(page, "Sign in");
+    if (!(await page.getByLabel("Password").isVisible())) {
+      const inline = button(page, "Sign in");
+      if (await inline.isVisible()) await inline.click();
+      else await headerAction(page, "Sign in");
+    }
     await page.getByLabel("Username").fill(username);
     await page.getByLabel("Password").fill(password);
     await page.locator("form").getByRole("button", { name: "Sign in" }).click();
@@ -229,17 +241,18 @@ test("first visits share a writer, stale discard checks, failed saves block cros
     reader = writer === p ? q : p;
   await text(writer).fill("Local draft");
   await count(reader, "1 item, 0 files");
-  await reader.getByText("Temporary", { exact: true }).click();
+  await button(reader, "Workspace").click();
   await click(reader, "Discard anonymous content");
   await reader
     .getByRole("dialog", { name: "Discard anonymous content?" })
     .waitFor();
-  // Pressing Escape dismisses the confirmation modal while leaving the expanded Temporary banner intact!
+  // Pressing Escape dismisses the confirmation modal while leaving the Temporary banner intact.
   await reader.keyboard.press("Escape");
   await reader
     .getByRole("dialog", { name: "Discard anonymous content?" })
     .waitFor({ state: "detached" });
-  await button(reader, "Discard anonymous content").waitFor();
+  await count(reader, "1 item, 0 files");
+  await button(reader, "Workspace").click();
   await click(reader, "Discard anonymous content");
   await chooseItemOption(writer, "+ Child");
   await text(writer).fill("Second");
@@ -445,7 +458,7 @@ test("guest switch hands off the saved revision and offline file downloads survi
   assert.equal(download.suggestedFilename(), "ticket.txt");
   await p.reload();
   await count(p, "1 item, 1 file");
-  await p.locator("summary").click();
+  await button(p, "Workspace").click();
   await click(p, "Discard anonymous content");
   await click(p, "Discard permanently");
   await banner(p).waitFor({ state: "detached" });
@@ -755,4 +768,246 @@ test("six items and two files, image preview, branch ZIP and root order", async 
     ["Existing", "", "A", "B", "C", "D"],
   );
   assert.equal(result.attachments.length, 2);
+});
+
+test("anonymous workspace picker stays visible and prompts account creation for new workspaces", async (t) => {
+  const { p, origin } = await setup(t);
+  await p.setViewportSize({ width: 390, height: 840 });
+  await p.goto(origin);
+  await text(p).waitFor();
+
+  const workspace = button(p, "Workspace");
+  await workspace.waitFor();
+  assert.equal(await workspace.textContent(), "Temporary");
+
+  // Fresh guest sees the Workspace picker with Temporary selected and no Discard action yet.
+  await workspace.click();
+  const input = p.getByLabel("Find or create workspace");
+  await input.waitFor();
+  assert.equal(
+    await p.getByRole("option", { name: "Temporary", exact: true }).count(),
+    1,
+  );
+  assert.equal(await button(p, "Discard anonymous content").count(), 0);
+
+  // Submitting the existing "Temporary" workspace closes the picker without opening the account modal.
+  await input.fill("temporary");
+  await input.press("Enter");
+  await p
+    .getByRole("listbox", { name: "Workspace" })
+    .waitFor({ state: "hidden" });
+  assert.equal(
+    await p.getByRole("dialog", { name: "Create account" }).count(),
+    0,
+  );
+
+  // Typing a new workspace name and pressing Enter opens the Create account modal with a prompt.
+  await workspace.click();
+  await input.fill("Work");
+  await input.press("Enter");
+  const dialog = p.getByRole("dialog", { name: "Create account" });
+  await dialog.waitFor();
+  await dialog
+    .getByText(/Creating or switching workspaces requires an account/)
+    .waitFor();
+  await dialog.getByText(/“Work”/).waitFor();
+  assert.equal(
+    await dialog
+      .getByRole("tab", { name: "Create account", exact: true })
+      .getAttribute("aria-selected"),
+    "true",
+  );
+  const overflow = await p.evaluate(() => {
+    const dlg = document.querySelector("dialog");
+    return {
+      doc:
+        document.documentElement.scrollWidth >
+        document.documentElement.clientWidth,
+      dialog: dlg ? dlg.scrollWidth > dlg.clientWidth : true,
+    };
+  });
+  assert.deepEqual(overflow, { doc: false, dialog: false });
+
+  // Dismissing the modal clears the prompt so regular Sign in from the user menu opens cleanly.
+  await p.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  const guestMenu = await openAccountMenu(p);
+  await guestMenu
+    .getByRole("button", { name: "Create account", exact: true })
+    .waitFor();
+  await guestMenu
+    .getByRole("link", { name: "API docs", exact: true })
+    .waitFor();
+  await guestMenu.getByRole("button", { name: "Sign in", exact: true }).click();
+  const signInDialog = p.getByRole("dialog", { name: "Sign in" });
+  await signInDialog.waitFor();
+  assert.equal(
+    await signInDialog
+      .getByText(/Creating or switching workspaces requires an account/)
+      .count(),
+    0,
+  );
+  await click(p, "Close");
+  await signInDialog.waitFor({ state: "detached" });
+
+  // Once edits exist, the picker includes Discard anonymous content when idle, hides it while typing,
+  // and clicking Create “Travel” opens Create account so the guest can sign up and auto-merge.
+  await text(p).fill("Draft note");
+  await count(p, "1 item, 0 files");
+  await workspace.click();
+  await button(p, "Discard anonymous content").waitFor();
+  await input.fill("Travel");
+  assert.equal(await button(p, "Discard anonymous content").count(), 0);
+  await button(p, "Create “Travel”").click();
+  await dialog.waitFor();
+  await dialog.getByText(/“Travel”/).waitFor();
+  await dialog.getByText(/1 item, 0 files/).waitFor();
+  await dialog.getByLabel("Username").fill("pickeruser");
+  await dialog.getByLabel("Password").fill("picker pass!");
+  await dialog
+    .getByRole("button", { name: "Create account", exact: true })
+    .click();
+  await p.getByText(/Merged 1 item/).waitFor();
+  await load(p);
+  assert.equal(await workspace.textContent(), "Personal");
+});
+
+test("single-line header stays unwrapped across viewports, + jot.new adds root items, and user dropdown houses nav actions", async (t) => {
+  const { p, origin, login, snapshot } = await setup(t);
+  await p.goto(origin);
+  await text(p).waitFor();
+
+  const assertSingleLineHeader = async (width: number) => {
+    await p.setViewportSize({ width, height: 840 });
+    const metrics = await p.evaluate(() => {
+      const header = document.querySelector("header.app-header")!;
+      const hRect = header.getBoundingClientRect();
+      const visibleControls = Array.from(header.children).filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 4 && r.height > 4;
+      });
+      const mids = visibleControls.map((el) => {
+        const r = el.getBoundingClientRect();
+        return r.top + r.height / 2;
+      });
+      const spread = mids.length ? Math.max(...mids) - Math.min(...mids) : 0;
+      const status = header.querySelector(".header-status")!;
+      const sRect = status.getBoundingClientRect();
+      const menuBtn = header.querySelector(".header-menu-trigger")!;
+      const mRect = menuBtn.getBoundingClientRect();
+      return {
+        docOverflow:
+          document.documentElement.scrollWidth >
+          document.documentElement.clientWidth,
+        headerOverflow: header.scrollWidth > header.clientWidth,
+        headerHeight: hRect.height,
+        spread,
+        statusWidth: sRect.width,
+        menuRightGap: Math.abs(hRect.right - mRect.right),
+      };
+    });
+    assert.equal(metrics.docOverflow, false, `doc overflow at ${width}px`);
+    assert.equal(
+      metrics.headerOverflow,
+      false,
+      `header overflow at ${width}px`,
+    );
+    assert(
+      metrics.headerHeight < 64,
+      `header should stay single-line at ${width}px (got ${metrics.headerHeight}px)`,
+    );
+    assert(
+      metrics.spread <= 3,
+      `header controls wrapped at ${width}px (midline spread ${metrics.spread}px)`,
+    );
+    assert(
+      metrics.menuRightGap <= 24,
+      `account menu trigger should sit at right edge at ${width}px`,
+    );
+    if (width <= 600) {
+      assert(
+        metrics.statusWidth <= 2,
+        `header status should hide visually at ${width}px (got ${metrics.statusWidth}px)`,
+      );
+    } else {
+      assert(
+        metrics.statusWidth > 20,
+        `header status should display at ${width}px (got ${metrics.statusWidth}px)`,
+      );
+    }
+  };
+
+  // Verify + jot.new button replaces "✳ Outline" and includes a bold SVG add icon.
+  const jotBtn = button(p, "jot.new");
+  await jotBtn.waitFor();
+  assert.equal((await p.locator("header svg").count()) >= 4, true);
+  assert.equal(await p.locator("header").getByText("Outline").count(), 0);
+
+  for (const width of [1280, 680, 390, 320]) {
+    await assertSingleLineHeader(width);
+  }
+
+  // Guest clicking + jot.new from a nested child in a focused branch adds a new item at workspace root.
+  await p.setViewportSize({ width: 1280, height: 840 });
+  await text(p).fill("Parent folder");
+  await count(p, "1 item, 0 files");
+  await chooseItemOption(p, "+ Child");
+  await text(p).fill("Nested child");
+  await count(p, "2 items, 0 files");
+  await chooseItemOption(p, "Focus branch");
+  await jotBtn.click();
+  await text(p).fill("Guest root item");
+  await count(p, "3 items, 0 files");
+
+  // Guest user menu contains Create account, Sign in, and API docs (and closes on Escape).
+  const guestMenu = await openAccountMenu(p);
+  await guestMenu
+    .getByRole("button", { name: "Create account", exact: true })
+    .waitFor();
+  await guestMenu
+    .getByRole("button", { name: "Sign in", exact: true })
+    .waitFor();
+  await guestMenu
+    .getByRole("link", { name: "API docs", exact: true })
+    .waitFor();
+  await p.keyboard.press("Escape");
+  await guestMenu.waitFor({ state: "detached" });
+
+  // Sign in, merge, and verify signed-in single-line header + jot.new root creation + user menu.
+  await login();
+  await load(p);
+  await click(p, "Merge to Personal");
+  await click(p, "Confirm merge");
+  await p.getByText(/Merged 3 items/).waitFor();
+  for (const width of [1280, 680, 390, 320]) {
+    await assertSingleLineHeader(width);
+  }
+
+  // Verify Guest root item was merged at workspace root, then add another root item via + jot.new while signed in.
+  await p.setViewportSize({ width: 1280, height: 840 });
+  await click(p, "Nested child");
+  await jotBtn.click();
+  await text(p).fill("Signed-in root item");
+  await headerAction(p, "Sync");
+  await load(p);
+  const s = await snapshot();
+  const guestRoot = s.items.find((i) => i.body === "Guest root item");
+  const signedInRoot = s.items.find((i) => i.body === "Signed-in root item");
+  assert.equal(guestRoot?.parentId, null);
+  assert.equal(signedInRoot?.parentId, null);
+
+  // Verify signed-in user menu houses all nav actions cleanly.
+  const userMenu = await openAccountMenu(p);
+  for (const label of [
+    "Sync",
+    "Backup & restore",
+    "API keys",
+    "Account",
+    "Sign out",
+  ]) {
+    await userMenu.getByRole("button", { name: label, exact: true }).waitFor();
+  }
+  await userMenu.getByRole("link", { name: "API docs", exact: true }).waitFor();
+  await p.keyboard.press("Escape");
+  await userMenu.waitFor({ state: "detached" });
 });

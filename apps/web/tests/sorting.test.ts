@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { chromium, firefox, webkit, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
+import { headerAction } from "./picker.ts";
 import { compareDates, between, freshDate, sortedTree } from "@cms/core/order";
 import type { Snapshot } from "@cms/core/model";
 import { apply } from "../src/tree.ts";
@@ -387,7 +388,7 @@ test("T23 · Sidebar drag toggle, pointer and keyboard moves, offline replay and
   await row(p, y).waitFor();
   assert.deepEqual(await order(), [a, x, y, d, b]);
   await p.context().setOffline(false);
-  await button(p, "Sync").click();
+  await headerAction(p, "Sync");
   await synced();
   const state = await snapshot();
   assert.equal(state.items.find((i) => i.id === a)?.childSort, "name-desc");
@@ -435,7 +436,7 @@ test("T23 · Sidebar drag toggle, pointer and keyboard moves, offline replay and
   await choose(p, "Sort workspace", "Date created");
   await send(c.w, version, "setRootSort", { mode: "modified" });
   await p.context().setOffline(false);
-  await button(p, "Sync").click();
+  await headerAction(p, "Sync");
   const conflict = p.getByRole("heading", {
     name: "Review setRootSort · sorting changed",
   });
@@ -468,7 +469,7 @@ test("T23 · Sidebar drag toggle, pointer and keyboard moves, offline replay and
   await row(p, x).locator("textarea.sidebar-edit").press("Escape");
   await send(x, beforeReset.version, "setText", { body: "Camping remotely" });
   await p.context().setOffline(false);
-  await button(p, "Sync").click();
+  await headerAction(p, "Sync");
   await p
     .getByRole("heading", { name: "Review setSort · sorting changed" })
     .waitFor();

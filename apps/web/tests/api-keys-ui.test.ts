@@ -1,4 +1,4 @@
-import { pick } from "./picker.ts";
+import { headerAction, pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -15,9 +15,18 @@ const sampleSmsConfig: SmsConfig = {
   to: "+15557654321",
 };
 
+const HEADER_MENU_ITEMS = new Set([
+  "Sync",
+  "Backup & restore",
+  "API keys",
+  "API docs",
+  "Account",
+  "Sign out",
+]);
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
-const click = (p: Page, name: string) => button(p, name).click();
+const click = (p: Page, name: string) =>
+  HEADER_MENU_ITEMS.has(name) ? headerAction(p, name) : button(p, name).click();
 const load = (p: Page) =>
   p
     .getByRole("status")
@@ -5245,7 +5254,15 @@ test("background Sync authentication loss immediately invalidates open API-key p
 
   // O2: When a second Modal is stacked over an open Modal, Escape dismisses ONLY the topmost active dialog!
   await p.evaluate(() => {
-    const btns = Array.from(document.querySelectorAll("header button"));
+    document
+      .querySelector<HTMLButtonElement>("header button.header-menu-trigger")
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await p.locator(".header-menu-panel").waitFor();
+  await p.evaluate(() => {
+    const btns = Array.from(
+      document.querySelectorAll(".header-menu-panel button"),
+    );
     btns
       .find((b) => b.textContent?.trim() === "Account")
       ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -7704,7 +7721,8 @@ test("confirmed authentication loss forgets offline user/last identity immediate
     });
     await offlineTab.goto(origin);
     await offlineTab
-      .getByRole("button", { name: "Sign in", exact: true })
+      .getByRole("button", { name: "Workspace", exact: true })
+      .filter({ hasText: "Temporary" })
       .waitFor();
     assert.equal(
       await offlineTab.getByText("Paul private offline-cached note").count(),
@@ -7725,7 +7743,8 @@ test("confirmed authentication loss forgets offline user/last identity immediate
     });
     await unavailableTab.goto(origin);
     await unavailableTab
-      .getByRole("button", { name: "Sign in", exact: true })
+      .getByRole("button", { name: "Workspace", exact: true })
+      .filter({ hasText: "Temporary" })
       .waitFor();
     assert.equal(
       await unavailableTab

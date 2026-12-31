@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 import { buildAgentSkillMarkdown, buildLlmsTxt } from "@cms/core/docs";
 import { fixture } from "./fixture.ts";
+import { headerAction } from "./picker.ts";
 
 test("GET /docs/skill.md and GET /llms.txt serve live-origin Markdown and plain text", async (t) => {
   const f = await fixture(t);
@@ -125,14 +126,14 @@ test("API docs page renders publicly, toggles collapsible AI agent skill, copies
   await page.getByRole("status").filter({ hasText: "Synced" }).waitFor();
 
   // Check API keys modal link
-  await page.getByRole("button", { name: "API keys", exact: true }).click();
+  await headerAction(page, "API keys");
   const modalLink = page.getByRole("link", { name: /API & AI Agent docs/ });
   await modalLink.waitFor();
   assert.equal(await modalLink.getAttribute("href"), "/docs");
   await page.getByRole("button", { name: "Close", exact: true }).click();
 
-  // Check workspace header link to /docs
-  await page.getByRole("link", { name: "API docs", exact: true }).click();
+  // Check workspace header menu link to /docs
+  await headerAction(page, "API docs");
   await page
     .getByRole("heading", { name: "Integrate Outline CMS", exact: true })
     .waitFor();
