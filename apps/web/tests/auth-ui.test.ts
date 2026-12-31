@@ -124,10 +124,7 @@ test("create account without temporary edits provisions Personal workspace and s
   assert.equal(await banner(p).count(), 0);
   await p.getByLabel("Workspace", { exact: true }).waitFor();
   assert.equal(
-    await p
-      .getByLabel("Workspace", { exact: true })
-      .locator("option")
-      .textContent(),
+    await p.getByLabel("Workspace", { exact: true }).textContent(),
     "Personal",
   );
   await click(p, "+ New item");
@@ -535,10 +532,7 @@ test("Sign in / Create account tab switcher works on /login, workspace gate and 
   await load(p);
   assert.equal(new URL(p.url()).pathname, "/");
   assert.equal(
-    await p
-      .getByLabel("Workspace", { exact: true })
-      .locator("option")
-      .textContent(),
+    await p.getByLabel("Workspace", { exact: true }).textContent(),
     "Personal",
   );
   await click(p, "Sign out");

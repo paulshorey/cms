@@ -596,7 +596,12 @@ test("subtree-scoped API keys, atomic POST W/commands/batch, and archived-item d
         mutationId: randomUUID(),
         itemId: secret1,
         baseVersion: "0",
-        data: { parentId: privId, body: "Secret tax ID", targetId: post1 },
+        data: {
+          parentId: privId,
+          body: "Secret tax ID",
+          targetId: post1,
+          taskStatus: "Private status",
+        },
       },
       {
         op: "setLink",
@@ -767,6 +772,20 @@ test("subtree-scoped API keys, atomic POST W/commands/batch, and archived-item d
     [pubId, post1],
   );
   assert.deepEqual(snapSub.body.links, []);
+  assert.equal(snapSub.body.taskStatuses, undefined);
+  for (const taskStatus of ["Private status", "New label"]) {
+    const result = await bearer(subWrite.token, `${paul.path}/commands`, {
+      body: {
+        op: "setFields",
+        mutationId: randomUUID(),
+        itemId: post1,
+        baseVersion: "2",
+        data: { taskStatus },
+      },
+    });
+    assert.equal(result.status, 403);
+    assert.equal(result.body.code, "insufficient_scope");
+  }
   const subEtag = snapSub.headers.get("etag")!;
   assert.ok(subEtag.includes(pubId));
   assert.equal(

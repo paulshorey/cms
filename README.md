@@ -32,6 +32,10 @@ pnpm dev
 
 ## Views & editing
 
+Use the workspace name in the header to switch workspaces. While online, type a new name and press **Enter** or click **Create** to open it. Use the adjacent view picker to switch between **Item** and **Preview**. In either picker, use the arrow keys to move, **Enter** to choose, and **Escape** to cancel.
+
+Under **Details → Task**, choose **Open**, **Done**, or type a custom status such as **Waiting for feedback**. Saved choices stay available throughout the workspace even after the last item using them changes. Only **Done** completes a task. **No task** removes its status and due date.
+
 The global outline sidebar (`<aside>`) stays visible on both **Item** and **Preview** views. It is resizable by dragging the divider between the sidebar and main content (or using `←`/`→`/`Home` with the divider focused), opens expanded with compact indentation per level, and keeps ancestors visible during search.
 
 - **Global outline sidebar:**

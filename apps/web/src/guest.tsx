@@ -1,3 +1,4 @@
+import { ViewPicker } from "./picker";
 import { useEffect, useLayoutEffect, useReducer, useState } from "react";
 import type { Identity } from "@cms/core/model";
 import { Auth, authModalTitle, type AuthMode } from "./auth";
@@ -229,20 +230,7 @@ export function Temporary({
         ) : (
           <strong>Temporary</strong>
         )}
-        <div className="view-switch" role="group" aria-label="View">
-          {(["item", "preview"] as const).map((t) => (
-            <button
-              key={t}
-              aria-pressed={mode === t}
-              disabled={warning}
-              onClick={() => {
-                if (mode !== t) view(t);
-              }}
-            >
-              {{ item: "Item", preview: "Preview" }[t]}
-            </button>
-          ))}
-        </div>
+        <ViewPicker mode={mode} disabled={warning} onSelect={view} />
         <span className="spacer" />
         <small role="status">
           {warning

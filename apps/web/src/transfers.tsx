@@ -1,3 +1,4 @@
+import { workspaceOptions, Picker } from "./picker";
 import { useEffect, useRef, useState } from "react";
 import type {
   ExportScope,
@@ -379,18 +380,17 @@ export function Transfers({
                 {mode === "backup"
                   ? "Workspace to back up"
                   : "Restore into workspace"}
-                <select
-                  value={workspace}
-                  onChange={(e) =>
-                    navigate({ ...intent, workspace: e.target.value })
+                <Picker
+                  label={
+                    mode === "backup"
+                      ? "Workspace to back up"
+                      : "Restore into workspace"
                   }
-                >
-                  {me.workspaces.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name} · {w.role} · {w.id.slice(0, 6)}
-                    </option>
-                  ))}
-                </select>
+                  searchable
+                  value={workspace}
+                  onSelect={(id) => navigate({ ...intent, workspace: id })}
+                  options={workspaceOptions(me.workspaces)}
+                />
               </label>
             )}
             {mode === "backup" ? (

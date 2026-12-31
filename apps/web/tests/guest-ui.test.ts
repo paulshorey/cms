@@ -1,3 +1,4 @@
+import { pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
@@ -111,6 +112,10 @@ test("temporary tree, offline ZIP, rejected login and confirmed nested merge wit
   await shot(p, "landing");
   await context.setOffline(true);
   await text(p).fill("Trip");
+  await click(p, "Task");
+  const task = p.getByLabel("Find or create task");
+  await task.fill("Planning");
+  await task.press("Enter");
   await count(p, "1 item, 0 files");
   await p.getByLabel("Number", { exact: true }).fill("0.00");
   await text(p).focus();
@@ -129,8 +134,12 @@ test("temporary tree, offline ZIP, rejected login and confirmed nested merge wit
   await count(p, "4 items, 1 file");
   await p.reload();
   await count(p, "4 items, 1 file");
-  await click(p, "Preview");
+  await pick(p, "View", "preview");
   await p.locator(".preview-item").nth(3).waitFor();
+  await p
+    .locator(".facts")
+    .getByText(/Planning/)
+    .waitFor();
   await shot(p, "guest");
   const [download] = await Promise.all([
     p.waitForEvent("download"),
@@ -150,6 +159,7 @@ test("temporary tree, offline ZIP, rejected login and confirmed nested merge wit
     workspaces: 1,
   });
   assert.equal(archive.forest[0].nodes[0].numberValue, "0.00");
+  assert.equal(archive.forest[0].nodes[0].taskStatus, "Planning");
   assert.deepEqual(writes, []);
   await context.setOffline(false);
   await login(p, "paul", "bad");
@@ -161,10 +171,15 @@ test("temporary tree, offline ZIP, rejected login and confirmed nested merge wit
   await count(p, "4 items, 1 file");
   assert.equal((await snapshot()).items.length, 0);
   assert.equal((await snapshot(w)).items.length, 1);
-  await p.getByLabel("Workspace", { exact: true }).selectOption(w);
+  await pick(p, "Workspace", w);
   await button(p, "Merge to Travel").waitFor();
   await click(p, "Add to folder");
-  await p.getByLabel("Parent item").selectOption(parent);
+  await button(p, "Parent item").click();
+  await p.getByLabel("Find parent item").press("Escape");
+  await p
+    .getByRole("listbox", { name: "Parent item" })
+    .waitFor({ state: "hidden" });
+  await pick(p, "Parent item", parent);
   await p.getByText("Travel / April").waitFor();
   await shot(p, "choose");
   await loseResponse(p, "/commit$");
@@ -173,6 +188,7 @@ test("temporary tree, offline ZIP, rejected login and confirmed nested merge wit
   await banner(p).waitFor({ state: "detached" });
   const result = await snapshot(w);
   assert.equal(result.items.length, 5);
+  assert.deepEqual(result.taskStatuses, ["Planning"]);
   const item = (body: string) => result.items.find((i) => i.body === body)!;
   assert.deepEqual(
     result.items.filter((i) => i.parentId === parent).map((i) => i.body),
@@ -413,7 +429,7 @@ test("guest switch hands off the saved revision and offline file downloads survi
   );
   assert((await text(p).getAttribute("readonly")) !== null);
   await context.setOffline(true);
-  await click(q, "Preview");
+  await pick(q, "View", "preview");
   const [download] = await Promise.all([
     q.waitForEvent("download"),
     q.getByRole("link", { name: "ticket.txt" }).click(),
@@ -594,14 +610,25 @@ test("read-only destinations stay disabled and a delayed upload can be cancelled
   await count(p, "1 item, 1 file");
   await login();
   await load(p);
-  await p.getByLabel("Workspace", { exact: true }).selectOption(shared.w);
+  // Both accounts call their workspace Personal. Require an explicit choice.
+  await button(p, "Workspace").click();
+  const search = p.getByLabel("Find or create workspace");
+  await search.fill("personal");
+  await search.press("Enter");
+  await p.getByText("Choose a match below.").waitFor();
+  assert.equal(await p.getByRole("option").count(), 2);
+  await search.press("Escape");
+  await pick(p, "Workspace", shared.w);
+  await button(p, "Workspace")
+    .filter({ hasText: shared.w.slice(0, 6) })
+    .waitFor();
   await p.getByText(/This workspace is read-only/).waitFor();
   assert(await button(p, "Merge to Personal").isDisabled());
   await click(p, "Add to folder");
-  await p.getByRole("dialog").getByLabel("Workspace").selectOption(c.w);
+  await pick(p.getByRole("dialog"), "Workspace", c.w);
   await p.getByText(/No items here yet/).waitFor();
   await click(p, "Cancel");
-  await p.getByLabel("Workspace", { exact: true }).selectOption(c.w);
+  await pick(p, "Workspace", c.w);
   await p.waitForURL(origin + "/w/" + c.w);
   await load(p);
   await p.evaluate(() => {
@@ -704,7 +731,7 @@ test("six items and two files, image preview, branch ZIP and root order", async 
   }
   await count(p, "6 items, 2 files");
   await shot(p, "mobile");
-  await click(p, "Preview");
+  await pick(p, "View", "preview");
   await p.waitForFunction(
     () => document.querySelector("img")?.naturalWidth === 1,
   );

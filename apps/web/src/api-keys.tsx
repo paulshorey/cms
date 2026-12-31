@@ -1,3 +1,4 @@
+import { Picker } from "./picker";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   label,
@@ -1722,21 +1723,24 @@ export function ApiKeysModal({
           </label>
           <label>
             Permission
-            <select
+            <Picker<ApiKeyScope>
+              label="Permission"
               value={scope}
-              onChange={(e) => {
+              onSelect={(next) => {
                 createDraftGenRef.current += 1;
                 setCurrentPassword("");
                 setPendingScopeReview(false);
-                setScope(e.target.value as ApiKeyScope);
+                setScope(next);
               }}
-            >
-              <option value="read">Read only (active items &amp; files)</option>
-              <option value="write">
-                Read &amp; write (items, batch edits, files, archived &amp;
-                history)
-              </option>
-            </select>
+              options={[
+                { id: "read", label: "Read only (active items & files)" },
+                {
+                  id: "write",
+                  label:
+                    "Read & write (items, batch edits, files, archived & history)",
+                },
+              ]}
+            />
           </label>
           <label className="check">
             <input
@@ -1780,38 +1784,46 @@ export function ApiKeysModal({
             <>
               <label>
                 Subtree scope
-                <select
+                <Picker
+                  label="Subtree scope"
+                  searchable
                   value={displayRootValue}
                   disabled={
                     subtreeState !== "ready" ||
                     (subtreeOptions.length === 0 && !missingSelectedSubtree)
                   }
-                  onChange={(e) =>
-                    setWorkspaceRoot(singleWorkspaceId, e.target.value)
-                  }
-                >
-                  <option value="">
-                    {subtreeState === "idle" || subtreeState === "loading"
-                      ? "Entire workspace (loading items…)"
-                      : subtreeState === "ready" && subtreeOptions.length === 0
-                        ? "Entire workspace (no items yet)"
-                        : "Entire workspace"}
-                  </option>
-                  {displayRootValue && !selectedSubtreeOption && (
-                    <option value={displayRootValue}>
-                      {subtreeState === "ready"
-                        ? "Previously selected subtree (unavailable — choose a new scope)"
-                        : subtreeState === "error"
-                          ? "Previously selected subtree (couldn’t verify)"
-                          : "Previously selected subtree (loading items…)"}
-                    </option>
-                  )}
-                  {subtreeOptions.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.text}
-                    </option>
-                  ))}
-                </select>
+                  onSelect={(id) => setWorkspaceRoot(singleWorkspaceId, id)}
+                  options={[
+                    {
+                      id: "",
+                      label:
+                        subtreeState === "idle" || subtreeState === "loading"
+                          ? "Entire workspace (loading items…)"
+                          : subtreeState === "ready" &&
+                              subtreeOptions.length === 0
+                            ? "Entire workspace (no items yet)"
+                            : "Entire workspace",
+                    },
+                    ...(displayRootValue && !selectedSubtreeOption
+                      ? [
+                          {
+                            id: displayRootValue,
+                            disabled: true,
+                            label:
+                              subtreeState === "ready"
+                                ? "Previously selected subtree (unavailable — choose a new scope)"
+                                : subtreeState === "error"
+                                  ? "Previously selected subtree (couldn’t verify)"
+                                  : "Previously selected subtree (loading items…)",
+                          },
+                        ]
+                      : []),
+                    ...subtreeOptions.map((opt) => ({
+                      id: opt.id,
+                      label: opt.text,
+                    })),
+                  ]}
+                />
               </label>
               {missingSelectedSubtree && (
                 <small role="alert">
@@ -1851,19 +1863,21 @@ export function ApiKeysModal({
           )}
           <label>
             Expiration
-            <select
+            <Picker
+              label="Expiration"
               value={expiresInDays}
-              onChange={(e) => {
+              onSelect={(days) => {
                 createDraftGenRef.current += 1;
                 setCurrentPassword("");
-                setExpiresInDays(e.target.value);
+                setExpiresInDays(days);
               }}
-            >
-              <option value="30">30 days</option>
-              <option value="90">90 days</option>
-              <option value="365">1 year</option>
-              <option value="">No expiration</option>
-            </select>
+              options={[
+                { id: "30", label: "30 days" },
+                { id: "90", label: "90 days" },
+                { id: "365", label: "1 year" },
+                { id: "", label: "No expiration" },
+              ]}
+            />
           </label>
           <label>
             Current password

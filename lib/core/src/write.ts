@@ -20,6 +20,7 @@ import {
 } from "./read.ts";
 import {
   applyFields,
+  isCustomTaskStatus,
   emptyFields,
   type Item,
   type RequestCommand,
@@ -167,7 +168,13 @@ async function enforceSubtreeCommand(
   rootVerified = false,
 ) {
   if (!rootVerified) await active(db, w, rootItemId);
-  if (c.op === "setRootSort") throw new Fault(403, "insufficient_scope");
+  // A subtree key cannot register a workspace label or probe its existence.
+  if (
+    c.op === "setRootSort" ||
+    ((c.op === "create" || c.op === "setFields") &&
+      isCustomTaskStatus(c.data.taskStatus))
+  )
+    throw new Fault(403, "insufficient_scope");
   const creating =
     c.op === "create" || (c.op === "upload" && c.baseVersion === "0");
   if (creating) {

@@ -42,6 +42,8 @@ export function migrationBase(files: Migration[], sha?: string) {
 // Check the public schema dump from the local test database only.
 export function assertSchemaContract(schema: string) {
   for (const invariant of [
+    "workspace_task_statuses_pkey PRIMARY KEY (workspace_id, label)",
+    "CREATE TRIGGER register_task_status BEFORE INSERT OR UPDATE OF task_status ON public.items",
     "CREATE TABLE public.workspace_editor_leases (",
     "workspace_editor_leases_pkey PRIMARY KEY (workspace_id, account_id)",
     "CREATE UNIQUE INDEX accounts_auth_subject_lower_idx",

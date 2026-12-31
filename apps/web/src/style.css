@@ -34,7 +34,6 @@ h3 {
   margin: 1.65rem 0 0.7rem;
 }
 button,
-select,
 input,
 textarea {
   font: inherit;
@@ -46,8 +45,7 @@ textarea {
   border-radius: 8px;
   color: inherit;
 }
-button,
-select {
+button {
   cursor: pointer;
   font-size: 0.91rem;
 }
@@ -55,8 +53,7 @@ button:hover:not(:disabled) {
   background: #e1ede4;
 }
 button:disabled,
-input:disabled,
-select:disabled {
+input:disabled {
   opacity: 0.58;
   cursor: default;
 }
@@ -566,8 +563,7 @@ button.quiet:hover:not(:disabled) {
     min-height: clamp(260px, 50dvh, 460px);
   }
   input,
-  textarea,
-  select {
+  textarea {
     font-size: 16px;
   }
   fieldset,
@@ -951,7 +947,7 @@ button.quiet:hover:not(:disabled) {
   accent-color: var(--green);
   flex-shrink: 0;
 }
-.transfer select {
+.transfer .picker-trigger {
   width: 100%;
   background: #fcfdfb;
 }
@@ -2038,4 +2034,82 @@ button.quiet:hover:not(:disabled) {
     font-size: 0.86rem;
     padding: 0.45rem 0.5rem 0.45rem 0.7rem;
   }
+}
+
+.picker-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  text-align: left;
+  gap: 0.55rem;
+}
+.picker-trigger span {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.picker-trigger svg,
+.picker-panel svg {
+  flex-shrink: 0;
+}
+header .picker-trigger {
+  font-weight: 550;
+  max-width: min(15rem, 42vw);
+  color: var(--green);
+  padding-inline: 0.6rem;
+}
+.picker-trigger[aria-expanded="true"] {
+  background: #edf5ee;
+  border-color: #91b09a;
+}
+.picker-panel {
+  width: min(19rem, 90vw);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.42rem;
+  max-height: min(26rem, 55dvh);
+  color: #263b33;
+  font:
+    400 0.93rem system-ui,
+    sans-serif;
+  overflow-wrap: anywhere;
+}
+.picker-panel:not(:has(input)) {
+  width: min(13rem, 90vw);
+}
+.picker-panel [role="listbox"] {
+  overflow-y: auto;
+  min-height: 0;
+}
+.picker-panel .menu-item {
+  padding: 0.55rem;
+  font-size: inherit;
+  white-space: pre-wrap;
+}
+.picker-panel .menu-item:focus-visible {
+  outline-offset: -2px;
+}
+.picker-panel [aria-selected="true"] {
+  background: #edf5ee;
+  font-weight: 600;
+  color: var(--green);
+}
+.picker-panel .menu-item span {
+  min-width: 0;
+}
+.picker-panel small {
+  display: block;
+  font-weight: 400;
+}
+.picker-panel > small {
+  padding: 0.45rem;
+}
+.picker-panel [role="alert"] {
+  color: #a6381a;
+}
+.picker-panel .picker-create {
+  justify-content: flex-start;
+  color: var(--green);
+  font-weight: 600;
 }

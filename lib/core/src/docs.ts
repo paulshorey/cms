@@ -150,7 +150,7 @@ interface Item {
   childSort?: SortMode | null;
   numberValue: string | null;
   dateValue: string | null; // "YYYY-MM-DD"
-  taskStatus: "open" | "done" | null;
+  taskStatus: string | null; // open, done or a custom workspace label
   dueOn: string | null; // "YYYY-MM-DD"
   completedAt: string | null; // ISO UTC
   createdAt?: string;
@@ -165,6 +165,7 @@ interface Snapshot {
   revision: string;
   rootSort?: SortMode;
   sortVersion?: string;
+  taskStatuses?: string[]; // Custom labels, full workspace snapshots only
   items: Item[]; // Preorder tree, siblings already sorted
   links: Array<{ sourceId: string; targetId: string }>;
   attachments: FileInfo[];
@@ -241,7 +242,7 @@ Every command in \`POST W/commands\` or \`POST W/commands/batch\` uses:
 | --- | --- | --- |
 | \`create\` | \`parentId\` (UUID or \`null\`), optional \`body\`, \`targetId\`, \`numberValue\`, \`dateValue\`, \`taskStatus\`, \`dueOn\` | Requires \`baseVersion: "0"\` and qualifying content. \`targetId\` adds an outgoing link inline. |
 | \`setText\` | \`body\` | Replaces the complete body text (max 250,000 UTF-16 code units). |
-| \`setFields\` | Non-empty subset of \`numberValue\`, \`dateValue\`, \`taskStatus\` (\`"open"\`\\|\`"done"\`), \`dueOn\` | Omit a key to keep it; pass \`null\` to clear. Setting \`dueOn\` auto-opens \`taskStatus\`; clearing \`taskStatus\` clears \`dueOn\` and \`completedAt\`. |
+| \`setFields\` | Non-empty subset of \`numberValue\`, \`dateValue\`, \`taskStatus\` (open, done or a custom label), \`dueOn\` | Omit a key to keep it; pass \`null\` to clear. Custom labels (1–64 UTF-16 units, single line) register on assignment by workspace writers. Subtree keys can only set built-ins or clear. Only done completes. Setting \`dueOn\` opens an unset task; clearing \`taskStatus\` clears \`dueOn\` and \`completedAt\`. |
 | \`move\` | \`parentId\` (UUID or \`null\`), optional \`slot\` | Without \`slot\`: appends in manual mode. With manual \`slot\` (\`"manual"\` or \`"manual-desc"\`): \`{ "mode": "manual", "afterId": "<prev-uuid|null>", "beforeId": "<next-uuid|null>" }\` in display order. With automatic \`slot\`: \`{ "mode": "<destMode>" }\` (same-parent auto reorder returns \`422 automatic_order\`). |
 | \`setSort\` | \`mode\` (\`SortMode\` or \`null\` to inherit), optional \`reset: [{ id, version }]\` | Controls ordering of \`itemId\`'s children. \`reset\` (max 10,000) must match the **complete** set of active descendants with explicit overrides (\`409 sorting_changed\` on mismatch). |
 | \`setRootSort\` | \`mode\` (\`SortMode\`), optional \`reset\` | Workspace root sort: set \`itemId\` = workspace UUID, \`baseVersion\` = \`sortVersion\`. Forbidden on \`cms_s1_...\` keys. |

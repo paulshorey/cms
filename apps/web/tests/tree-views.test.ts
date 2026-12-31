@@ -1,3 +1,4 @@
+import { pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
@@ -100,8 +101,21 @@ test("T17 · global sidebar on Preview, 1-click unbounded Preview edit, item men
   await login("/preview");
   // Header view switch only shows Item and Preview (Text tree removed).
   assert.equal(await button(page, "Text tree").count(), 0);
-  assert.equal(await button(page, "Item").count(), 1);
-  assert.equal(await button(page, "Preview").count(), 1);
+  await button(page, "View").click();
+  const views = page.getByRole("listbox", { name: "View" });
+  await views.waitFor();
+  assert.deepEqual(await views.getByRole("option").allTextContents(), [
+    "Item",
+    "Preview",
+  ]);
+  assert.equal(
+    await page
+      .getByRole("dialog", { name: "View options" })
+      .getByRole("textbox")
+      .count(),
+    0,
+  );
+  await page.keyboard.press("Escape");
   // Global sidebar is visible on Preview with compact controls and drag toggle off by default.
   assert.equal(await page.locator("aside").count(), 1);
   assert.equal(await button(page, "Drag to order").count(), 1);
@@ -557,7 +571,7 @@ test("T18 · sidebar 2-click first-line edit, shortcuts, branch focus, resize an
   await p.locator("aside textarea.sidebar-edit").press("Escape");
   await status(p, "Saved on this device");
 
-  await button(p, "Preview").click();
+  await pick(p, "View", "preview");
   // Branch focus persists into Preview (5 items in root branch).
   assert.equal(await p.locator(".preview-item").count(), 5);
   await button(p, "All items").click();
@@ -584,7 +598,7 @@ test("T18 · sidebar 2-click first-line edit, shortcuts, branch focus, resize an
     .getByRole("dialog", { name: "Options for Project B" })
     .getByRole("button", { name: "+ Sibling", exact: true })
     .click();
-  await button(p, "Item").click();
+  await pick(p, "View", "item");
   await p.getByLabel("Text", { exact: true }).fill("Sibling note");
   await status(p, "Synced");
   const siblingId = (await snapshot()).items.find(
@@ -985,7 +999,7 @@ test("T20 · second Preview tab learning of a role change preserves the writer's
   await second.reload();
   await status(second, "Offline");
   assert.equal(
-    await second.getByLabel("Workspace", { exact: true }).inputValue(),
+    await second.getByLabel("Workspace", { exact: true }).getAttribute("value"),
     editor.w,
   );
   assert.equal(await body.count(), 0);
@@ -1003,4 +1017,82 @@ test("T20 · second Preview tab learning of a role change preserves the writer's
     (await owner.call(owner.path + "/items/" + id)).body,
     "Retained after revocation",
   );
+});
+
+test("Workspace and Task pickers create, filter, reuse and retain custom choices", async (t) => {
+  const { page, login, snapshot, create, url } = await setup(t);
+  const id = await create("Check train times");
+  await login("/i/" + id);
+  const task = button(page, "Task");
+  const workspace = button(page, "Workspace");
+  const input = page.getByLabel("Find or create task");
+  const shot = async (name: string) => {
+    if (process.env.CMS_TEST_SCREENSHOTS)
+      await page.screenshot({
+        path: process.env.CMS_TEST_SCREENSHOTS + "/" + name + ".png",
+      });
+  };
+  await task.click();
+  await input.fill("x".repeat(65));
+  await page
+    .getByRole("alert")
+    .filter({ hasText: /64 characters/ })
+    .waitFor();
+  await input.fill("  In review ");
+  await shot("task");
+  await input.press("Enter");
+  assert.equal(await task.textContent(), "In review");
+  await pick(page, "Task", "done");
+  await button(page, "Sync").click();
+  await status(page, "Synced");
+  const saved = await snapshot();
+  assert.deepEqual(saved.taskStatuses, ["In review"]);
+  assert(saved.items[0].completedAt);
+  await page.reload();
+  await status(page, "Synced");
+  await task.click();
+  await input.fill("REVIEW");
+  assert.equal(await page.getByRole("option").count(), 1);
+  await input.fill("in REVIEW");
+  assert.equal(await page.locator(".picker-create").count(), 0);
+  await input.press("Enter");
+  assert.equal(await task.textContent(), "In review");
+  await button(page, "Sync").click();
+  await status(page, "Synced");
+  assert.equal((await snapshot()).items[0].completedAt, null);
+  await button(page, "View").click();
+  await page.locator('[role="option"][value="item"]:focus').waitFor();
+  await page.keyboard.press("ArrowDown");
+  await page.locator('[role="option"][value="preview"]:focus').waitFor();
+  await page.keyboard.press("Enter");
+  await page
+    .locator(".facts")
+    .getByText(/In review/)
+    .waitFor();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await workspace.click();
+  const name = page.getByLabel("Find or create workspace");
+  await name.fill("Field work");
+  await shot("workspace");
+  await button(page, "Create “Field work”").click();
+  await page.waitForURL(
+    (u) => u.pathname.endsWith("/preview") && !u.href.startsWith(url),
+  );
+  await status(page, "Synced");
+  assert.equal(await workspace.textContent(), "Field work");
+  await pick(page, "View", "item");
+  await button(page, "Create an item").click();
+  await task.click();
+  await input.waitFor();
+  assert.equal(
+    await page.getByRole("option", { name: "In review" }).count(),
+    0,
+  );
+  await input.press("Escape");
+  await workspace.click();
+  await name.fill("personal");
+  await name.press("Enter");
+  await page.waitForURL(url);
+  await status(page, "Synced");
+  assert.equal(await workspace.textContent(), "Personal");
 });

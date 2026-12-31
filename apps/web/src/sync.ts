@@ -1,6 +1,7 @@
 import { openDB } from "idb";
 import {
   MAX_BATCH_COMMANDS,
+  isCustomTaskStatus,
   wouldCycle,
   type Ack,
   type BatchAck,
@@ -1029,6 +1030,8 @@ export class Sync {
       !last.batchId &&
       last.command.itemId === id &&
       last.command.op === "setFields" &&
+      // A status assignment can also register a new workspace option.
+      !isCustomTaskStatus(last.command.data.taskStatus) &&
       Object.keys(last.command.data).sort().join(",") ===
         Object.keys(edit.data).sort().join(",")
     ) {

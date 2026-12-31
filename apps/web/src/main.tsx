@@ -1,3 +1,4 @@
+import { workspaceOptions, Picker, ViewPicker } from "./picker";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Identity, Space } from "@cms/core/model";
@@ -448,51 +449,37 @@ function Workspace({
       <Pending key={me.accountId} me={me} sync={sync} />
       <header>
         <strong className="brand">✳ Outline</strong>
-        <select
-          aria-label="Workspace"
+        <Picker
+          label="Workspace"
           value={space.id}
+          options={workspaceOptions(me.workspaces)}
+          searchable
           disabled={sync.failed || Boolean(externalAuthLoss)}
-          onChange={(e) => void go(e.target.value)}
-        >
-          {me.workspaces.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-        <button
-          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
-          onClick={async () => {
-            const name = prompt("Workspace name")?.trim();
-            if (!name) return;
-            const id = uuid();
-            try {
-              await request("/workspaces", me.accountId, { name, id });
-              await go(id);
-            } catch {
-              toast.error("Couldn’t create workspace. Try syncing.", {
-                id: "workspace-create-error",
-              });
-            }
-          }}
-        >
-          + Workspace
-        </button>
-        <div className="view-switch" role="group" aria-label="View">
-          {(["item", "preview"] as const).map((target) => (
-            <button
-              key={target}
-              aria-pressed={mode === target}
-              disabled={sync.failed || Boolean(externalAuthLoss)}
-              onClick={() => {
-                if (target === mode) return;
-                switchMode(target);
-              }}
-            >
-              {{ item: "Item", preview: "Preview" }[target]}
-            </button>
-          ))}
-        </div>
+          onSelect={go}
+          validate={(name) =>
+            name.length > 100 ? "Use up to 100 characters." : undefined
+          }
+          onCreate={
+            sync.online
+              ? async (name) => {
+                  const id = uuid();
+                  try {
+                    await request("/workspaces", me.accountId, { name, id });
+                    await go(id);
+                  } catch {
+                    toast.error("Couldn’t create workspace. Try syncing.", {
+                      id: "workspace-create-error",
+                    });
+                  }
+                }
+              : undefined
+          }
+        />
+        <ViewPicker
+          mode={mode}
+          disabled={sync.failed || Boolean(externalAuthLoss)}
+          onSelect={switchMode}
+        />
         <span className="spacer" />
         <small role="status">
           {status}

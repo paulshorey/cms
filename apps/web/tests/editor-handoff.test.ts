@@ -1,3 +1,4 @@
+import { pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -747,9 +748,7 @@ test("cross-device switching, returning-to-page detection, live write rejection,
   );
 
   // Per-workspace independence: Phone switches to "Work" workspace while Laptop edits "Personal".
-  await phone
-    .getByLabel("Workspace", { exact: true })
-    .selectOption(secondWorkspaceId);
+  await pick(phone, "Workspace", secondWorkspaceId);
   await status(phone, "Synced");
   await createItem(phone, "Work item on phone");
   await status(phone, "Synced");
@@ -826,7 +825,7 @@ test("offline inline editing stays open during slow /me probes, transient 500/42
     await route.abort("internetdisconnected");
   });
 
-  await click(page, "Preview");
+  await pick(page, "View", "preview");
   await page.locator(".preview-item .preview-body").first().click();
   const previewEditor = page
     .locator(".preview-item textarea.preview-textarea")
@@ -870,7 +869,7 @@ test("offline inline editing stays open during slow /me probes, transient 500/42
   );
 
   // 2. bfcache / self-released active lease (active: false, owner: false) seamlessly reclaims on pageshow.
-  await click(page, "Item");
+  await pick(page, "View", "item");
   await status(page, "Synced");
   const leaseBeforeBfcache: EditorLeaseStatus = await paul.call(
     paul.path + "/editor-lease",
