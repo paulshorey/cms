@@ -363,7 +363,7 @@ test("a tab opening its guest writer lock yields to a queued sign-in", async (t)
   await load(loginTab);
 });
 
-test("invalid file-only parent can be repaired, changed audience needs new consent", async (t) => {
+test("invalid file-only parent can be repaired without text, emptied guest items merge cleanly, changed audience needs new consent", async (t) => {
   const { p, c, client, login, origin, snapshot, attach } = await setup(t);
   const editor = await client("editor");
   await p.goto(origin);
@@ -372,20 +372,27 @@ test("invalid file-only parent can be repaired, changed audience needs new conse
   await count(p, "1 item, 1 file");
   await chooseItemOption(p, "+ Child");
   await text(p).fill("Line item");
+  // Also verify clearing text on an existing Temporary item saves cleanly without blocking merge.
+  await click(p, "+ New item");
+  await text(p).fill("Temporary text");
+  await count(p, "3 items, 1 file");
+  await text(p).fill("");
+  await p
+    .getByRole("status")
+    .filter({ hasText: "Saved in this browser" })
+    .waitFor();
+  assert.equal(await p.getByText("Temporary edits are not saved").count(), 0);
   await login();
   await load(p);
-  await count(p, "2 items, 1 file");
+  await count(p, "3 items, 1 file");
   await click(p, "Merge to Personal");
   await click(p, "Confirm merge");
   await p.getByText(/Some content couldn’t/).waitFor();
   assert.equal((await snapshot()).items.length, 0);
-  await click(p, "Temporary edits: 2 items, 1 file");
+  await click(p, "Temporary edits: 3 items, 1 file");
   await p.locator("summary").click();
   await click(p, "Save file change");
-  await p.getByText("Enter text to keep this item and its children.").waitFor();
-  await p.getByLabel("Text for an otherwise empty item").fill("Receipt");
-  await click(p, "Save file change");
-  await count(p, "2 items, 0 files");
+  await count(p, "3 items, 0 files");
   await click(p, "Merge to Personal");
   await button(p, "Confirm merge").waitFor();
   await p.getByText(/Private workspace/).waitFor();
@@ -403,12 +410,13 @@ test("invalid file-only parent can be repaired, changed audience needs new conse
   assert(await button(p, "Confirm merge").isDisabled());
   await p.getByRole("checkbox", { name: /I understand/ }).check();
   await click(p, "Confirm merge");
-  await p.getByText(/Merged 2 items/).waitFor();
+  await p.getByText(/Merged 3 items/).waitFor();
   const s = await snapshot();
-  assert.equal(
-    s.items.find((i) => i.body === "Line item")?.parentId,
-    s.items.find((i) => i.body === "Receipt")?.id,
-  );
+  assert.equal(s.items.length, 3);
+  const lineItem = s.items.find((i) => i.body === "Line item")!;
+  const repairedParent = s.items.find((i) => i.id === lineItem.parentId)!;
+  assert.equal(repairedParent.body, "");
+  assert.equal(s.items.filter((i) => i.body === "").length, 2);
   assert.equal(s.attachments.length, 0);
 });
 

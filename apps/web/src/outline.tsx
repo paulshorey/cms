@@ -88,7 +88,10 @@ function Recovery({ sync }: { sync: Sync }) {
         </p>
       )}
       {p.reason === "content_required" && (
-        <p>Add another piece of content before clearing the last one.</p>
+        <p>
+          New items need text, a field, a link, or a file before they can be
+          saved.
+        </p>
       )}
       {p.reason === "creation_cancelled" && (
         <p>The item was never saved. Copy this edit before discarding it.</p>
@@ -213,6 +216,9 @@ export function Outline({
   const closeItemDialog = useCallback(() => setItemDialog(undefined), []);
   const editor = useRef<HTMLTextAreaElement>(null);
   const focus = useRef(false);
+  const pendingDraftPrevious = useRef<{ id: string; previousId?: string }>(
+    undefined,
+  );
   const layoutRef = useRef<HTMLDivElement>(null);
   const {
     width: sidebarWidth,
@@ -395,6 +401,7 @@ export function Outline({
           ? parentId
           : undefined;
     const blank = { id: uuid(), parentId, body: "", previousId };
+    pendingDraftPrevious.current = { id: blank.id, previousId };
     filter("");
     if (parentId) expandParent(parentId);
     if (branchRoot && (!parentId || !isWithinBranch(parentId, branchRoot))) {
@@ -460,7 +467,25 @@ export function Outline({
         })
       )
         setDraft(undefined);
-    } else sync.enqueue({ op: "setText", itemId: row.id, data: { body } });
+    } else {
+      if (!body.trim()) {
+        const reverted = sync.revertUnsentTextCreate(row.id);
+        if (reverted) {
+          const previousId =
+            pendingDraftPrevious.current?.id === row.id
+              ? pendingDraftPrevious.current.previousId
+              : undefined;
+          setDraft({
+            id: row.id,
+            parentId: reverted.parentId,
+            body,
+            previousId,
+          });
+          return;
+        }
+      }
+      sync.enqueue({ op: "setText", itemId: row.id, data: { body } });
+    }
   }
 
   function startPreviewEdit(itemId: string) {

@@ -72,7 +72,7 @@ export function Temporary({
   }, [sync]);
   const set = sync.saved;
   const has = !!set?.data.items.length;
-  const warning = sync.failed || !!sync.invalid;
+  const warning = sync.failed;
   const hasUnsavedChanges =
     warning || sync.saving > 0 || sync.protectedChange || localDirty;
   useLayoutEffect(() => {
@@ -121,7 +121,7 @@ export function Temporary({
     }
   }
   function view(target: ViewMode, selected?: string) {
-    if (sync.failed || sync.invalid || sync.protectedChange) return;
+    if (sync.failed || sync.protectedChange) return;
     const id =
       selected ??
       (mode === "preview"
@@ -173,8 +173,8 @@ export function Temporary({
           <div>
             <strong>Temporary edits are not saved</strong>
             <p>
-              {sync.invalid ||
-                "Browser storage failed. Copy your text or free up space and retry. Keep this tab open."}
+              Browser storage failed. Copy your text or free up space and retry.
+              Keep this tab open.
             </p>
           </div>
           <div className="actions">

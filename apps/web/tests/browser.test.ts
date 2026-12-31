@@ -266,6 +266,8 @@ test("cancelling rejected operations preserves later text and orphaned drafts", 
 
   await p.context().setOffline(true);
   await create(p, "Initial child", "+ Child");
+  await create(p, "Independent root");
+  await click(p, "Initial child");
   await input(p).fill("Recoverable child draft");
   await status(p, "Saved on this device");
   const parent = await user.call(user.path + "/items/" + id);
@@ -286,6 +288,11 @@ test("cancelling rejected operations preserves later text and orphaned drafts", 
   assert.equal(
     await p.getByLabel("Mine", { exact: true }).inputValue(),
     "Recoverable child draft",
+  );
+  assert(
+    ((await user.call(user.path + "/snapshot")) as Snapshot).items.some(
+      (i) => i.body === "Independent root",
+    ),
   );
 });
 
@@ -724,7 +731,7 @@ test("stale archive undo retires cleanly on Use current, Keep mine, and remote u
   assert.equal(await p.getByText("Branch archived").count(), 0);
 });
 
-test("floating toasts, non-blocking content required, debounced autosave, and beforeunload guard", async (t) => {
+test("floating toasts, debounced autosave, empty existing items, and beforeunload guard", async (t) => {
   const { origin, password, client } = await fixture(t);
   const user = await client("paul");
   const browser = await chromium.launch();
@@ -732,7 +739,7 @@ test("floating toasts, non-blocking content required, debounced autosave, and be
   const p = await browser.newPage();
   await enter(p, origin, password);
 
-  // 1. Debounced autosave: rapid edits within 2s do not send requests until typing stops.
+  // 1. Debounced autosave: rapid edits on a new item coalesce into a single create POST.
   let commandPosts = 0;
   p.on("request", (req) => {
     if (
@@ -759,78 +766,44 @@ test("floating toasts, non-blocking content required, debounced autosave, and be
   await status(p, "Synced");
   assert.equal(
     commandPosts,
-    2,
-    "Create + single coalesced setText should commit once after debounce settles",
+    1,
+    "Rapid typing on a new item should coalesce into one create command",
   );
   const idA = p.url().split("/").pop()!;
 
-  // Create a second item to verify editing other items stays unblocked while idA is empty.
+  // 1b. Typing into a NEW item and deleting all text BEFORE it saves reverts to an unsaved blank draft
+  // and does NOT create an empty item on the server.
+  const postsBeforeCancelledNew = commandPosts;
+  await click(p, "+ New item");
+  await input(p).fill("Oops typo");
+  await input(p).fill("");
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.equal(
+    commandPosts,
+    postsBeforeCancelledNew,
+    "Deleting text on a brand-new unsaved item must not save an empty item",
+  );
+  assert.equal((await user.call(user.path + "/snapshot")).items.length, 1);
+
+  // Create a second item to verify editing multiple items cleanly.
   await create(p, "Second item");
   await status(p, "Synced");
   const idB = p.url().split("/").pop()!;
 
-  // 2. Non-blocking content_required warning toast + no repeated retries when unchanged.
+  // 2. Deleting all text on an ALREADY-SAVED existing item autosaves cleanly (no content_required error/toast).
   await click(p, "Final debounced text");
-  const layoutTopBefore = await p
-    .locator(".layout")
-    .evaluate((el) => el.getBoundingClientRect().top);
-  const postsBeforeBlank = commandPosts;
   await input(p).fill("");
-  const contentToast = p.locator('[data-toast-id="content-required"]');
-  await contentToast.waitFor();
+  await status(p, "Synced");
   assert.equal(
-    await contentToast.getAttribute("data-toast-variant"),
-    "warning",
+    await p.locator('[data-toast-id="content-required"]').count(),
+    0,
   );
-  await status(p, "Content required");
-
-  // Toast floats fixed over header without displacing page layout.
-  assert.equal(
-    await p
-      .locator(".toast-viewport")
-      .evaluate((el) => getComputedStyle(el).position),
-    "fixed",
-  );
-  const layoutTopWithToast = await p
-    .locator(".layout")
-    .evaluate((el) => el.getBoundingClientRect().top);
-  assert(
-    Math.abs(layoutTopWithToast - layoutTopBefore) < 1,
-    `Toast must not displace layout (before=${layoutTopBefore}, with=${layoutTopWithToast})`,
-  );
-
-  // No dramatic Recovery UI; main textarea stays empty and editable.
   assert.equal(await p.getByRole("heading", { name: /Review / }).count(), 0);
-  assert.equal(await p.getByLabel("Mine", { exact: true }).count(), 0);
-  assert.equal(
-    await p.getByRole("button", { name: "Copy mine", exact: true }).count(),
-    0,
-  );
-  assert.equal(
-    await p
-      .getByRole("button", { name: "Cancel operation", exact: true })
-      .count(),
-    0,
-  );
   assert.equal(await input(p).inputValue(), "");
   assert(await input(p).isEditable());
+  assert.equal((await user.call(user.path + "/items/" + idA)).body, "");
 
-  // Dismiss warning toast via X button and verify autosave does NOT keep retrying unchanged empty text.
-  await contentToast
-    .getByRole("button", { name: "Close notification" })
-    .click();
-  await contentToast.waitFor({ state: "detached" });
-  const postsAfterBlankFail = commandPosts;
-  assert.equal(postsAfterBlankFail, postsBeforeBlank + 1);
-  await new Promise((r) => setTimeout(r, 2600));
-  assert.equal(
-    commandPosts,
-    postsAfterBlankFail,
-    "Autosave must not retry unchanged empty text",
-  );
-  assert.equal(await contentToast.count(), 0);
-
-  // 3. beforeunload prompt triggers when empty draft is unsaved!
+  // Reloading after clearing text shows NO beforeunload prompt and preserves the empty saved item as "Untitled".
   let beforeUnloadCount = 0;
   const onDialog = async (d: {
     type: () => string;
@@ -842,30 +815,21 @@ test("floating toasts, non-blocking content required, debounced autosave, and be
     }
   };
   p.on("dialog", onDialog);
+  await p.reload();
+  await status(p, "Synced");
+  assert.equal(
+    beforeUnloadCount,
+    0,
+    "Expected no beforeunload prompt once cleared existing item is synced",
+  );
+  await p.getByRole("button", { name: "Untitled", exact: true }).waitFor();
+  assert.equal(await input(p).inputValue(), "");
+
+  // Typing new text into the emptied item triggers beforeunload during debounce and syncs cleanly!
+  await input(p).fill("Recovered text");
   await p.reload({ timeout: 2000 }).catch(() => {});
   assert(
     beforeUnloadCount >= 1,
-    "Expected beforeunload prompt while unsaved content_required draft exists",
-  );
-
-  // User can ignore the empty item and edit another item cleanly!
-  await click(p, "Second item");
-  await input(p).fill("Second item updated");
-  await status(p, "Content required");
-  assert.equal(
-    (await user.call(user.path + "/items/" + idB)).body,
-    "Second item updated",
-  );
-
-  // Return to empty item, type new text -> autosave resumes and syncs cleanly!
-  await click(p, "Untitled");
-  assert.equal(await input(p).inputValue(), "");
-  await input(p).fill("Recovered text");
-  // While within debounce window (unsaved), beforeunload must ALSO trigger!
-  const beforeUnloadWhileDebouncing = beforeUnloadCount;
-  await p.reload({ timeout: 2000 }).catch(() => {});
-  assert(
-    beforeUnloadCount > beforeUnloadWhileDebouncing,
     "Expected beforeunload prompt while debounced text edit is unsaved",
   );
   await status(p, "Synced");
@@ -884,7 +848,7 @@ test("floating toasts, non-blocking content required, debounced autosave, and be
     "Expected no beforeunload prompt when all changes are synced",
   );
 
-  // Uncommitted Number field also triggers beforeunload before blur.
+  // Uncommitted Number field triggers beforeunload before blur; clearing text AND clearing Number both save cleanly!
   await p.getByPlaceholder("0.00").click();
   await p.getByPlaceholder("0.00").fill("99");
   const beforeUnloadWhileNumberDirty = beforeUnloadCount;
@@ -893,7 +857,6 @@ test("floating toasts, non-blocking content required, debounced autosave, and be
     beforeUnloadCount > beforeUnloadWhileNumberDirty,
     "Expected beforeunload prompt while Number input has uncommitted change",
   );
-  // Blurring Number field saves it; then clearing text succeeds because item now has a number!
   await p.getByPlaceholder("0.00").blur();
   await status(p, "Synced");
   await input(p).fill("");
@@ -904,87 +867,65 @@ test("floating toasts, non-blocking content required, debounced autosave, and be
     "99",
   );
 
-  // Clearing text on a text-only item and then adding a Number saves both!
-  await click(p, "Second item updated");
-  await input(p).fill("");
-  await contentToast.waitFor();
+  // Clearing the last scalar field on an existing item also saves cleanly!
+  await click(p, "Second item");
   await p.getByPlaceholder("0.00").fill("7");
   await p.getByPlaceholder("0.00").blur();
   await status(p, "Synced");
-  assert.equal(await contentToast.count(), 0);
-  const itemBAfter = await user.call(user.path + "/items/" + idB);
-  assert.equal(itemBAfter.body, "");
-  assert.equal(itemBAfter.numberValue, "7");
-
-  // Clearing text and immediately adding a qualifying field within the 2s debounce
-  // window commits both without triggering content_required (only 2 command POSTs: setFields + setText).
-  await create(p, "Debounced blank then field");
-  await status(p, "Synced");
-  const idC = p.url().split("/").pop()!;
-  const postsBeforeDebouncedBlank = commandPosts;
   await input(p).fill("");
-  await p.getByPlaceholder("0.00").fill("12");
+  await status(p, "Synced");
+  await p.getByPlaceholder("0.00").fill("");
   await p.getByPlaceholder("0.00").blur();
   await status(p, "Synced");
-  assert.equal(await contentToast.count(), 0);
   assert.equal(
-    commandPosts,
-    postsBeforeDebouncedBlank + 2,
-    "Should reorder unsent blank setText after setFields with no wasted 422",
+    await p.locator('[data-toast-id="content-required"]').count(),
+    0,
   );
-  const itemCAfter = await user.call(user.path + "/items/" + idC);
-  assert.equal(itemCAfter.body, "");
-  assert.equal(itemCAfter.numberValue, "12");
+  const itemBAfter = await user.call(user.path + "/items/" + idB);
+  assert.equal(itemBAfter.body, "");
+  assert.equal(itemBAfter.numberValue, null);
 
-  // Clearing text, letting setText("") start in flight, and adding a qualifying field
-  // before the 422 returns re-queues setText("") behind the field instead of stranding emptyDrafts.
-  await create(p, "Inflight blank then field");
-  await status(p, "Synced");
-  const idD = p.url().split("/").pop()!;
-  let releaseBlank!: () => void;
-  let blankStarted!: () => void;
-  const blankGate = new Promise<void>((ok) => {
-    releaseBlank = ok;
+  // Clearing text while a new item's create is already in-flight saves the cleared text right behind create.
+  let releaseCreate!: () => void;
+  let createStarted!: () => void;
+  const createGate = new Promise<void>((ok) => {
+    releaseCreate = ok;
   });
-  const blankHit = new Promise<void>((ok) => {
-    blankStarted = ok;
+  const createHit = new Promise<void>((ok) => {
+    createStarted = ok;
   });
   await p.route(
     "**/commands",
     async (route) => {
       const response = await route.fetch();
-      blankStarted();
-      await blankGate;
+      createStarted();
+      await createGate;
       await route.fulfill({ response });
     },
     { times: 1 },
   );
-  await input(p).fill("");
-  await blankHit;
+  await click(p, "+ New item");
+  await input(p).fill("Inflight create");
+  const idC = p.url().split("/").pop()!;
+  await createHit;
   try {
-    await p.getByPlaceholder("0.00").fill("42");
-    await p.getByPlaceholder("0.00").blur();
+    await input(p).fill("");
     await status(p, "Saved on this device");
   } finally {
-    releaseBlank();
+    releaseCreate();
   }
   await status(p, "Synced");
-  assert.equal(await contentToast.count(), 0);
   assert.equal(await input(p).inputValue(), "");
-  const itemDAfter = await user.call(user.path + "/items/" + idD);
-  assert.equal(itemDAfter.body, "");
-  assert.equal(itemDAfter.numberValue, "42");
-  // Reload stays clean (no beforeunload prompt and empty body persisted on server).
-  const beforeUnloadAfterInflightRecovery = beforeUnloadCount;
+  assert.equal((await user.call(user.path + "/items/" + idC)).body, "");
+  const beforeUnloadAfterInflight = beforeUnloadCount;
   await p.reload();
   await status(p, "Synced");
-  assert.equal(beforeUnloadCount, beforeUnloadAfterInflightRecovery);
+  assert.equal(beforeUnloadCount, beforeUnloadAfterInflight);
   assert.equal(await input(p).inputValue(), "");
   p.off("dialog", onDialog);
 
-  // Clean up extra items before archiving assertions below.
-  await click(p, "7");
   // 4. Branch archived toast floats fixed, closes via X (and does not resurrect on reload), and Undo shows success toast!
+  await click(p, "99");
   const topBeforeArchive = await p
     .locator(".layout")
     .evaluate((el) => el.getBoundingClientRect().top);
@@ -1011,8 +952,10 @@ test("floating toasts, non-blocking content required, debounced autosave, and be
   await status(p, "Synced");
   assert.equal(await p.getByText("Branch archived").count(), 0);
 
-  // Archive remaining item and click Undo -> restores branch and shows success toast!
-  await click(p, "99");
+  // Archive an empty item and click Undo -> restores branch and shows success toast!
+  await p
+    .locator('aside nav .row[data-item-id="' + idB + '"] button.title')
+    .click();
   await chooseItemOption(p, "Archive");
   await status(p, "Synced");
   await archiveToast.waitFor();

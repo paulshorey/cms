@@ -54,11 +54,14 @@ test("T01–05,09,10,12 · real API, PostgreSQL and private objects", async (t) 
     editor.actor,
   );
   await send(a, "0", "create", { body: " ", parentId: null }, 422);
+  await send(a, "0", "create", { body: "", parentId: null }, 422);
   await send(a, "0", "create", { body: "Japan trip", parentId: null });
   await send(b, "0", "create", { body: "Renew passport", parentId: a });
   await send(c, "0", "create", { body: "Take photo", parentId: b });
   await send(d, "0", "create", { numberValue: "0", parentId: null });
-  await send(d, "1", "setFields", { numberValue: null }, 422);
+  await send(d, "1", "setFields", { numberValue: null });
+  assert.equal((await call(item(d))).numberValue, null);
+  await send(d, "2", "setFields", { numberValue: "0" });
   await send(a, "1", "move", { parentId: c }, 422);
   await send(a, "1", "move", { parentId: a }, 422);
   await send(
@@ -111,7 +114,7 @@ test("T01–05,09,10,12 · real API, PostgreSQL and private objects", async (t) 
     (await call(item(b) + "/history/1")).state.body,
     "Renew passport",
   );
-  await send(d, "1", "setLink", { targetId: b, present: true });
+  await send(d, "3", "setLink", { targetId: b, present: true });
   await send(b, "7", "setLink", { targetId: d, present: true });
   const outsiderItem = randomUUID();
   await other.call(
@@ -151,7 +154,6 @@ test("T01–05,09,10,12 · real API, PostgreSQL and private objects", async (t) 
   const second = (await call(item(e) + "/attachments", form("0"))).attachment
     .id;
   assert.notEqual(second, fid);
-  await send(e, "1", "removeAttachment", { attachmentId: second }, 422);
   await assert.rejects(
     db.query("UPDATE attachments SET item_id=$1 WHERE id=$2", [e, fid]),
     { code: "23514" },
@@ -182,7 +184,7 @@ test("T01–05,09,10,12 · real API, PostgreSQL and private objects", async (t) 
     failures: 0,
   });
   await call(item(e) + "/attachments/" + second);
-  const edit = command(d, "2", "setText", { body: "budget" });
+  const edit = command(d, "4", "setText", { body: "budget" });
   await editor.call(path + "/commands", edit);
   await call(path + "/members/" + editor.actor, undefined, 200, "DELETE");
   await editor.call(path + "/commands", edit, 404);
@@ -190,7 +192,7 @@ test("T01–05,09,10,12 · real API, PostgreSQL and private objects", async (t) 
   const race = await Promise.allSettled(
     [
       [a, d, "3"],
-      [d, a, "3"],
+      [d, a, "5"],
     ].map(([itemId, parentId, baseVersion]) =>
       mutate(db, actor, w, {
         op: "move",
@@ -207,6 +209,92 @@ test("T01–05,09,10,12 · real API, PostgreSQL and private objects", async (t) 
     "parent_cycle",
   );
   assert.equal((await read()).items.length, 4);
+});
+test("create requires qualifying content, while existing items allow clearing all content", async (t) => {
+  const { client } = await fixture(t);
+  const { call, path } = await client("paul");
+  const send = (
+    itemId: string,
+    baseVersion: string,
+    op: string,
+    data: unknown,
+    status = 200,
+  ) =>
+    call(
+      path + "/commands",
+      { op, itemId, baseVersion, data, mutationId: randomUUID() },
+      status,
+    );
+  const detail = (id: string) => call(path + "/items/" + id);
+
+  // Creating a brand-new item without qualifying content still fails with 422 content_required.
+  for (const data of [
+    { parentId: null },
+    { parentId: null, body: "" },
+    { parentId: null, body: "   \n\t " },
+    { parentId: null, numberValue: null, dateValue: null, taskStatus: null },
+  ]) {
+    const failed = await send(randomUUID(), "0", "create", data, 422);
+    assert.equal(failed.code, "content_required");
+  }
+
+  // Clearing text on an existing text-only item succeeds (both empty string and whitespace).
+  const textItem = randomUUID();
+  await send(textItem, "0", "create", { parentId: null, body: "Draft" });
+  await send(textItem, "1", "setText", { body: "" });
+  assert.equal((await detail(textItem)).body, "");
+  await send(textItem, "2", "setText", { body: "   " });
+  assert.equal((await detail(textItem)).body, "   ");
+  await send(textItem, "3", "setText", { body: "Refilled" });
+  assert.equal((await detail(textItem)).body, "Refilled");
+  await send(textItem, "4", "restoreText", { fromVersion: "2" });
+  assert.equal((await detail(textItem)).body, "");
+
+  // Clearing the last scalar/task field on existing field-only items succeeds.
+  const dateItem = randomUUID();
+  await send(dateItem, "0", "create", {
+    parentId: null,
+    dateValue: "2027-01-01",
+  });
+  await send(dateItem, "1", "setFields", { dateValue: null });
+  assert.equal((await detail(dateItem)).dateValue, null);
+
+  const taskItem = randomUUID();
+  await send(taskItem, "0", "create", {
+    parentId: null,
+    taskStatus: "open",
+    dueOn: "2027-02-02",
+  });
+  await send(taskItem, "1", "setFields", { taskStatus: null });
+  const emptyTask = await detail(taskItem);
+  assert.equal(emptyTask.taskStatus, null);
+  assert.equal(emptyTask.dueOn, null);
+
+  // Removing the last outgoing link on a link-only item succeeds.
+  const linkItem = randomUUID();
+  await send(linkItem, "0", "create", { parentId: null, targetId: textItem });
+  await send(linkItem, "1", "setLink", { targetId: textItem, present: false });
+  assert.deepEqual((await detail(linkItem)).outgoing, []);
+
+  // Removing the last attachment on a file-only item succeeds.
+  const fileItem = randomUUID();
+  const form = new FormData();
+  form.set("file", new Blob(["hello"]), "hello.txt");
+  form.set("baseVersion", "0");
+  form.set("mutationId", randomUUID());
+  form.set("parentId", "root");
+  const uploaded = await call(
+    path + "/items/" + fileItem + "/attachments",
+    form,
+  );
+  const fileId = uploaded.attachment.id;
+  await send(fileItem, "1", "removeAttachment", { attachmentId: fileId });
+  assert.deepEqual((await detail(fileItem)).attachments, []);
+  await call(
+    path + "/items/" + fileItem + "/attachments/" + fileId,
+    undefined,
+    404,
+  );
 });
 test("T14 · 5000 items, depth 100, 10000 references", async (t) => {
   const { db, client } = await fixture(t);
@@ -601,7 +689,16 @@ test("task labels persist per workspace and are registered atomically with item 
     url + "/batch",
     {
       batchId: randomUUID(),
-      commands: [change("1", "Rolled back"), change("2", null)],
+      commands: [
+        change("1", "Rolled back"),
+        {
+          itemId: randomUUID(),
+          mutationId: randomUUID(),
+          baseVersion: "0",
+          op: "create",
+          data: { parentId: null, body: "" },
+        },
+      ],
     },
     422,
   );

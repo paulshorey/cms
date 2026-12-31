@@ -420,8 +420,8 @@ function Review({ set, close }: Action) {
                 <input type="file" name="file" />
               </label>
               <p>
-                Leave the replacement empty to remove this file. Enter text if
-                the item would be empty.
+                Leave the replacement empty to remove this file. Optionally add
+                text if the item would otherwise be empty.
               </p>
               <label>
                 Text for an otherwise empty item

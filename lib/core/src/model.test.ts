@@ -6,6 +6,7 @@ import {
   emptyFields,
   wouldCycle,
 } from "./model.ts";
+import { labelOf, validateForest, type NodeData } from "./portable.ts";
 import { randomUUID } from "node:crypto";
 test("exact fields, strict requests and unbounded parent walks", () => {
   const request = {
@@ -41,4 +42,50 @@ test("exact fields, strict requests and unbounded parent walks", () => {
   );
   assert(wouldCycle(tree, "0", "4999"));
   assert(!wouldCycle(tree, "4999", "0"));
+});
+
+test("portable forests accept previously emptied existing items and label them Untitled", () => {
+  const now = "2027-01-01T00:00:00.000Z";
+  const baseNode: NodeData = {
+    ref: "n01",
+    parent: null,
+    order: "1",
+    archived: false,
+    body: "",
+    numberValue: null,
+    dateValue: null,
+    taskStatus: null,
+    dueOn: null,
+    completedAt: null,
+    createdAt: now,
+    updatedAt: now,
+    outgoing: [],
+    unresolved: [],
+    attachments: [],
+    extensions: {},
+  };
+  const targetNode: NodeData = {
+    ...baseNode,
+    ref: "n02",
+    order: "2",
+    body: "Target",
+  };
+  const forest = validateForest([
+    {
+      ref: "w01",
+      name: "Personal",
+      revision: "2",
+      roots: [
+        { ref: "n01", hiddenByAncestor: false },
+        { ref: "n02", hiddenByAncestor: false },
+      ],
+      nodes: [baseNode, targetNode],
+    },
+  ]);
+  assert.equal(labelOf(forest[0].nodes[0]), "Untitled");
+  assert.equal(labelOf({ ...baseNode, outgoing: ["n02"] }), "Linked item");
+  assert.equal(
+    labelOf({ ...baseNode, unresolved: ["x01"] }),
+    "Outside this backup",
+  );
 });

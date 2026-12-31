@@ -63,7 +63,6 @@ export async function recoverGuest({ accountId, captureAttempt }: Identity) {
 export class GuestSync extends Sync {
   saved?: Capture;
   current?: Capture;
-  invalid = "";
   private savingSet = Promise.resolve();
   private unsaved = new Map<string, Blob>();
   private unlock?: () => void;
@@ -82,7 +81,7 @@ export class GuestSync extends Sync {
   override dismissUndo(id?: string) {
     if (!this.meta.undo || (id && this.meta.undo.id !== id)) return;
     this.meta.undo = undefined;
-    if (this.leader && !this.failed && !this.invalid && this.current) {
+    if (this.leader && !this.failed && this.current) {
       this.current = { ...this.current, undo: undefined };
       this.persist();
     }
@@ -143,8 +142,7 @@ export class GuestSync extends Sync {
   private broadcast = (event: MessageEvent) => {
     if (event.data.pauseGuest) void this.yieldWriter();
     if (event.data.guestChanged && !this.leader) void this.sync();
-    if (event.data.changed && !this.failed && !this.invalid)
-      location.replace("/");
+    if (event.data.changed && !this.failed) location.replace("/");
   };
   async acquire(switchHere = false) {
     if (this.acquiring || this.stopped || this.leader || this.unsupported)
@@ -217,11 +215,11 @@ export class GuestSync extends Sync {
       return;
     }
     if (this.paused) return;
-    if (!this.failed && !this.invalid && !this.protectedChange) {
+    if (!this.failed && !this.protectedChange) {
       this.paused = true;
       this.draw();
       await this.flush();
-      if (!this.failed && !this.invalid && !this.protectedChange) {
+      if (!this.failed && !this.protectedChange) {
         this.leader = false;
         this.unlock?.();
         this.draw();
@@ -249,29 +247,22 @@ export class GuestSync extends Sync {
   retryLocal() {
     this.failed = false;
     this.message = "";
-    if (this.invalid) this.draw();
-    else this.persist();
+    this.persist();
   }
   abandonUnsaved() {
     if (!this.saved) return;
     this.unsaved.clear();
-    this.invalid = "";
     this.failed = false;
     this.message = "";
     this.install(this.saved);
   }
   private persist() {
-    if (this.saving || this.invalid) return;
+    if (this.saving) return;
     this.saving = 1;
     this.draw();
     this.savingSet = this.savingSet
       .then(async () => {
-        while (
-          this.saved &&
-          this.current &&
-          this.saved !== this.current &&
-          !this.invalid
-        ) {
+        while (this.saved && this.current && this.saved !== this.current) {
           const next = this.current;
           const additions = new Map(this.unsaved);
           await changeSet(this.saved, next, additions);
@@ -285,8 +276,7 @@ export class GuestSync extends Sync {
       .finally(() => {
         this.saving = 0;
         this.draw();
-        if (!this.failed && !this.invalid && this.saved !== this.current)
-          this.persist();
+        if (!this.failed && this.saved !== this.current) this.persist();
       });
   }
   override enqueue(edit: Edit, file?: File) {
@@ -311,7 +301,6 @@ export class GuestSync extends Sync {
     let upload: { id: string; file: File } | undefined;
     const time = Date.now();
     const now = new Date(time).toISOString();
-    let changedItems = false;
     for (const edit of edits) {
       if (edit.op === "upload" && edits.length > 1) return false;
       const id = edit.itemId;
@@ -358,7 +347,6 @@ export class GuestSync extends Sync {
         next = applied;
         continue;
       }
-      changedItems = true;
       const row = applied.items.find((i) => i.id === id)!;
       // Upload and removals reuse the old item. Never mutate a saved snapshot.
       const updated = {
@@ -383,10 +371,8 @@ export class GuestSync extends Sync {
       } catch (error) {
         return fail((error as Error).message);
       }
-      if (!hasContent(applied, id) && command.op !== "setText")
-        return fail(
-          "Add other content before removing the last field or file.",
-        );
+      if (createsItem(command) && !hasContent(applied, id))
+        return fail("Add text, a field, a link, or a file to save a new item.");
       if (command.op === "setArchived") {
         undo = command.data.archived
           ? { id, version: updated.version }
@@ -427,22 +413,6 @@ export class GuestSync extends Sync {
     };
     this.meta.undo = undo;
     this.data = next;
-    if (changedItems) {
-      const linked = new Set([
-        ...next.links.map((l) => l.sourceId),
-        ...next.attachments.map((f) => f.itemId),
-      ]);
-      this.invalid = next.items.some(
-        (i) =>
-          !linked.has(i.id) &&
-          !i.body.trim() &&
-          i.numberValue === null &&
-          !i.taskStatus &&
-          !i.dateValue,
-      )
-        ? "An item needs content. Add text, a field, a link or a file to save."
-        : "";
-    }
     this.message = "";
     this.persist();
     this.draw();

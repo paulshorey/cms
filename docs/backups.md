@@ -38,7 +38,7 @@ Unzip into a fresh folder and open `index.html` (only open offline HTML from a t
 
 ### Outside references
 
-Outgoing links whose target was excluded from the ZIP appear as **Outside this backup** (private targets are never leaked). Open the item editor and click **Resolve** to link it to a visible item, or **Remove reference** if the item still has other qualifying content.
+Outgoing links whose target was excluded from the ZIP appear as **Outside this backup** (private targets are never leaked). Open the item editor and click **Resolve** to link it to a visible item, or **Remove reference** to remove it.
 
 Custom task statuses assigned to exported items are registered in the destination workspace on restore. Unused choices stay in the source workspace. Older versions that accept only Open and Done cannot restore a ZIP containing custom statuses.
 

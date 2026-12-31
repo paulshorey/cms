@@ -23,7 +23,7 @@ Open the site root while signed out to start typing immediately in a focused bla
 2. Choose an action from the banner:
    - **Merge to {active workspace}:** Appends temporary roots to the active workspace's root (follows whichever writable workspace you switch to).
    - **Add to folder:** Pick any visible item (including a leaf) in any writable workspace. Viewer-only workspaces disable direct merge so you can pick another destination.
-   - **Preview / repair:** Click the item/file count to preview the local tree, download a backup, or replace/remove rejected files (if removing the only file on a file-only item, add text to keep the item and its children).
+   - **Preview / repair:** Click the item/file count to preview the local tree, download a backup, or replace/remove rejected files (optionally adding text if removing the only file leaves the item empty).
    - **Discard anonymous content:** Permanently clears only the reviewed local copy on this device after confirmation.
 3. Click **Confirm merge** after checking the account, destination path, audience (shared workspaces require explicit consent), and counts.
    - Everything copies with fresh IDs and files in one transaction with no extra wrapper folder. Manual lists append roots in source order; automatic lists apply destination sorting.

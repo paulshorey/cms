@@ -50,7 +50,7 @@ export function assertSchemaContract(schema: string) {
     "FOREIGN KEY (workspace_id, parent_id) REFERENCES public.items(workspace_id, id) ON DELETE RESTRICT",
     "CREATE FUNCTION public.active_ids(space uuid)",
     "CREATE FUNCTION public.item_lacks_content(subject uuid)",
-    "CREATE CONSTRAINT TRIGGER item_content",
+    "CREATE CONSTRAINT TRIGGER item_content AFTER INSERT ON public.items",
     "CREATE TRIGGER immutable_revision",
     "attachments_object_key_key UNIQUE (object_key)",
     "sort_date numeric",
