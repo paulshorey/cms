@@ -315,7 +315,6 @@ function Workspace({
     () => () => {
       toast.dismiss("branch-archived");
       toast.dismiss("branch-restored");
-      toast.dismiss("content-required");
       toast.dismiss("sync-notice");
       toast.dismiss("workspace-create-error");
     },
@@ -325,7 +324,6 @@ function Workspace({
   const hasUnsavedChanges =
     !leaving &&
     (busy > 0 ||
-      sync.hasEmptyDrafts ||
       sync.saving > 0 ||
       sync.failed ||
       sync.protectedChange ||
@@ -362,15 +360,13 @@ function Workspace({
                 ? "Saving…"
                 : busy
                   ? "Saved on this device"
-                  : sync.hasEmptyDrafts
-                    ? "Content required"
-                    : sync.busy || sync.switching
-                      ? "Syncing…"
-                      : unverifiedEditor && sync.online
-                        ? "Read only · verifying editor"
-                        : sync.online
-                          ? "Synced"
-                          : "Offline";
+                  : sync.busy || sync.switching
+                    ? "Syncing…"
+                    : unverifiedEditor && sync.online
+                      ? "Read only · verifying editor"
+                      : sync.online
+                        ? "Synced"
+                        : "Offline";
   const showEditorLockBanner =
     !sync.unsupported &&
     !sync.denied &&
@@ -487,7 +483,6 @@ function Workspace({
           sync.data &&
           !sync.failed &&
           !sync.saving &&
-          !sync.hasEmptyDrafts &&
           !sync.unsupported
             ? " · Available offline"
             : ""}

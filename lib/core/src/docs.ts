@@ -81,12 +81,12 @@ Follow these rules so content renders cleanly in the Outline web UI and passes s
 1. **No separate folders or categories:** Every item has one client-generated UUIDv4 \`id\` and a nullable \`parentId\` (\`null\` for workspace root; never \`null\` for \`cms_s1_...\` subtree keys). Parent items hold normal content and act as folders, categories, and sections.
 2. **No separate title field — line 1 is the label:** The outline sidebar uses the **first non-blank line of \`body\` (up to 90 characters)**. Textless items fall back to the first filename, scalar value (including \`"0"\`), date/due date, \`"Task"\`, \`"Outside this backup"\`, \`"Linked item"\`, or \`"Untitled"\`. Always put a concise, descriptive title on line 1.
 3. **Plain text rendering (not Markdown):** Outline's editor and Preview render \`body\` as plain text with preserved newlines (\`white-space: pre-wrap\`). Use crisp plain-text labels and \`-\` bullets rather than heavy Markdown syntax (\`###\`, \`**bold**\`).
-4. **Qualifying content rule (\`422 content_required\`):** Every item must contain at least one qualifying value at commit time:
+4. **Qualifying content on creation (\`422 content_required\`):** Every **newly created** item must contain at least one qualifying value at commit time (existing items may later have their content cleared):
    - non-empty \`body\` (up to 250,000 UTF-16 code units, no NUL bytes), OR
    - a scalar/task field (\`numberValue\` including \`"0"\`, \`dateValue\`, \`taskStatus\`, \`dueOn\`), OR
    - an outgoing link (including unresolved links or links to archived targets), OR
    - an active attachment.
-   - Children, backlinks, and \`childSort\` settings **never** count as content.
+   - Children, backlinks, and \`childSort\` settings **never** qualify on creation.
 5. **String types & date formats:**
    - \`version\`, \`baseVersion\` (\`"0"\` on \`create\`, current item \`version\` on updates, workspace \`sortVersion\` on \`setRootSort\`), \`revision\`, \`sortVersion\`, \`sortKey\`, \`sortDate\`, \`byteSize\`, and \`numberValue\` (up to 200 digits per side of decimal point) MUST be sent and handled as **strings** (e.g. \`"0"\`, \`"1"\`, \`"12.50"\`), never JSON numbers.
    - \`dateValue\` and \`dueOn\` use calendar ISO dates: \`"YYYY-MM-DD"\`.
@@ -250,7 +250,7 @@ Every command in \`POST W/commands\` or \`POST W/commands/batch\` uses:
 | \`resolveLink\` | \`referenceId\` (UUID), \`targetId\` (UUID or \`null\`) | Resolves or removes an \`unresolved\` imported reference. |
 | \`setArchived\` | \`archived\` (boolean) | Archiving hides the entire subtree via \`active_ids\`. Pass \`false\` against current version to unarchive. |
 | \`restoreText\` | \`fromVersion\` (version string) | Copies text only from an earlier revision of this item. |
-| \`removeAttachment\` | \`attachmentId\` (UUID) | Removes an attachment owned by this item (subject to last-content rule). |
+| \`removeAttachment\` | \`attachmentId\` (UUID) | Removes an attachment owned by this item. |
 
 ---
 
@@ -365,7 +365,7 @@ curl -sS -X POST "${apiBase}/workspaces/$WORKSPACE_ID/items/$ITEM_ID/attachments
   - \`409 stale_version\` / \`mutation_reused\` / \`item_conflict\` / \`sorting_changed\` / \`position_changed\` / \`position_exhausted\` — version, receipt, or ordering conflict.
   - \`413 too_large\` — JSON body > 2 MiB or file > upload limit.
   - \`415 unsupported_type\` / \`invalid_file\` / \`invalid_text\` — unsupported or malformed attachment.
-  - \`422 invalid_request\` / \`content_required\` / \`duplicate_mutation\` / \`automatic_order\` / \`self_link\` / \`parent_cycle\` — schema error (check strict fields & string versions), empty item, invalid auto-sort reorder, or cycle.
+  - \`422 invalid_request\` / \`content_required\` / \`duplicate_mutation\` / \`automatic_order\` / \`self_link\` / \`parent_cycle\` — schema error (check strict fields & string versions), empty newly created item, invalid auto-sort reorder, or cycle.
 
 ---
 

@@ -76,16 +76,37 @@ function nextBatch(queue: Entry[]): Entry[] {
   }
   return entries;
 }
-function addsQualifyingContent(edit: RequestCommand | Edit): boolean {
-  return (
-    (edit.op === "setFields" &&
-      Object.values(edit.data).some(
-        (v) => typeof v === "string" && v.length > 0,
-      )) ||
-    (edit.op === "setLink" && edit.data.present) ||
-    (edit.op === "resolveLink" && edit.data.targetId !== null) ||
-    edit.op === "upload"
+function createHasNonTextContent(
+  data: Extract<RequestCommand, { op: "create" }>["data"],
+) {
+  return Boolean(
+    data.numberValue != null ||
+    data.dateValue != null ||
+    data.taskStatus != null ||
+    data.dueOn != null ||
+    data.targetId != null,
   );
+}
+function commandReferencesItem(command: RequestCommand, itemId: string) {
+  if (command.itemId === itemId) return true;
+  if ("parentId" in command.data && command.data.parentId === itemId)
+    return true;
+  if ("targetId" in command.data && command.data.targetId === itemId)
+    return true;
+  if ("slot" in command.data && command.data.slot) {
+    const slot = command.data.slot;
+    if (
+      "beforeId" in slot &&
+      (slot.beforeId === itemId || slot.afterId === itemId)
+    )
+      return true;
+  }
+  if (
+    "reset" in command.data &&
+    command.data.reset?.some((entry) => entry.id === itemId)
+  )
+    return true;
+  return false;
 }
 
 const empty = (): Meta => ({ generation: 0, next: 1, high: "0", queue: [] });
@@ -216,7 +237,6 @@ export class Sync {
   private again = false;
   private retryAt = 0;
   private dismissedUndoId?: string;
-  emptyDrafts: Record<string, string> = {};
   private rotatingCount = 0;
   private rotationEpoch = 0;
   private authPendingAfterRotation = false;
@@ -309,9 +329,6 @@ export class Sync {
   get connected() {
     return this.online && this.editable;
   }
-  get hasEmptyDrafts() {
-    return Object.keys(this.emptyDrafts).length > 0;
-  }
   get activeUndo() {
     const pendingArchive = this.meta.queue.find(
       (e) => e.command.op === "setArchived" && e.command.data.archived,
@@ -337,13 +354,11 @@ export class Sync {
     this.draw();
   }
   pendingItemIds() {
-    const ids = new Set(this.meta.queue.map((e) => e.command.itemId));
-    for (const id of Object.keys(this.emptyDrafts)) ids.add(id);
-    return ids;
+    return new Set(this.meta.queue.map((e) => e.command.itemId));
   }
   get view() {
     if (!this.data || this.denied) return;
-    const base = this.meta.held
+    return this.meta.held
       ? this.data
       : this.meta.queue.reduce(
           (s, e) =>
@@ -354,15 +369,6 @@ export class Sync {
               : apply(s, e.command, undefined, e.time),
           this.data,
         );
-    if (this.meta.held || !this.hasEmptyDrafts) return base;
-    return {
-      ...base,
-      items: base.items.map((i) =>
-        Object.prototype.hasOwnProperty.call(this.emptyDrafts, i.id)
-          ? { ...i, body: this.emptyDrafts[i.id] }
-          : i,
-      ),
-    };
   }
   private onPageHide = () => {
     if (this.stopped) return;
@@ -676,7 +682,6 @@ export class Sync {
     this.leaseCheckError = undefined;
     this.pendingForceClaim = false;
     this.yielding = false;
-    this.clearEmptyDrafts();
     channel.postMessage({
       handoffYielded: {
         key: this.key,
@@ -827,20 +832,6 @@ export class Sync {
   waitForSync() {
     return this.cycle;
   }
-  private clearEmptyDrafts() {
-    if (!this.hasEmptyDrafts) return;
-    this.emptyDrafts = {};
-    this.onNotify?.({ type: "dismiss", id: "content-required" });
-  }
-  private deleteEmptyDraft(itemId: string) {
-    if (!Object.prototype.hasOwnProperty.call(this.emptyDrafts, itemId))
-      return false;
-    delete this.emptyDrafts[itemId];
-    if (!this.hasEmptyDrafts) {
-      this.onNotify?.({ type: "dismiss", id: "content-required" });
-    }
-    return true;
-  }
   private observeAccess(access?: string) {
     if (!access || access === this.meta.accessChecked) return false;
     this.meta.accessChecked = access;
@@ -849,7 +840,6 @@ export class Sync {
     this.meta.held = !!this.meta.queue.length;
     this.data = undefined;
     this.prepared = false;
-    this.clearEmptyDrafts();
     return true;
   }
   private save(full = false) {
@@ -900,13 +890,48 @@ export class Sync {
       Math.max(delay, this.retryAt - Date.now()),
     );
   }
+  revertUnsentTextCreate(
+    itemId: string,
+  ): { parentId: string | null } | undefined {
+    if (!this.editable || !this.data) return undefined;
+    if (this.data.items.some((i) => i.id === itemId)) return undefined;
+    const queue = this.meta.queue;
+    let createIndex = -1;
+    for (let i = 0; i < queue.length; i++) {
+      const entry = queue[i];
+      if (!commandReferencesItem(entry.command, itemId)) continue;
+      if (
+        createIndex !== -1 ||
+        entry.sent ||
+        entry.batchId ||
+        entry.command.itemId !== itemId ||
+        entry.command.op !== "create" ||
+        createHasNonTextContent(entry.command.data)
+      )
+        return undefined;
+      createIndex = i;
+    }
+    if (createIndex === -1) return undefined;
+    const [removed] = queue.splice(createIndex, 1);
+    const parentId =
+      removed.command.op === "create"
+        ? (removed.command.data.parentId ?? null)
+        : null;
+    this.message = "";
+    if (!queue.length) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    void this.save();
+    return { parentId };
+  }
   enqueue(edit: Edit, file?: File, undoVersion?: string) {
-    let s = this.view;
+    const s = this.view;
     if (!this.editable || !s) return false;
     const queue = this.meta.queue;
-    let last = queue.at(-1);
+    const last = queue.at(-1);
     const id = edit.itemId;
-    let item = s.items.find((i) => i.id === id);
+    const item = s.items.find((i) => i.id === id);
     if (
       !this.online &&
       ![
@@ -937,41 +962,22 @@ export class Sync {
 
     if (edit.op === "setArchived" && edit.data.archived) {
       if (this.dismissedUndoId === id) this.dismissedUndoId = undefined;
-      this.deleteEmptyDraft(id);
-    }
-    if (edit.op === "restoreText") {
-      this.deleteEmptyDraft(id);
-    }
-
-    const hadEmptyDraft = Object.prototype.hasOwnProperty.call(
-      this.emptyDrafts,
-      id,
-    );
-    let savedEmptyBody = hadEmptyDraft ? this.emptyDrafts[id] : undefined;
-    const qualifying = addsQualifyingContent(edit);
-    let hadUnsentBlankText = false;
-    if (
-      !hadEmptyDraft &&
-      qualifying &&
-      last &&
-      !last.sent &&
-      !last.batchId &&
-      last.command.itemId === id &&
-      last.command.op === "setText" &&
-      !last.command.data.body.trim()
-    ) {
-      hadUnsentBlankText = true;
-      savedEmptyBody = last.command.data.body;
-      queue.pop();
-      s = this.view!;
-      last = queue.at(-1);
-      item = s.items.find((i) => i.id === id);
     }
 
     if (edit.op === "setText") {
-      if (hadEmptyDraft) this.deleteEmptyDraft(id);
       const committedBody = this.data?.items.find((i) => i.id === id)?.body;
       if (
+        last &&
+        !last.sent &&
+        !last.batchId &&
+        last.command.itemId === id &&
+        last.command.op === "create" &&
+        (edit.data.body.trim().length > 0 ||
+          createHasNonTextContent(last.command.data))
+      ) {
+        last.command.data = { ...last.command.data, body: edit.data.body };
+        last.time = Date.now();
+      } else if (
         last &&
         !last.sent &&
         !last.batchId &&
@@ -994,15 +1000,6 @@ export class Sync {
         }
         last.command.data.body = edit.data.body;
         last.time = Date.now();
-      } else if (
-        hadEmptyDraft &&
-        committedBody !== undefined &&
-        edit.data.body === committedBody &&
-        !queue.some((e) => e.command.itemId === id)
-      ) {
-        this.message = "";
-        this.draw();
-        return true;
       } else {
         const predecessor = queue.findLast(
           (e) =>
@@ -1057,35 +1054,6 @@ export class Sync {
         command,
         predecessor,
         original: affected(s, command),
-        time: Date.now(),
-        sent: false,
-      });
-    }
-
-    // If the item had an unsaved empty-text draft (or an unsent blank setText
-    // still waiting in the debounce queue) and the user just added another
-    // piece of qualifying content (number, date, task, link, or file),
-    // follow that content command with the deferred empty setText so both save.
-    if (
-      (hadEmptyDraft || hadUnsentBlankText) &&
-      qualifying &&
-      savedEmptyBody !== undefined
-    ) {
-      if (hadEmptyDraft) this.deleteEmptyDraft(id);
-      const afterAdd = this.view!;
-      const latest = queue.at(-1)!;
-      const clearText: RequestCommand = {
-        op: "setText",
-        itemId: id,
-        data: { body: savedEmptyBody },
-        mutationId: uuid(),
-        baseVersion: item?.version ?? "0",
-      };
-      queue.push({
-        seq: this.meta.next++,
-        command: clearText,
-        predecessor: latest.command.mutationId,
-        original: affected(afterAdd, clearText),
         time: Date.now(),
         sent: false,
       });
@@ -1340,7 +1308,6 @@ export class Sync {
       this.meta.problem = undefined;
       this.meta.undo = undefined;
       this.meta.held = !!this.meta.queue.length;
-      this.clearEmptyDrafts();
       if (this.leaseState !== "unverified") {
         this.leaseState = "unverified";
         this.leaseEpoch = "0";
@@ -1559,13 +1526,6 @@ export class Sync {
     if (data.role === "viewer" && this.meta.queue.length) this.meta.held = true;
     if (this.data && this.meta.queue.length && !this.meta.held) return;
     this.data = data;
-    if (this.hasEmptyDrafts) {
-      for (const draftId of Object.keys(this.emptyDrafts)) {
-        if (!data.items.some((i) => i.id === draftId)) {
-          this.deleteEmptyDraft(draftId);
-        }
-      }
-    }
     if (this.meta.undo && data.items.some((i) => i.id === this.meta.undo!.id)) {
       this.meta.undo = undefined;
     }
@@ -1573,76 +1533,6 @@ export class Sync {
     this.meta.lastSync = Date.now();
     if (this.leader && startHandoffEpoch === this.handoffEpoch)
       await this.save(true);
-  }
-  private handleContentRequired(rejected: Entry) {
-    const c = rejected.command;
-    const idx = this.meta.queue.indexOf(rejected);
-    if (idx !== -1) this.meta.queue.splice(idx, 1);
-    let nextPred: string | undefined;
-    for (const e of this.meta.queue) {
-      if (
-        e.command.itemId !== c.itemId ||
-        (e.command.op === "setRootSort") !== (c.op === "setRootSort")
-      )
-        continue;
-      e.predecessor = nextPred;
-      e.command.baseVersion = c.baseVersion;
-      nextPred = e.command.mutationId;
-    }
-    if (c.op === "setText") {
-      const superseded = this.meta.queue.some(
-        (e) =>
-          e.command.itemId === c.itemId &&
-          (e.command.op === "setText" ||
-            e.command.op === "restoreText" ||
-            e.command.op === "setArchived"),
-      );
-      if (!superseded) {
-        const hasPendingContent = this.meta.queue.some(
-          (e) =>
-            e.command.itemId === c.itemId && addsQualifyingContent(e.command),
-        );
-        if (hasPendingContent) {
-          const latest = this.meta.queue.findLast(
-            (e) =>
-              e.command.itemId === c.itemId && e.command.op !== "setRootSort",
-          );
-          const clearText: RequestCommand = {
-            op: "setText",
-            itemId: c.itemId,
-            data: { body: c.data.body },
-            mutationId: uuid(),
-            baseVersion: c.baseVersion,
-          };
-          this.meta.queue.push({
-            seq: this.meta.next++,
-            command: clearText,
-            predecessor: latest?.command.mutationId,
-            original: this.view
-              ? affected(this.view, clearText)
-              : rejected.original,
-            time: Date.now(),
-            sent: false,
-          });
-          return;
-        }
-        this.emptyDrafts[c.itemId] = c.data.body;
-        this.onNotify?.({
-          type: "show",
-          id: "content-required",
-          variant: "warning",
-          message: "Text or another field is required to save this item.",
-        });
-      }
-      return;
-    }
-    this.onNotify?.({
-      type: "show",
-      id: "content-required",
-      variant: "warning",
-      message:
-        "Add text or another field before removing the last piece of content.",
-    });
   }
   async sync(manual = false) {
     if (this.stopped || this.failed) return;
@@ -1887,12 +1777,6 @@ export class Sync {
           };
           await this.save();
         } else if (current) {
-          if (e.status === 422 && e.code === "content_required") {
-            this.handleContentRequired(current);
-            await this.save();
-            if (this.meta.queue.length) this.again = true;
-            return;
-          }
           if (e.code === "mutation_reused")
             console.error("Mutation reused", current.command.mutationId);
           this.meta.problem = { reason: e.code, current: e.current };

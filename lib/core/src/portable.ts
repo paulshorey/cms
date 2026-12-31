@@ -258,7 +258,11 @@ export function labelOf(node: NodeData) {
     node.numberValue ||
     node.dateValue ||
     node.taskStatus ||
-    (node.unresolved.length ? "Outside this backup" : "Linked item")
+    (node.unresolved.length
+      ? "Outside this backup"
+      : node.outgoing.length
+        ? "Linked item"
+        : "Untitled")
   )
     .slice(0, 90)
     .toWellFormed();
@@ -356,16 +360,6 @@ export function validateForest(input: unknown): Forest {
         (n.taskStatus === "done") === (n.completedAt !== null) &&
           (!n.dueOn || n.taskStatus),
         "invalid_task",
-      );
-      check(
-        n.body.trim() ||
-          n.numberValue !== null ||
-          n.dateValue ||
-          n.taskStatus ||
-          n.attachments.length ||
-          n.unresolved.length ||
-          n.outgoing.length,
-        "content_required",
       );
       check(
         new Set(n.outgoing).size === n.outgoing.length &&

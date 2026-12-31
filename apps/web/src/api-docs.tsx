@@ -887,7 +887,7 @@ curl -sS -X POST "${apiBase}/workspaces/$WORKSPACE_ID/items/$NEW_ITEM_ID/attachm
                 <li>
                   <code>422 invalid_request</code> /{" "}
                   <code>content_required</code> — check strict field names,
-                  quoted string versions, and non-empty content.
+                  quoted string versions, and non-empty content on new items.
                 </li>
               </ul>
             </div>

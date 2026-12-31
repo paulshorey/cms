@@ -171,6 +171,14 @@ test("selection cuts links without dropping the only content, rejects disconnect
       },
     ]),
   );
+  assert.doesNotThrow(() =>
+    validateForest([
+      {
+        ...workspace,
+        nodes: [{ ...node, body: "   " }, child],
+      },
+    ]),
+  );
   for (const nodes of [
     [
       node,
@@ -181,7 +189,6 @@ test("selection cuts links without dropping the only content, rejects disconnect
     [node, child, child],
     [{ ...node, outgoing: ["n01"] }],
     [{ ...node, outgoing: ["n99"] }],
-    [{ ...node, body: "   " }, child],
     [node, { ...child, outgoing: ["n01", "n01"] }],
     [{ ...node, taskStatus: "done" }],
     [{ ...node, attachments: [{ ...file, mediaType: "text/html" }] }],

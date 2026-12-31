@@ -3463,12 +3463,15 @@ test("snapshot ETag distinguishes unrestricted ?root= representations from subtr
   assert.equal((await getSubSnap(wsRead.token, unres1.etag)).status, 304);
   assert.equal((await getSubSnap(pinnedRead.token, pinned1.etag)).status, 304);
 
-  // 2. Deferred content_required attributes the content-clearing command (index 0), ignoring trailing move (index 1) and setSort (index 2).
+  // 2. Deferred content_required attributes the offending creation command (ignoring trailing move and setSort)
+  // while allowing existing items to clear content in a batch.
   const revBefore = pinned1.body.revision;
-  const batchId = randomUUID(),
-    clearMutId = randomUUID(),
-    moveMutId = randomUUID(),
-    sortMutId = randomUUID();
+  const newEmptyId = randomUUID(),
+    newEmptiedId = randomUUID(),
+    failBatchId = randomUUID(),
+    createEmptyMutId = randomUUID(),
+    moveNewMutId = randomUUID(),
+    sortNewMutId = randomUUID();
 
   const postBatch = async (payload: unknown) => {
     const res = await fetch(`${origin}/api/v1${paul.path}/commands/batch`, {
@@ -3482,91 +3485,186 @@ test("snapshot ETag distinguishes unrestricted ?root= representations from subtr
     return { status: res.status, body: await res.json() };
   };
 
+  // Creating a new empty item fails at index 0, ignoring trailing structural move (index 1) and setSort (index 2).
   const failBatch = await postBatch({
-    batchId,
+    batchId: failBatchId,
     commands: [
       {
-        op: "setText",
-        mutationId: clearMutId,
-        itemId: childText,
-        baseVersion: "1",
-        data: { body: "" },
+        op: "create",
+        mutationId: createEmptyMutId,
+        itemId: newEmptyId,
+        baseVersion: "0",
+        data: { parentId: branchB, body: "   " },
       },
       {
         op: "move",
-        mutationId: moveMutId,
-        itemId: childText,
-        baseVersion: "2",
+        mutationId: moveNewMutId,
+        itemId: newEmptyId,
+        baseVersion: "1",
         data: { parentId: otherDest },
       },
       {
         op: "setSort",
-        mutationId: sortMutId,
-        itemId: childText,
-        baseVersion: "3",
+        mutationId: sortNewMutId,
+        itemId: newEmptyId,
+        baseVersion: "2",
         data: { mode: "name" },
       },
     ],
   });
   assert.equal(failBatch.status, 422);
   assert.equal(failBatch.body.code, "content_required");
-  assert.equal(failBatch.body.itemId, childText);
+  assert.equal(failBatch.body.itemId, newEmptyId);
   assert.equal(failBatch.body.commandIndex, 0);
-  assert.equal(failBatch.body.mutationId, clearMutId);
+  assert.equal(failBatch.body.mutationId, createEmptyMutId);
 
-  // Verify complete rollback: no item edits, no revision bump, no history, no receipts.
-  const unchangedChild = await paul.call(`${paul.path}/items/${childText}`);
-  assert.equal(unchangedChild.version, "1");
-  assert.equal(unchangedChild.parentId, branchB);
-  assert.equal(unchangedChild.childSort, null);
-  assert.equal(unchangedChild.body, "Initial text content");
+  // Creating a new item with text and clearing it in the same batch still fails at the clearing command (index 1),
+  // ignoring trailing structural move (index 2) and setSort (index 3).
+  const emptiedBatchId = randomUUID(),
+    createTempMutId = randomUUID(),
+    clearNewMutId = randomUUID(),
+    moveEmptiedMutId = randomUUID(),
+    sortEmptiedMutId = randomUUID();
+  const failEmptiedBatch = await postBatch({
+    batchId: emptiedBatchId,
+    commands: [
+      {
+        op: "create",
+        mutationId: createTempMutId,
+        itemId: newEmptiedId,
+        baseVersion: "0",
+        data: { parentId: branchB, body: "Temporary text" },
+      },
+      {
+        op: "setText",
+        mutationId: clearNewMutId,
+        itemId: newEmptiedId,
+        baseVersion: "1",
+        data: { body: "" },
+      },
+      {
+        op: "move",
+        mutationId: moveEmptiedMutId,
+        itemId: newEmptiedId,
+        baseVersion: "2",
+        data: { parentId: otherDest },
+      },
+      {
+        op: "setSort",
+        mutationId: sortEmptiedMutId,
+        itemId: newEmptiedId,
+        baseVersion: "3",
+        data: { mode: "name" },
+      },
+    ],
+  });
+  assert.equal(failEmptiedBatch.status, 422);
+  assert.equal(failEmptiedBatch.body.code, "content_required");
+  assert.equal(failEmptiedBatch.body.itemId, newEmptiedId);
+  assert.equal(failEmptiedBatch.body.commandIndex, 1);
+  assert.equal(failEmptiedBatch.body.mutationId, clearNewMutId);
+
+  // Verify complete rollback: no new items, no revision bump, no receipts.
   assert.equal((await getSubSnap(pinnedRead.token)).body.revision, revBefore);
   assert.equal(
     (
       await db.query(
         "SELECT 1 FROM mutation_receipts WHERE mutation_id = ANY($1::uuid[])",
-        [[batchId, clearMutId, moveMutId, sortMutId]],
+        [
+          [
+            failBatchId,
+            createEmptyMutId,
+            moveNewMutId,
+            sortNewMutId,
+            emptiedBatchId,
+            createTempMutId,
+            clearNewMutId,
+            moveEmptiedMutId,
+            sortEmptiedMutId,
+          ],
+        ],
       )
     ).rowCount,
     0,
   );
 
-  // Resubmit with corrected index 0 command using the same batchId and mutationIds -> commits once and replays idempotently.
-  const fixedPayload = {
-    batchId,
+  // Resubmitting with corrected index 0 creation payload commits once and replays idempotently.
+  const fixedCreatePayload = {
+    batchId: failBatchId,
     commands: [
       {
-        op: "setText",
-        mutationId: clearMutId,
-        itemId: childText,
-        baseVersion: "1",
-        data: { body: "Updated non-empty text" },
+        op: "create",
+        mutationId: createEmptyMutId,
+        itemId: newEmptyId,
+        baseVersion: "0",
+        data: { parentId: branchB, body: "Created non-empty text" },
       },
       {
         op: "move",
-        mutationId: moveMutId,
+        mutationId: moveNewMutId,
+        itemId: newEmptyId,
+        baseVersion: "1",
+        data: { parentId: otherDest },
+      },
+      {
+        op: "setSort",
+        mutationId: sortNewMutId,
+        itemId: newEmptyId,
+        baseVersion: "2",
+        data: { mode: "name" },
+      },
+    ],
+  };
+  const committedCreate = await postBatch(fixedCreatePayload);
+  assert.equal(committedCreate.status, 200);
+  assert.equal(
+    BigInt(committedCreate.body.workspaceRevision),
+    BigInt(revBefore) + 1n,
+  );
+  const replayedCreate = await postBatch(fixedCreatePayload);
+  assert.equal(replayedCreate.status, 200);
+  assert.deepEqual(replayedCreate.body, committedCreate.body);
+
+  // Clearing text on an ALREADY-EXISTING item in a batch (with move + setSort) succeeds and replays idempotently!
+  const clearExistingBatch = {
+    batchId: randomUUID(),
+    commands: [
+      {
+        op: "setText",
+        mutationId: randomUUID(),
+        itemId: childText,
+        baseVersion: "1",
+        data: { body: "" },
+      },
+      {
+        op: "move",
+        mutationId: randomUUID(),
         itemId: childText,
         baseVersion: "2",
         data: { parentId: otherDest },
       },
       {
         op: "setSort",
-        mutationId: sortMutId,
+        mutationId: randomUUID(),
         itemId: childText,
         baseVersion: "3",
         data: { mode: "name" },
       },
     ],
   };
-  const committed = await postBatch(fixedPayload);
-  assert.equal(committed.status, 200);
+  const clearedExisting = await postBatch(clearExistingBatch);
+  assert.equal(clearedExisting.status, 200);
   assert.equal(
-    BigInt(committed.body.workspaceRevision),
-    BigInt(revBefore) + 1n,
+    BigInt(clearedExisting.body.workspaceRevision),
+    BigInt(revBefore) + 2n,
   );
-  const replayed = await postBatch(fixedPayload);
-  assert.equal(replayed.status, 200);
-  assert.deepEqual(replayed.body, committed.body);
+  const emptiedChild = await paul.call(`${paul.path}/items/${childText}`);
+  assert.equal(emptiedChild.body, "");
+  assert.equal(emptiedChild.parentId, otherDest);
+  assert.equal(emptiedChild.childSort, "name");
+  const replayedClear = await postBatch(clearExistingBatch);
+  assert.equal(replayedClear.status, 200);
+  assert.deepEqual(replayedClear.body, clearedExisting.body);
 });
 
 test("revoke-all serializes cleanly with concurrent key rotation and creation, delayed 401 responses never clear rotated or fresh login cookies, and no-op batches preserve revision while persisting receipts", async (t) => {

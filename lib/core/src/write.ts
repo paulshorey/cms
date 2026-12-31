@@ -628,6 +628,7 @@ export async function mutateBatch(
       if (options.rootItemId) await active(db, w, options.rootItemId);
 
       const results: Ack[] = [];
+      const createdItemIds = new Set<string>();
       const lastContentChangeByItem = new Map<
         string,
         { commandIndex: number; mutationId: string }
@@ -643,7 +644,12 @@ export async function mutateBatch(
           });
           if (ack.changed) {
             anyChanged = true;
-            if (cmd.op !== "setRootSort" && contentAffectingOps.has(cmd.op)) {
+            if (cmd.op === "create") createdItemIds.add(cmd.itemId);
+            if (
+              cmd.op !== "setRootSort" &&
+              createdItemIds.has(cmd.itemId) &&
+              contentAffectingOps.has(cmd.op)
+            ) {
               lastContentChangeByItem.set(cmd.itemId, {
                 commandIndex: index,
                 mutationId: cmd.mutationId,
@@ -670,8 +676,7 @@ export async function mutateBatch(
         }
       }
 
-      const contentChangedIds = [...lastContentChangeByItem.keys()];
-      if (contentChangedIds.length) {
+      if (createdItemIds.size) {
         const emptyRows = (
           await db.query<{ id: string }>(
             `SELECT i.id
@@ -679,7 +684,7 @@ export async function mutateBatch(
              WHERE i.workspace_id = $1
                AND i.id = ANY($2::uuid[])
                AND item_lacks_content(i.id)`,
-            [w, contentChangedIds],
+            [w, [...createdItemIds]],
           )
         ).rows;
         if (emptyRows.length) {

@@ -131,7 +131,7 @@ function SidebarFirstLineEditor({
           setSession((prev) => ({ ...prev, line: nextLine }));
           if (!nextLine.trim()) {
             // Hold empty input locally during Cmd/Ctrl+A -> Backspace -> retype
-            // so lines below never jump into the title or trigger content_required.
+            // so lines below never jump into the title.
             if (fresh) {
               lastWrittenBody.current = nextLine;
               actions.editText(item, nextLine);
