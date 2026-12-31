@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
+import { unzipSync, strFromU8 } from "fflate";
 import { fixture } from "./fixture.ts";
 import type {
   ExportScope,
@@ -710,6 +711,27 @@ test("a device tree can use planning, validation, reservations and the same comm
     (await c.call(c.path + "/items/" + receipt.roots[0])).body,
     "Guest note",
   );
+});
+
+test("custom task labels survive a ZIP into another workspace as plain text", async (t) => {
+  const { client } = await fixture(t);
+  const c = await client("paul"),
+    to = await client("other");
+  const taskStatus = "Check <draft> & send";
+  await send(c, randomUUID(), "0", "create", { parentId: null, taskStatus });
+  const backup = await download(c, { scope: "workspace", workspace: c.w });
+  const html = strFromU8(unzipSync(backup.bytes)["index.html"]);
+  assert.match(html, /Check &lt;draft&gt; &amp; send/);
+  assert(!html.includes(taskStatus));
+  const { path } = await upload(to, backup.bytes);
+  const plan: Plan = await to.call(path + "/plan", {
+    selections: [pick(to.w)],
+  });
+  await to.call(path + "/commit", confirmation(plan));
+  const restored: Snapshot = await to.call(to.path + "/snapshot");
+  assert.deepEqual(restored.taskStatuses, [taskStatus]);
+  assert.equal(restored.items[0].taskStatus, taskStatus);
+  assert.equal(restored.items[0].completedAt, null);
 });
 
 test("manual ranks and automatic and inherited lists survive a ZIP into another account", async (t) => {

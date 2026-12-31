@@ -24,7 +24,7 @@ Unzip into a fresh folder and open `index.html` (only open offline HTML from a t
 ## Restore a backup
 
 1. **Choose a destination:**
-   - **Workspace root:** Open **Backup & restore → Restore** and pick a writable workspace (create one with **+ Workspace** first if you want a clean target).
+   - **Workspace root:** Open **Backup & restore → Restore** and pick a writable workspace (create one from the workspace picker in the header first if you want a clean target).
    - **Under an existing item:** Open **… → Restore under item** on that item (in the outline sidebar, **Preview**, or **Item** view). Even a leaf item with content can accept children.
 2. **Upload & select:** Pick an Outline ZIP (uploaded privately for validation). Workspace restores let you select a smaller source branch; item restores always import the ZIP's roots under the clicked item.
 3. **Preview:** Click **Preview restore** and review the destination path, tree, archive visibility, attachment sizes, duplicate names, and outside references.
@@ -39,6 +39,8 @@ Unzip into a fresh folder and open `index.html` (only open offline HTML from a t
 ### Outside references
 
 Outgoing links whose target was excluded from the ZIP appear as **Outside this backup** (private targets are never leaked). Open the item editor and click **Resolve** to link it to a visible item, or **Remove reference** if the item still has other qualifying content.
+
+Custom task statuses assigned to exported items are registered in the destination workspace on restore. Unused choices stay in the source workspace. Older versions that accept only Open and Done cannot restore a ZIP containing custom statuses.
 
 ## Sorting preservation
 

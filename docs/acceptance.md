@@ -36,6 +36,8 @@ Suites: [domain.test.ts](../apps/web/tests/domain.test.ts), [browser.test.ts](..
 
 **Additional core drills & cross-browser checks:**
 
+- Workspace and task pickers cover inline creation, filtering, reuse, workspace isolation, switching views by keyboard and retaining statuses through rapid edits. Guest UI tests exercise offline assignment, reload, ZIP export and merge. Domain and transfer tests cover validation, transaction rollback, history, subtree isolation, and escaped custom labels in backup HTML.
+
 - `pg_dump` / `pg_restore` (excluding `session`) tested into a second disposable DB and fresh file directory with byte verification _(live Railway volume/bucket restore not drilled)_.
 - Chromium tested at desktop width, 375 px mobile, and 390 px simulated touch; Playwright Firefox (`162.0.1`) and WebKit (`27.2`) checked offline child creation, offline reload, and reconnect replay.
 

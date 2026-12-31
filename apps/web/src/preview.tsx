@@ -46,7 +46,11 @@ function Facts({ item }: { item: Item }) {
         </span>
       )}
       {item.taskStatus && (
-        <span>{item.taskStatus === "done" ? "✓ Done" : "○ Open"}</span>
+        <span>
+          {item.taskStatus === "done"
+            ? "✓ Done"
+            : "○ " + (item.taskStatus === "open" ? "Open" : item.taskStatus)}
+        </span>
       )}
       {item.dueOn && (
         <span>

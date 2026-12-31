@@ -1,3 +1,4 @@
+import { workspaceOptions, Picker } from "./picker";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { type Identity, type Receipt, type Snapshot } from "@cms/core/model";
 import { rows, summarize } from "@cms/core/portable";
@@ -50,6 +51,8 @@ export function Modal({
     // strictly to the topmost open modal dialog.
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && openModals.at(-1) === dialog) {
+        if (dialog.querySelector('.picker-trigger[aria-expanded="true"]'))
+          return;
         e.preventDefault();
         e.stopPropagation();
         dismiss();
@@ -235,13 +238,13 @@ function Destination({
       {folder && (
         <label>
           Workspace
-          <select value={workspace} onChange={(e) => choose(e.target.value)}>
-            {me.workspaces.map((w) => (
-              <option key={w.id} value={w.id} disabled={w.role === "viewer"}>
-                {w.name} · {w.role} · {w.id.slice(0, 6)}
-              </option>
-            ))}
-          </select>
+          <Picker
+            label="Workspace"
+            value={workspace}
+            searchable
+            onSelect={choose}
+            options={workspaceOptions(me.workspaces, true)}
+          />
         </label>
       )}
       {viewer ? (
@@ -257,22 +260,27 @@ function Destination({
         folder && (
           <label>
             Parent item
-            <select
+            <Picker
+              label="Parent item"
+              searchable
               value={parent}
-              onChange={(e) => {
-                select(e.target.value);
+              onSelect={(id) => {
+                select(id);
                 accept(false);
               }}
-            >
-              <option value="">Choose a folder or item</option>
-              {treeRows(tree).map(({ item, depth }) => (
-                <option key={item.id} value={item.id}>
-                  {"　".repeat(depth)}
-                  {depth ? "└ " : ""}
-                  {title(tree, item)} · {item.id.slice(0, 6)}
-                </option>
-              ))}
-            </select>
+              options={[
+                { id: "", label: "Choose a folder or item" },
+                ...treeRows(tree).map(({ item, depth }) => ({
+                  id: item.id,
+                  label:
+                    "　".repeat(Math.min(depth, 10)) +
+                    (depth ? "└ " : "") +
+                    title(tree, item) +
+                    " · " +
+                    item.id.slice(0, 6),
+                })),
+              ]}
+            />
             {!tree.visible.size && (
               <small>
                 No items here yet. Choose another workspace or merge at the

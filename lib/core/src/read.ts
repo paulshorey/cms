@@ -282,7 +282,16 @@ export async function snapshotFor(
   for (const file of edges.attachments)
     if (!names.has(file.itemId)) names.set(file.itemId, file.originalName);
   const tree = sortedTree({ ...space, items }, (id) => names.get(id));
-  return { ...space, items: [...tree.visible.values()], ...edges };
+  const statuses = await db.query<{ label: string }>(
+    "SELECT label FROM workspace_task_statuses WHERE workspace_id=$1 ORDER BY label",
+    [w],
+  );
+  return {
+    ...space,
+    taskStatuses: statuses.rows.map((s) => s.label),
+    items: [...tree.visible.values()],
+    ...edges,
+  };
 }
 
 export async function snapshot(

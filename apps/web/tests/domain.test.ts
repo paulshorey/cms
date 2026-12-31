@@ -549,3 +549,75 @@ test("malformed tailscaleHost values fail closed", async (t) => {
     assert.equal(res.body.code, "csrf");
   }
 });
+
+test("task labels persist per workspace and are registered atomically with item changes", async (t) => {
+  const { client } = await fixture(t);
+  const { call, path } = await client("paul");
+  const other = await client("other");
+  const read = () => call(path + "/snapshot");
+  const itemId = randomUUID();
+  const url = path + "/commands";
+  const create = {
+    itemId,
+    mutationId: randomUUID(),
+    baseVersion: "0",
+    op: "create",
+    data: { parentId: null, taskStatus: "  In review  " },
+  };
+  const change = (baseVersion: string, taskStatus: string | null) => ({
+    itemId,
+    mutationId: randomUUID(),
+    baseVersion,
+    op: "setFields",
+    data: { taskStatus },
+  });
+
+  const ack = await call(url, create);
+  assert.deepEqual(await call(url, create), ack);
+  assert.equal(ack.workspaceRevision, "1");
+  assert.deepEqual((await read()).taskStatuses, ["In review"]);
+  assert.equal((await read()).items[0].taskStatus, "In review");
+  assert.equal(
+    (await call(path + "/snapshot?root=" + itemId)).taskStatuses,
+    undefined,
+  );
+  assert.deepEqual(
+    (await other.call(other.path + "/snapshot")).taskStatuses,
+    [],
+  );
+  assert.equal((await call(url, change("1", "In review"))).changed, false);
+
+  for (const status of [
+    " ",
+    "No task",
+    "NO  TASK",
+    "a\nb",
+    "\u200d",
+    "x".repeat(65),
+  ]) {
+    await call(url, change("1", status), 422);
+  }
+  await call(
+    url + "/batch",
+    {
+      batchId: randomUUID(),
+      commands: [change("1", "Rolled back"), change("2", null)],
+    },
+    422,
+  );
+  assert.deepEqual((await read()).taskStatuses, ["In review"]);
+  assert((await call(url, change("1", "Done"))).completedAt);
+
+  const status = "👩‍💻 Testing";
+  const edited = await call(url, change("2", status));
+  assert.equal(edited.completedAt, null);
+  const revision = await call(path + "/items/" + itemId + "/history/3");
+  assert.equal(revision.state.taskStatus, status);
+  await call(url, change("3", "OPEN"));
+  const result = await read();
+  assert.equal(result.items[0].taskStatus, "open");
+  assert.deepEqual(
+    new Set(result.taskStatuses),
+    new Set(["In review", status]),
+  );
+});

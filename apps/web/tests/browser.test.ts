@@ -1085,8 +1085,10 @@ test("toast auto-dismiss durations: 5s success, 10s warning with pause on hover,
     }
     await route.continue();
   });
-  p.once("dialog", (d) => d.accept("Failing Space"));
-  await click(p, "+ Workspace");
+  await click(p, "Workspace");
+  const name = p.getByLabel("Find or create workspace");
+  await name.fill("Failing Space");
+  await name.press("Enter");
   const errorToast = p.locator('[data-toast-id="workspace-create-error"]');
   await errorToast.waitFor();
   assert.equal(await errorToast.getAttribute("data-toast-variant"), "error");

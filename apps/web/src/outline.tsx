@@ -1,3 +1,4 @@
+import { Picker } from "./picker";
 import {
   useCallback,
   useEffect,
@@ -6,7 +7,7 @@ import {
   useState,
 } from "react";
 import { DotsThree } from "@phosphor-icons/react";
-import type { Item, Fields } from "@cms/core/model";
+import { taskStatusSchema, type Item, type Fields } from "@cms/core/model";
 import { defaultSort } from "@cms/core/order";
 import { Attachment } from "./attachment";
 import { GroupDialog, type GroupTarget } from "./group-dialog";
@@ -922,19 +923,30 @@ export function Outline({
                       </label>
                       <label>
                         Task
-                        <select
+                        <Picker
+                          key={item.id}
+                          label="Task"
+                          disabled={!connected}
                           value={item.taskStatus ?? ""}
-                          onChange={(e) =>
-                            fields({
-                              taskStatus: (e.target.value ||
-                                null) as Fields["taskStatus"],
-                            })
+                          options={[
+                            { id: "", label: "No task" },
+                            { id: "open", label: "Open" },
+                            { id: "done", label: "Done" },
+                            ...(snapshot.taskStatuses ?? []).map((label) => ({
+                              id: label,
+                              label,
+                            })),
+                          ]}
+                          onSelect={(status) =>
+                            fields({ taskStatus: status || null })
                           }
-                        >
-                          <option value="">No task</option>
-                          <option value="open">Open</option>
-                          <option value="done">Done</option>
-                        </select>
+                          onCreate={(status) => fields({ taskStatus: status })}
+                          validate={(name) =>
+                            taskStatusSchema.safeParse(name).success
+                              ? undefined
+                              : "Use a single line of up to 64 characters. “No task” is reserved."
+                          }
+                        />
                       </label>
                       <label>
                         Due
@@ -1019,31 +1031,28 @@ export function Outline({
                       <div key={ref} className="line">
                         <span>Outside this backup</span>
                         {resolveRef === ref ? (
-                          <select
-                            aria-label="Resolve outside link"
+                          <Picker
+                            label="Resolve outside link"
+                            searchable
                             value=""
                             disabled={!connected}
-                            onChange={(e) => {
-                              if (e.target.value)
-                                sync.enqueue({
-                                  op: "resolveLink",
-                                  itemId: item.id,
-                                  data: {
-                                    referenceId: ref,
-                                    targetId: e.target.value,
-                                  },
-                                });
+                            options={[
+                              { id: "", label: "Link to an item…" },
+                              ...[...visible.values()]
+                                .filter((n) => n.id !== item.id)
+                                .map((n) => ({
+                                  id: n.id,
+                                  label: itemBreadcrumb(tree, n),
+                                })),
+                            ]}
+                            onSelect={(targetId) => {
+                              sync.enqueue({
+                                op: "resolveLink",
+                                itemId: item.id,
+                                data: { referenceId: ref, targetId },
+                              });
                             }}
-                          >
-                            <option value="">Link to an item…</option>
-                            {[...visible.values()]
-                              .filter((n) => n.id !== item.id)
-                              .map((n) => (
-                                <option key={n.id} value={n.id}>
-                                  {itemBreadcrumb(tree, n)}
-                                </option>
-                              ))}
-                          </select>
+                          />
                         ) : (
                           <button
                             disabled={!connected}

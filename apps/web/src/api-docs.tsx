@@ -773,9 +773,12 @@ curl -sS -X POST "${apiBase}/workspaces/$WORKSPACE_ID/items/$NEW_ITEM_ID/attachm
                     Non-empty subset of <code>numberValue</code>,{" "}
                     <code>dateValue</code>, <code>taskStatus</code> (
                     <code>&quot;open&quot;</code> |{" "}
-                    <code>&quot;done&quot;</code>
-                    ), <code>dueOn</code>. Omit to keep, <code>null</code> to
-                    clear.
+                    <code>&quot;done&quot;</code> | custom label),{" "}
+                    <code>dueOn</code>. Omit to keep, <code>null</code> to
+                    clear. Workspace writers can register and assign a custom
+                    status like <code>In review</code> in one write. Full
+                    snapshots list custom choices in <code>taskStatuses</code>.
+                    Subtree keys can only set built-ins or clear the status.
                   </td>
                 </tr>
                 <tr>

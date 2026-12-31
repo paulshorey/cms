@@ -9,6 +9,7 @@ import {
 } from "@cms/core/order";
 import {
   applyFields,
+  isCustomTaskStatus,
   emptyFields,
   type Item,
   type Snapshot,
@@ -167,6 +168,17 @@ export function apply(
       sortKey: ack.sortKey,
       completedAt: ack.completedAt,
     };
+  const status = item.taskStatus;
+  if (
+    status &&
+    isCustomTaskStatus(status) &&
+    !snapshot.taskStatuses?.includes(status)
+  ) {
+    snapshot = {
+      ...snapshot,
+      taskStatuses: [...(snapshot.taskStatuses ?? []), status].sort(),
+    };
+  }
   const next = item;
   items =
     creating || c.op === "move"

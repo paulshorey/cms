@@ -94,6 +94,8 @@ Example response:
 
 ### Step 2: Read existing content (full workspace or subtree)
 
+A full snapshot includes `taskStatuses`, the workspace’s reusable custom labels. Use `"taskStatus": "In review"` in a `create` or `setFields` command to register and assign a new choice atomically. Only `"done"` completes a task. Subtree keys can set `"open"`, `"done"` or `null` only.
+
 ```sh
 # Full active workspace (preorder tree, already sorted)
 curl -sS -D headers.txt -H "Authorization: Bearer $CMS_API_KEY" \

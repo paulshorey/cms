@@ -61,8 +61,8 @@ test("populated target upgrades to the same schema as a clean install", async (t
     [w, actor],
   );
   await db.query(
-    `INSERT INTO items(id,workspace_id,created_by,updated_by,body,sort_key,parent_id,archived) VALUES
-    ($3,$2,$1,$1,'parent',1,NULL,true),($4,$2,$1,$1,'child',2,$3,false)`,
+    `INSERT INTO items(id,workspace_id,created_by,updated_by,body,sort_key,parent_id,archived,task_status,completed_at) VALUES
+    ($3,$2,$1,$1,'parent',1,NULL,true,'open',NULL),($4,$2,$1,$1,'child',2,$3,false,'done',now())`,
     [actor, w, parent, child],
   );
   await db.query(
@@ -89,7 +89,7 @@ test("populated target upgrades to the same schema as a clean install", async (t
   const read = async () =>
     (
       await db.query(
-        `SELECT p.body, p.archived, c.body AS child, c.version, f.object_key, r.state, m.result
+        `SELECT p.body, p.archived, p.task_status AS parent_status, c.body AS child, c.version, c.task_status, c.completed_at, f.object_key, r.state, m.result
     FROM items p JOIN items c ON c.parent_id=p.id
     JOIN item_links l ON l.source_id=p.id AND l.target_id=c.id
     JOIN attachments f ON f.item_id=c.id
