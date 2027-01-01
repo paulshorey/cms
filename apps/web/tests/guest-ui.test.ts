@@ -1045,7 +1045,7 @@ test("guest banner copy, buttons, header-matched padding, and 4-hour dismissal v
   );
   await guestBanner
     .getByText(
-      "☁️ Your changes are stored in your browser. If you clear your cache and cookies, they will be lost. Sign in to save your changes.",
+      "Changes are stored in your browser. If you clear your cache and cookies, they will be lost. Sign in to save your changes.",
       { exact: true },
     )
     .waitFor();

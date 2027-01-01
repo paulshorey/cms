@@ -321,9 +321,8 @@ export function Temporary({
             <div className="guest-banner-content">
               <div className="guest-banner-body">
                 <p>
-                  ☁️ Your changes are stored in your browser. If you clear your
-                  cache and cookies, they will be lost. Sign in to save your
-                  changes.
+                  Changes are stored in your browser. If you clear your cache
+                  and cookies, they will be lost. Sign in to save your changes.
                 </p>
               </div>
               <div className="actions">
