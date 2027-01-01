@@ -73,9 +73,15 @@ async function setup(t: TestContext) {
     username = "paul",
     password: string = f.password,
   ) {
-    if (!(await page.getByLabel("Password").isVisible())) {
-      const inline = button(page, "Sign in");
-      if (await inline.isVisible()) await inline.click();
+    const passwordField = page.getByLabel("Password");
+    const inlineSignIn = button(page, "Sign in");
+    const accountMenuBtn = page.getByRole("button", {
+      name: "Account menu",
+      exact: true,
+    });
+    await passwordField.or(inlineSignIn).or(accountMenuBtn).first().waitFor();
+    if (!(await passwordField.isVisible())) {
+      if (await inlineSignIn.isVisible()) await inlineSignIn.click();
       else await headerAction(page, "Sign in");
     }
     await page.getByLabel("Username").fill(username);
