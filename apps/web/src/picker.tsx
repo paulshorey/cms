@@ -20,6 +20,12 @@ export function workspaceOptions(spaces: Space[], writableOnly = false) {
   }));
 }
 
+type PickerAction = {
+  label: string;
+  disabled?: boolean;
+  onSelect: () => void | Promise<void>;
+};
+
 type PickerProps<T extends string> = {
   label: string;
   value: T;
@@ -29,6 +35,7 @@ type PickerProps<T extends string> = {
   onSelect: (value: T) => void | Promise<void>;
   onCreate?: (label: string) => void | Promise<void>;
   validate?: (label: string) => string | undefined;
+  actions?: PickerAction[];
 };
 
 // Adapted from Notes' FilterablePicker. Keep popup state local so changing
@@ -105,6 +112,7 @@ function PickerPopup<T extends string>({
   onSelect,
   onCreate,
   validate,
+  actions,
 }: PickerProps<T> & {
   anchor: HTMLButtonElement;
   close: () => void;
@@ -233,6 +241,21 @@ function PickerPopup<T extends string>({
           ))}
         </div>
         {!matches.length && !create && <small>No matches</small>}
+        {!name && !!actions?.length && (
+          <div className="picker-actions">
+            {actions.map((action) => (
+              <button
+                type="button"
+                key={action.label}
+                className="menu-item"
+                disabled={action.disabled}
+                onClick={() => void run(action.onSelect)}
+              >
+                {action.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     </MenuPopup>
   );

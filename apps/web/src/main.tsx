@@ -1,7 +1,8 @@
-import { workspaceOptions, Picker, ViewPicker } from "./picker";
+import { workspaceOptions, Picker } from "./picker";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Identity, Space } from "@cms/core/model";
+import { AppHeader } from "./app-header";
 import { request, uuid, HttpError } from "./http";
 import {
   Sync,
@@ -14,7 +15,7 @@ import {
   type SyncNotification,
 } from "./sync";
 import { toast, ToastViewport } from "./toast";
-import { Outline, type ViewMode } from "./outline";
+import { Outline, type OutlineHandle, type ViewMode } from "./outline";
 import { itemPath } from "./hierarchy";
 import { Transfers, resume } from "./transfers";
 import { TransferContext, type Intent } from "./transfer-actions";
@@ -153,6 +154,7 @@ function Workspace({
     reportAuthLoss(authReason ?? "session_lost");
   };
   const [localDirty, setLocalDirty] = useState(false);
+  const outlineRef = useRef<OutlineHandle>(null);
   const [transfer, setTransfer] = useState<Intent | undefined>(() =>
     resume(me.accountId),
   );
@@ -367,6 +369,15 @@ function Workspace({
                       : sync.online
                         ? "Synced"
                         : "Offline";
+  const statusText =
+    status +
+    (offlineReady &&
+    sync.data &&
+    !sync.failed &&
+    !sync.saving &&
+    !sync.unsupported
+      ? " · Available offline"
+      : "");
   const showEditorLockBanner =
     !sync.unsupported &&
     !sync.denied &&
@@ -443,86 +454,95 @@ function Workspace({
         />
       )}
       <Pending key={me.accountId} me={me} sync={sync} />
-      <header>
-        <strong className="brand">✳ Outline</strong>
-        <Picker
-          label="Workspace"
-          value={space.id}
-          options={workspaceOptions(me.workspaces)}
-          searchable
-          disabled={sync.failed || Boolean(externalAuthLoss)}
-          onSelect={go}
-          validate={(name) =>
-            name.length > 100 ? "Use up to 100 characters." : undefined
-          }
-          onCreate={
-            sync.online
-              ? async (name) => {
-                  const id = uuid();
-                  try {
-                    await request("/workspaces", me.accountId, { name, id });
-                    await go(id);
-                  } catch {
-                    toast.error("Couldn’t create workspace. Try syncing.", {
-                      id: "workspace-create-error",
-                    });
-                  }
-                }
-              : undefined
-          }
-        />
-        <ViewPicker
-          mode={mode}
-          disabled={sync.failed || Boolean(externalAuthLoss)}
-          onSelect={switchMode}
-        />
-        <span className="spacer" />
-        <small role="status">
-          {status}
-          {offlineReady &&
+      <AppHeader
+        canAddRoot={Boolean(
           sync.data &&
+          sync.editable &&
+          !sync.denied &&
           !sync.failed &&
-          !sync.saving &&
-          !sync.unsupported
-            ? " · Available offline"
-            : ""}
-        </small>
-        {me.transfers !== false && (
-          <button
-            disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
-            onClick={() => setTransfer({ mode: "backup", workspace: space.id })}
-          >
-            Backup &amp; restore
-          </button>
+          !externalAuthLoss,
         )}
-        <a className="header-link" href="/docs">
-          API docs
-        </a>
-        <button
-          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
-          onClick={() => setShowApiKeys(true)}
-        >
-          API keys
-        </button>
-        <button
-          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
-          onClick={() => setShowAccount(true)}
-        >
-          Account
-        </button>
-        <button
-          disabled={Boolean(externalAuthLoss)}
-          onClick={() => void sync.sync(true)}
-        >
-          Sync
-        </button>
-        <button
-          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
-          onClick={() => void logout()}
-        >
-          Sign out
-        </button>
-      </header>
+        onAddRoot={() => outlineRef.current?.addRoot()}
+        workspacePicker={
+          <Picker
+            label="Workspace"
+            value={space.id}
+            options={workspaceOptions(me.workspaces)}
+            searchable
+            disabled={sync.failed || Boolean(externalAuthLoss)}
+            onSelect={go}
+            validate={(name) =>
+              name.length > 100 ? "Use up to 100 characters." : undefined
+            }
+            onCreate={
+              sync.online
+                ? async (name) => {
+                    const id = uuid();
+                    try {
+                      await request("/workspaces", me.accountId, { name, id });
+                      await go(id);
+                    } catch {
+                      toast.error("Couldn’t create workspace. Try syncing.", {
+                        id: "workspace-create-error",
+                      });
+                    }
+                  }
+                : undefined
+            }
+          />
+        }
+        mode={mode}
+        viewDisabled={sync.failed || Boolean(externalAuthLoss)}
+        onSelectView={switchMode}
+        statusText={statusText}
+        menuTitle={me.username ?? me.accountId}
+        menuGroups={[
+          [
+            {
+              kind: "button",
+              label: "Sync",
+              disabled: Boolean(externalAuthLoss),
+              onSelect: () => void sync.sync(true),
+            },
+            ...(me.transfers !== false
+              ? [
+                  {
+                    kind: "button" as const,
+                    label: "Backup & restore",
+                    disabled:
+                      !sync.online || sync.failed || Boolean(externalAuthLoss),
+                    onSelect: () =>
+                      setTransfer({ mode: "backup", workspace: space.id }),
+                  },
+                ]
+              : []),
+            {
+              kind: "button",
+              label: "API keys",
+              disabled:
+                !sync.online || sync.failed || Boolean(externalAuthLoss),
+              onSelect: () => setShowApiKeys(true),
+            },
+            { kind: "link", label: "API docs", href: "/docs" },
+          ],
+          [
+            {
+              kind: "button",
+              label: "Account",
+              disabled:
+                !sync.online || sync.failed || Boolean(externalAuthLoss),
+              onSelect: () => setShowAccount(true),
+            },
+            {
+              kind: "button",
+              label: "Sign out",
+              disabled:
+                !sync.online || sync.failed || Boolean(externalAuthLoss),
+              onSelect: () => void logout(),
+            },
+          ],
+        ]}
+      />
       {sync.unsupported && sync.message && (
         <p className="notice" role="alert">
           {sync.message}
@@ -571,6 +591,7 @@ function Workspace({
           mode={mode}
           onChangeMode={switchMode}
           onDirtyChange={setLocalDirty}
+          actionsRef={outlineRef}
         />
       ) : (
         <main>

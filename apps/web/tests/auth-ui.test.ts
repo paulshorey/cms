@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { test, type TestContext } from "node:test";
 import { chromium, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
+import { headerAction } from "./picker.ts";
 import type { SmsConfig } from "../server/sms.ts";
 import type { Snapshot } from "@cms/core/model";
 
@@ -15,9 +16,18 @@ const sampleSmsConfig: SmsConfig = {
   to: "+15557654321",
 };
 
+const HEADER_MENU_ITEMS = new Set([
+  "Sync",
+  "Backup & restore",
+  "API keys",
+  "API docs",
+  "Account",
+  "Sign out",
+]);
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
-const click = (p: Page, name: string) => button(p, name).click();
+const click = (p: Page, name: string) =>
+  HEADER_MENU_ITEMS.has(name) ? headerAction(p, name) : button(p, name).click();
 async function chooseItemOption(p: Page, name: string) {
   await p.locator("main button.item-options").click();
   const menu = p.getByRole("dialog", { name: /^Options for / });

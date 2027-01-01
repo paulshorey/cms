@@ -11,6 +11,7 @@ import {
 } from "@cms/core/model";
 import type { SortMode } from "@cms/core/order";
 import { fixture } from "./fixture.ts";
+import { headerAction } from "./picker.ts";
 import { apply, indexTree } from "../src/tree.ts";
 import { treeRows } from "../src/hierarchy.ts";
 import {
@@ -486,7 +487,7 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
   await p.reload();
   await button(p, "Options for Offline subfolder").waitFor();
   await p.context().setOffline(false);
-  await button(p, "Sync").click();
+  await headerAction(p, "Sync");
   await synced();
   const afterOffline = await snapshot();
   const offlineSub = afterOffline.items.find(
@@ -519,7 +520,7 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
   // Remote edit bumps p1's version before reconnect.
   await send(p1, p1Version, "setText", { body: "Linear remote" });
   await p.context().setOffline(false);
-  await button(p, "Sync").click();
+  await headerAction(p, "Sync");
   await p
     .getByRole("heading", {
       name: "Review grouped change (2 items) · stale version",

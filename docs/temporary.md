@@ -8,12 +8,12 @@ Open the site root while signed out to start typing immediately in a focused bla
 - The persistent top banner tracks saved items (at all depths, including archived branches) and attached files. Blank placeholders don't count; a file-only item counts as 1 item and 1 file, and the same file attached twice counts twice.
 - **Task choices:** Custom task statuses are saved in Temporary. Assigned values are copied to the destination workspace during merge and become reusable there.
 - **Local backups:** Click **Download backup** for the whole temporary workspace, or **Backup** on an item for a single branch (works offline once **Available offline** appears). Exports use the same unencrypted [ZIP format](backups.md); restoring a ZIP requires signing in.
-- **Discard:** Use the **Temporary** menu to clear all saved guest data after reviewing counts and optionally downloading a backup.
+- **Workspace picker & discard:** The header always shows the **Temporary** workspace picker. Typing a new workspace name prompts you to create an account (or sign in); once you have saved edits, the picker menu also offers **Discard anonymous content** to clear all saved guest data after reviewing counts and optionally downloading a backup.
 - **Data durability warning:** Clearing site data, losing the browser profile, or closing private browsing erases temporary work. Anyone with access to the same browser profile can read it—use a trusted device. If a local save fails, keep the tab open, copy unsaved text, free space, and click **Retry save** (or **Revert unsaved changes** to return to the last saved state).
 
 ## Create account & automatic merge
 
-1. Click **Create account** (from the header, banner, or `/signup`) and enter a username and password (8–1,024 characters; whitespace-only passwords are rejected).
+1. Click **Create account** (from the account menu, banner, or `/signup`) and enter a username and password (8–1,024 characters; whitespace-only passwords are rejected).
 2. The server creates your account and default **Personal** workspace first, then automatically merges your saved temporary edits into **Personal** in one atomic transaction (preserving hierarchy, links, fields, tasks, archive flags, sort order, and valid files).
 3. Account creation succeeds independently of the merge: if the merge is interrupted or a file is rejected (for example, an unsupported type or network drop), your new account stays ready and your temporary content remains safe in the banner so you can **Resume merge**, inspect **Temporary edits** to fix/remove rejected files, **Merge to Personal** again, or **Discard anonymous content**.
 

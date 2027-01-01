@@ -1,11 +1,18 @@
-import { ViewPicker } from "./picker";
-import { useEffect, useLayoutEffect, useReducer, useState } from "react";
+import { Picker } from "./picker";
+import {
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import type { Identity } from "@cms/core/model";
+import { AppHeader } from "./app-header";
 import { Auth, authModalTitle, type AuthMode } from "./auth";
 import { GuestSync, withGuestLock } from "./guest-sync";
 import { downloadGuest, changeSet } from "./guest-store";
 import { Modal, Discard, counts } from "./guest-panel";
-import { Outline, type ViewMode } from "./outline";
+import { Outline, type OutlineHandle, type ViewMode } from "./outline";
 import type { SyncNotification } from "./sync";
 import { toast } from "./toast";
 import { TransferContext } from "./transfer-actions";
@@ -48,12 +55,15 @@ export function Temporary({
       }),
   );
   const [localDirty, setLocalDirty] = useState(false);
+  const outlineRef = useRef<OutlineHandle>(null);
   const [dialog, show] = useState<"auth" | "discard">();
   const [authInitial, setAuthInitial] = useState<AuthMode>("signin");
   const [authMode, setAuthMode] = useState<AuthMode>("signin");
-  function openAuth(next: AuthMode) {
+  const [authPrompt, setAuthPrompt] = useState<string>();
+  function openAuth(next: AuthMode, prompt?: string) {
     setAuthInitial(next);
     setAuthMode(next);
+    setAuthPrompt(prompt);
     show("auth");
   }
   const [reading, read] = useState(false);
@@ -159,6 +169,19 @@ export function Temporary({
       {downloading ? "Preparing backup…" : "Download backup"}
     </button>
   );
+  const guestStatus =
+    (warning
+      ? "Not saved"
+      : sync.unsupported
+        ? "Storage unavailable"
+        : !sync.leader
+          ? "Read only · another tab"
+          : sync.saving
+            ? "Saving…"
+            : has
+              ? "Saved in this browser"
+              : "No account needed") +
+    (offlineReady && sync.data && !warning ? " · Available offline" : "");
   return (
     <TransferContext.Provider
       value={{
@@ -215,47 +238,64 @@ export function Temporary({
           </section>
         )
       )}
-      <header>
-        <strong className="brand">✳ Outline</strong>
-        {has ? (
-          <details className="temporary-menu">
-            <summary>Temporary</summary>
-            <button
-              disabled={warning || sync.protectedChange}
-              onClick={() => show("discard")}
-            >
-              Discard anonymous content
-            </button>
-          </details>
-        ) : (
-          <strong>Temporary</strong>
+      <AppHeader
+        canAddRoot={Boolean(
+          sync.data && sync.editable && !warning && !sync.protectedChange,
         )}
-        <ViewPicker mode={mode} disabled={warning} onSelect={view} />
-        <span className="spacer" />
-        <small role="status">
-          {warning
-            ? "Not saved"
-            : sync.unsupported
-              ? "Storage unavailable"
-              : !sync.leader
-                ? "Read only · another tab"
-                : sync.saving
-                  ? "Saving…"
-                  : has
-                    ? "Saved in this browser"
-                    : "No account needed"}
-          {offlineReady && sync.data && !warning ? " · Available offline" : ""}
-        </small>
-        <a className="header-link" href="/docs">
-          API docs
-        </a>
-        {!has && !warning && (
-          <>
-            {createAccount}
-            {signIn}
-          </>
-        )}
-      </header>
+        onAddRoot={() => outlineRef.current?.addRoot()}
+        workspacePicker={
+          <Picker
+            label="Workspace"
+            value="guest"
+            options={[{ id: "guest", label: "Temporary" }]}
+            searchable
+            disabled={warning || sync.protectedChange}
+            onSelect={() => {}}
+            validate={(name) =>
+              name.length > 100 ? "Use up to 100 characters." : undefined
+            }
+            onCreate={(name) =>
+              openAuth(
+                "signup",
+                `Creating or switching workspaces requires an account. Create an account or sign in to add “${name}”.`,
+              )
+            }
+            actions={
+              has
+                ? [
+                    {
+                      label: "Discard anonymous content",
+                      disabled: warning || sync.protectedChange,
+                      onSelect: () => show("discard"),
+                    },
+                  ]
+                : undefined
+            }
+          />
+        }
+        mode={mode}
+        viewDisabled={warning}
+        onSelectView={view}
+        statusText={guestStatus}
+        menuTitle="Guest"
+        menuGroups={[
+          [
+            {
+              kind: "button",
+              label: "Create account",
+              disabled: warning || sync.protectedChange,
+              onSelect: () => openAuth("signup"),
+            },
+            {
+              kind: "button",
+              label: "Sign in",
+              disabled: warning || sync.protectedChange,
+              onSelect: () => openAuth("signin"),
+            },
+          ],
+          [{ kind: "link", label: "API docs", href: "/docs" }],
+        ]}
+      />
       {(sync.unsupported || warning) && sync.message && (
         <p className="notice" role="alert">
           {sync.message}
@@ -283,10 +323,22 @@ export function Temporary({
           mode={mode}
           onChangeMode={view}
           onDirtyChange={setLocalDirty}
+          actionsRef={outlineRef}
         />
       )}
       {dialog === "auth" && (
-        <Modal name={authModalTitle[authMode]} close={() => show(undefined)}>
+        <Modal
+          name={authModalTitle[authMode]}
+          close={() => {
+            show(undefined);
+            setAuthPrompt(undefined);
+          }}
+        >
+          {authPrompt && authMode !== "reset" && (
+            <p className="note" role="status">
+              {authPrompt}
+            </p>
+          )}
           <Auth
             enter={enter}
             dialog

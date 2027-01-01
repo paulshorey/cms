@@ -101,11 +101,81 @@ header {
   border-bottom: 1px solid var(--line);
   flex-wrap: wrap;
 }
+.app-header {
+  position: relative;
+  flex-wrap: nowrap;
+  gap: 0.45rem;
+  overflow: hidden;
+}
 .brand {
   font-size: 1.32rem;
   letter-spacing: -0.035em;
   color: var(--green);
   margin-right: 1rem;
+}
+.brand-new {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  height: 36px;
+  padding: 0 0.65rem 0 0.52rem;
+  font-size: 1rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1;
+  color: var(--green);
+  background: #eef6f0;
+  border-color: #c5dccb;
+  white-space: nowrap;
+}
+.brand-new:hover:not(:disabled) {
+  background: #dfeee3;
+  border-color: #91b09a;
+}
+.brand-new svg {
+  flex-shrink: 0;
+}
+.app-header .header-status {
+  flex: 1 1 0;
+  min-width: 0;
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.header-menu-trigger {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  color: var(--green);
+}
+.header-menu-trigger[aria-expanded="true"] {
+  background: #edf5ee;
+  border-color: #91b09a;
+}
+.header-menu-panel {
+  width: min(14.5rem, 88vw);
+  color: #263b33;
+  font:
+    400 0.91rem system-ui,
+    sans-serif;
+}
+.header-menu-panel .menu-item {
+  padding: 0.5rem 0.55rem;
+  font-size: 0.91rem;
+}
+.header-menu-panel .menu-item:focus-visible {
+  outline-offset: -2px;
+}
+.header-menu-status {
+  display: block;
+  margin-top: 0.1rem;
+  font-size: 0.78rem;
 }
 .spacer {
   flex: 1;
@@ -531,9 +601,29 @@ button.quiet:hover:not(:disabled) {
   header {
     padding: 0.65rem;
   }
+  .app-header {
+    padding: 0.5rem 0.6rem;
+    gap: 0.35rem;
+  }
   .brand {
     margin: 0;
     font-size: 1.1rem;
+  }
+  .brand-new {
+    height: 34px;
+    padding: 0 0.52rem 0 0.42rem;
+    gap: 0.22rem;
+    font-size: 0.94rem;
+  }
+  .app-header .picker-trigger {
+    height: 34px;
+    padding: 0 0.5rem;
+    gap: 0.35rem;
+    font-size: 0.88rem;
+  }
+  .header-menu-trigger {
+    width: 34px;
+    height: 34px;
   }
   .layout {
     display: block;
@@ -573,15 +663,27 @@ button.quiet:hover:not(:disabled) {
   .empty {
     padding-top: 1rem;
   }
-  header small {
-    order: 5;
-    width: 100%;
-  }
-  .spacer {
+  .docs-header .spacer {
     display: none;
   }
   input[type="file"] {
     width: 65%;
+  }
+}
+@media (max-width: 600px) {
+  .app-header .header-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+  .app-header .header-menu-trigger {
+    margin-left: auto;
   }
 }
 @media (max-width: 730px), (pointer: coarse) {
@@ -964,6 +1066,9 @@ button.quiet:hover:not(:disabled) {
   margin-top: 0.8rem;
   overflow-wrap: anywhere;
 }
+.transfer .line + .note {
+  margin: 0 0 1.1rem;
+}
 .transfer .actions {
   margin-top: 1.25rem;
 }
@@ -1128,23 +1233,11 @@ button.quiet:hover:not(:disabled) {
 .guest-banner .actions button {
   overflow-wrap: anywhere;
 }
-.temporary-menu {
-  position: relative;
-}
-.temporary-menu summary,
 .transfer summary {
   cursor: pointer;
   color: var(--green);
   font-weight: 550;
   padding: 0.5rem 0;
-}
-.temporary-menu button {
-  position: absolute;
-  z-index: 4;
-  white-space: nowrap;
-  max-width: min(240px, 90vw);
-  left: -4rem;
-  box-shadow: 0 4px 24px #21493722;
 }
 .guest-login {
   padding: 0;
@@ -1456,19 +1549,6 @@ button.quiet:hover:not(:disabled) {
   font-weight: 400;
 }
 
-.header-link {
-  font-size: 0.9rem;
-  font-weight: 500;
-  text-decoration: none;
-  padding: 0.45rem 0.65rem;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  color: var(--green);
-  white-space: nowrap;
-}
-.header-link:hover {
-  background: #e1ede4;
-}
 .docs-auth-link {
   margin: 1.4rem 0 0;
   padding-top: 1rem;
@@ -2054,9 +2134,18 @@ button.quiet:hover:not(:disabled) {
 }
 header .picker-trigger {
   font-weight: 550;
+  height: 36px;
+  padding: 0 0.6rem;
   max-width: min(15rem, 42vw);
   color: var(--green);
-  padding-inline: 0.6rem;
+}
+.app-header .picker-trigger {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.app-header .picker-trigger + .picker-trigger {
+  flex: none;
+  max-width: none;
 }
 .picker-trigger[aria-expanded="true"] {
   background: #edf5ee;
@@ -2112,4 +2201,9 @@ header .picker-trigger {
   justify-content: flex-start;
   color: var(--green);
   font-weight: 600;
+}
+.picker-actions {
+  border-top: 1px solid var(--line);
+  margin-top: 0.15rem;
+  padding-top: 0.25rem;
 }

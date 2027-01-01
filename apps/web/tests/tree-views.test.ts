@@ -1,4 +1,4 @@
-import { pick } from "./picker.ts";
+import { headerAction, pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
@@ -209,7 +209,7 @@ test("T17 · global sidebar on Preview, 1-click unbounded Preview edit, item men
   await status(page, "Offline · Available offline");
   assert.equal(await rows.count(), 15);
   await page.context().setOffline(false);
-  await button(page, "Sync").click();
+  await headerAction(page, "Sync");
   await status(page, "Synced");
 
   // Preview … menu opens item in a new tab (which is read-only while first tab holds lock)
@@ -588,7 +588,7 @@ test("T18 · sidebar 2-click first-line edit, shortcuts, branch focus, resize an
   assert.equal(await p.locator("aside nav .row").count(), 5);
 
   await p.context().setOffline(false);
-  await button(p, "Sync").click();
+  await headerAction(p, "Sync");
   await status(p, "Synced");
   const saved = await snapshot();
   assert.equal(saved.items.length, 6);
@@ -880,7 +880,7 @@ test("T19 · resolving a stale parent preserves interleaved edits on children an
   await status(p, "Saved on this device");
   await send(root, "1", "setText", { body: "Other session" });
   await p.context().setOffline(false);
-  await button(p, "Sync").click();
+  await headerAction(p, "Sync");
   await status(p, "Review needed");
   assert.equal(
     await p.getByLabel("Mine", { exact: true }).inputValue(),
@@ -958,7 +958,7 @@ test("T20 · second Preview tab learning of a role change preserves the writer's
     await owner.call(member, { role: "viewer" }, 200, "PUT");
     const [refreshed] = await Promise.all([
       second.waitForResponse("**/snapshot"),
-      button(second, "Sync").click(),
+      headerAction(second, "Sync"),
     ]);
     assert.equal((await refreshed.json()).role, "viewer");
     await second
@@ -973,7 +973,7 @@ test("T20 · second Preview tab learning of a role change preserves the writer's
     gate.resolve();
   }
 
-  await button(writer, "Sync").click();
+  await headerAction(writer, "Sync");
   await writer.getByText(/Edits paused after an access change/).waitFor();
   const input = writer.getByLabel("Text", { exact: true });
   await input.waitFor();
@@ -981,7 +981,7 @@ test("T20 · second Preview tab learning of a role change preserves the writer's
   assert.equal(await writer.getByText(/Not saved/).count(), 0);
 
   await owner.call(member, { role: "editor" }, 200, "PUT");
-  await button(writer, "Sync").click();
+  await headerAction(writer, "Sync");
   await button(writer, "Resume pending edits").click();
   await status(writer, "Synced");
   assert.equal(await input.inputValue(), "Local draft");
@@ -992,7 +992,7 @@ test("T20 · second Preview tab learning of a role change preserves the writer's
   await input.fill("Retained after revocation");
   await status(writer, "Saved on this device");
   await owner.call(member, undefined, 200, "DELETE");
-  await button(second, "Sync").click();
+  await headerAction(second, "Sync");
   await second.getByText("No active items in this workspace.").waitFor();
   await writer.close();
   await context.setOffline(true);
@@ -1043,7 +1043,7 @@ test("Workspace and Task pickers create, filter, reuse and retain custom choices
   await input.press("Enter");
   assert.equal(await task.textContent(), "In review");
   await pick(page, "Task", "done");
-  await button(page, "Sync").click();
+  await headerAction(page, "Sync");
   await status(page, "Synced");
   const saved = await snapshot();
   assert.deepEqual(saved.taskStatuses, ["In review"]);
@@ -1057,7 +1057,7 @@ test("Workspace and Task pickers create, filter, reuse and retain custom choices
   assert.equal(await page.locator(".picker-create").count(), 0);
   await input.press("Enter");
   assert.equal(await task.textContent(), "In review");
-  await button(page, "Sync").click();
+  await headerAction(page, "Sync");
   await status(page, "Synced");
   assert.equal((await snapshot()).items[0].completedAt, null);
   await button(page, "View").click();

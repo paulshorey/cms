@@ -1,4 +1,4 @@
-import { pick } from "./picker.ts";
+import { headerAction, pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -70,7 +70,7 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
   };
   await button("Sign in").click();
   await page.getByRole("status").filter({ hasText: "Synced" }).waitFor();
-  await button("Backup & restore").click();
+  await headerAction(page, "Backup & restore");
   const workspacePicker = dialog.getByLabel("Workspace to back up");
   await workspacePicker.focus();
   await pick(dialog, "Workspace to back up", w);
@@ -88,7 +88,7 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
   await page.reload();
   await page.getByRole("status").filter({ hasText: "Synced" }).waitFor();
   assert.equal(await dialog.count(), 0);
-  await button("Backup & restore").click();
+  await headerAction(page, "Backup & restore");
   await pick(dialog, "Workspace to back up", w);
   await shot("header");
   await action("Prepare backup").click();
@@ -197,7 +197,7 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
   assert.equal(snapshot.items.length, 4);
   assert(snapshot.items.some((i) => i.body === "Trip" && i.parentId === b));
   await close();
-  await button("Backup & restore").click();
+  await headerAction(page, "Backup & restore");
   await action("Restore").click();
   await pick(dialog, "Restore into workspace", w);
   await dialog.getByLabel("Select backup ZIP").setInputFiles(archive);

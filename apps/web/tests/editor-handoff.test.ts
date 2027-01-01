@@ -1,4 +1,4 @@
-import { pick } from "./picker.ts";
+import { headerAction, pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -6,9 +6,18 @@ import { chromium, type Page } from "playwright";
 import type { EditorLeaseStatus, Snapshot } from "@cms/core/model";
 import { fixture } from "./fixture.ts";
 
+const HEADER_MENU_ITEMS = new Set([
+  "Sync",
+  "Backup & restore",
+  "API keys",
+  "API docs",
+  "Account",
+  "Sign out",
+]);
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
-const click = (p: Page, name: string) => button(p, name).click();
+const click = (p: Page, name: string) =>
+  HEADER_MENU_ITEMS.has(name) ? headerAction(p, name) : button(p, name).click();
 const status = (p: Page, text: string) =>
   p.getByRole("status").filter({ hasText: text }).waitFor();
 const input = (p: Page) => p.getByLabel("Text", { exact: true });

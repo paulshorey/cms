@@ -2,13 +2,24 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
+import { headerAction, openAccountMenu } from "./picker.ts";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Snapshot } from "@cms/core/model";
+const HEADER_MENU_ITEMS = new Set([
+  "Sync",
+  "Backup & restore",
+  "API keys",
+  "API docs",
+  "Account",
+  "Sign out",
+]);
 const click = (p: Page, name: string) =>
-  p.getByRole("button", { name, exact: true }).first().click();
+  HEADER_MENU_ITEMS.has(name)
+    ? headerAction(p, name)
+    : p.getByRole("button", { name, exact: true }).first().click();
 async function chooseItemOption(p: Page, name: string) {
   await p.locator("main button.item-options").click();
   const menu = p.getByRole("dialog", { name: /^Options for / });
@@ -590,7 +601,12 @@ test("T10,11 · denied replay, expired session, quota failure and sign-out", asy
   await input(p).fill("Copy this draft");
   await status(p, "Not saved");
   assert.equal(await input(p).inputValue(), "Copy this draft");
-  assert(await p.getByText("Sign out").isDisabled());
+  const accountMenu = await openAccountMenu(p);
+  assert(
+    await accountMenu
+      .getByRole("button", { name: "Sign out", exact: true })
+      .isDisabled(),
+  );
 });
 
 test("stale archive undo retires cleanly on Use current, Keep mine, and remote unarchive across snapshot refreshes and workspace reopen", async (t) => {
