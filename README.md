@@ -1,70 +1,99 @@
-# Outline
+# Outline (CMS)
 
-A personal CMS for notes, tasks, dates, amounts, references and files. Every item can also have children. Moving an item keeps its subtree, ID and links. The same editor works for a receipt, a checklist and a project.
+A personal and team CMS for notes, tasks, dates, amounts, cross-links, and files. There are no separate folder or category types: any item can hold content and have children, so parent items serve as folders, categories, and sections. Moving an item preserves its subtree, UUID, and links—so the same editor works for a receipt, a checklist, a knowledge base, or a project.
 
 ## Local setup
 
-Use Node 24, pnpm 10.28.1, PostgreSQL 16+ with matching client utilities and a current browser. Run these commands in a fresh clone. Skip the database and environment creation steps when already configured.
+Use Node 24 and pnpm 10.28.1. Run these commands from the repository root on a new machine or once when upgrading an older checkout.
 
 ```sh
+nvm use
 pnpm install --frozen-lockfile
-createdb -h localhost cms_local
-umask 077
-cp apps/web/.env.example apps/web/.env
-```
-
-In `apps/web/.env`, set the local database URL and generate separate random values for `SESSION_SECRET` (at least 32 characters) and `OWNER_PASSWORD` (at least 16). Use a password manager. The default development server listens on `0.0.0.0` port 4380; in local development, set `HOST=127.0.0.1` to bind loopback only, and `TAILSCALE_DEV_HOST=<machine>.<tailnet>.ts.net` (set automatically by `local-dev`) to allow same-origin HTTPS writes from that exact private Tailscale hostname (read at startup, so restart the server if Tailscale connects after launch). Local files go in the ignored `apps/web/.storage` directory. Only run the HTTP development server on a trusted machine.
-
-```sh
+pnpm env:sync
 pnpm dev
 ```
 
-`pnpm dev` applies any pending local migrations (`pnpm db:migrate`), builds the client shell, and starts the server. `pnpm start` checks `schema_migrations` before listening and refuses to boot if required migrations have not been applied.
+**Everyday use** — Run `pnpm dev` and open [localhost:4380](http://localhost:4380). Sign in to the same account and workspace as [Railway dev](https://appsweb-dev-aa22e353.up.railway.app). Both hosts read and write **the same development database and attachments**. Sync saved changes and refresh when switching hosts. Guest data and offline drafts stay in their browser. Production has separate storage and credentials.
 
-Open [localhost](http://localhost:4380) to type immediately in **Temporary**, or sign in as `paul` with the configured initial password. The migration provisions this account once. Changing its bootstrap value later leaves the existing account unchanged. Optional `pnpm db:seed` adds a three-level example to its local Personal workspace. Each invocation adds a new branch. Development builds and serves the same offline shell as production. Rebuild after source edits and choose **Update now** to activate a waiting service worker and reload open tabs (or close all old tabs and reopen).
+- `pnpm env:sync` uses `RAILWAY_API_TOKEN` from your shell or `~/.secrets.sh` to obtain the dev PostgreSQL proxy and S3 settings. It pins their nonsecret routing details in `CMS_DEV_TARGET`, generates a local session secret if needed and preserves other settings in `apps/web/.env` (mode 0600). Re-run after credential rotation or a change of targets. The worktree setup helper honors `.worktreeinclude`. Plain Git worktrees need their own sync.
+- `pnpm env:check --dev` checks local configuration, schema and bucket connectivity. Use `pnpm env:check` for test prerequisites too. No local PostgreSQL server is needed for manual development.
+- `pnpm dev` builds the shell and checks the schema without migrating. If a branch needs a new column, use `pnpm db:verify` in isolation or merge a compatible migration first. See [the release workflow](docs/operations.md#schema-changes-and-releases).
+- The standalone server defaults to `0.0.0.0:4380`. Set `HOST=127.0.0.1` for loopback only. Managed local development uses port 5300 and its private Tailscale HTTPS route. Set `TAILSCALE_DEV_HOST` to the exact private hostname for same-origin writes. Restart after Tailscale connects.
+- The offline service worker also runs in development. Rebuild after frontend changes and choose **Update now** or reopen all tabs.
 
 ## Start without an account
 
-[Temporary editing](docs/temporary.md) keeps guest notes, files and relationships in this browser. Download a local backup, **Create account** to provision a new **Personal** workspace and automatically merge your temporary edits into it, or **Sign in** to choose a destination and confirm the merge. Open [sign in](http://localhost:4380/login) or [create account](http://localhost:4380/signup) to go directly to the authentication screen, including operator-verified **Forgot password?** recovery.
+[Temporary editing](docs/temporary.md) stores guest notes, files, and links locally in your browser:
 
-## Views
+- Download a local ZIP backup anytime.
+- Click **Create account** (`/signup`) to provision a new **Personal** workspace and automatically merge your temporary edits into it.
+- Click **Sign in** (`/login`) to choose a destination workspace or item and confirm the merge.
+- Use **Forgot password?** on the sign-in screen for operator-verified SMS recovery.
 
-The outline opens expanded. Children indent one step per level, including in search results, which keep the ancestors of each match. Expand or collapse a single branch with its arrow, or use the controls above the tree. Scroll sideways for very deep branches.
+## Views & editing
 
-- **Item** opens all fields for one item at `/w/:workspace/i/:item`.
-- **Preview** shows the entire active workspace at `/w/:workspace/preview`. Each item appears once under its parent. Links and backlinks jump to other items in the preview. **Edit ↗** opens the item in another tab. Preview can stay open alongside an editor. Only one tab per workspace in this browser can edit at a time. Close that editor to let another take over.
-- **Text tree** shows a textarea and **+ Child** at each level. Open `/w/:workspace/text` for everything, or select a branch in the outline to focus on it at `/w/:workspace/i/:item/text`. **Parent branch** moves up one level and **All items** returns to the full tree. Alt+↑ and Alt+↓ move between rows. Cmd/Ctrl+Enter adds a sibling, or a child for the root of a focused branch. Cmd/Ctrl+Shift+Enter always adds a child. Start typing before adding children to a new row. A dot marks a pending save.
+Use the workspace name in the header to switch workspaces. While online, type a new name and press **Enter** or click **Create** to open it. Use the adjacent view picker to switch between **Item** and **Preview**. In either picker, use the arrow keys to move, **Enter** to choose, and **Escape** to cancel.
 
-Preview includes pending edits stored on this device. Revisit an editor to send them. Returning to Preview or choosing **Sync** refreshes the view. Files need a connection.
+Under **Details → Task**, choose **Open**, **Done**, or type a custom status such as **Waiting for feedback**. Saved choices stay available throughout the workspace even after the last item using them changes. Only **Done** completes a task. **No task** removes its status and due date.
 
-## Sorting and moving branches
+The global outline sidebar (`<aside>`) stays visible on both **Item** and **Preview** views. It is resizable by dragging the divider between the sidebar and main content (or using `←`/`→`/`Home` with the divider focused), opens expanded with compact indentation per level, and keeps ancestors visible during search.
 
-In **Text tree**, use the sort button for the workspace and **…** on a row for its children. Choose manual, creation time, modification time or name. Drag the six dots to move a whole branch. The middle of a row nests it, and the edges place it before or after. See [sorting and keyboard controls](docs/sorting.md).
+- **Global outline sidebar:**
+  - Top bar includes search, **+ New item**, **Drag to order** / **Done dragging**, **Sort workspace** / **Sort this branch**, **Parent branch**, **All items**, **Expand all**, **Collapse all**, and a compact **Shortcuts** popover.
+  - Click an item once to select it (opening it in **Item** view, or scrolling to it in **Preview**); click a second time to edit its **first line** inline (auto-sizing to fit the full first line while leaving any remaining lines of the body untouched and saving automatically).
+  - Every saved row has a **…** menu with **+ Child**, **+ Sibling**, **Move under…**, **Link to…**, **Sort children**, **Move … children into new item…**, **Focus branch**, **History**, **Backup branch**, **Restore under item**, and **Archive** (plus **Open item details** and **Open in new tab** on Preview). Actions that require a target selection or review (**Move under…**, **Link to…**, **Move children into new item…**, **History**, **Backup branch**, and **Restore under item**) open in a popup modal.
+  - Keyboard shortcuts inside sidebar inline editors: `Enter` or `Esc` finishes editing (pasted line breaks flatten to spaces so only line 1 is edited); `Cmd/Ctrl+Enter` adds a sibling (or a child on a focused branch root); `Cmd/Ctrl+Shift+Enter` adds a child; `Alt+↑`/`Alt+↓` moves between rows. In Item and Preview editors, `Enter` inserts a newline.
+- **Item (`/w/:workspace/i/:item`):** Minimal, spacious full editor for one item with a single **…** item-options button in the top-right header (using the same dropdown menu as the sidebar) and structured fields below (number, date, task/due date, attachments, children, links, backlinks). Legacy `/text` URLs normalize automatically to Item view.
+- **Autosave, toasts & unsaved-changes protection:** Text and field edits autosave on a 2-second debounce after you pause typing (so rapid edits don't save mid-typing and brand-new blank drafts aren't saved until they have content; once an item exists, clearing its text or fields saves cleanly). Closing or reloading the tab while edits are still unsaved prompts for browser confirmation. Archiving a branch and sync/workspace errors surface as floating top toasts with a dismiss (`×`) button and automatic dismissal (5 s success, 10 s warning, 20 s error; pausing on hover/focus) without displacing the layout or locking the editor.
+- **Preview (`/w/:workspace/preview`):** Compact view of the active workspace (or focused branch) with clickable links, backlinks, files, and a single **…** options menu per item. Click any item's text once to edit it in an unbounded auto-growing textarea (no height limit) with a floating **Save** button in the top-right corner to close editing. Both Item and Preview share the per-workspace active editor lease across tabs and devices: another tab or device opens read-only with a **Switch editing to this tab** button that refreshes the latest changes, enables editing immediately, and disables older tabs and devices when you return to them or try to save.
 
-## Editing
+### Sorting & moving branches
 
-Choose **New item**, type, or supply another piece of content. A blank placeholder stays local. Enter inserts a newline. Use Cmd/Ctrl+Enter for a sibling, add Shift for a child. **Move under** changes containment. **Link to** adds an independent reference. Archive hides the entire branch and retains the most recent Undo across reloads. Restore copies only an earlier text value.
+In the outline sidebar, use the top sort button for the workspace default (or focused branch) and **… → Sort children** on any saved row (or in **Item** view) to override sort order for its children (`manual`, `created`, `modified`, or `name`, ascending or descending). Toggle **Drag to order** (which changes to **Done dragging** when active) to show checkboxes and six-dot drag handles—drag a handle to reorder or nest a branch (drop on the middle of a row to nest under it, or near the top/bottom edge to place before/after). Check multiple rows (`Shift+click` for a range) to drag several branches together or choose **Group into new item…** to wrap them under a new parent item. Use **… → Move … children into new item…** on any saved item (in the sidebar, **Preview**, or **Item** view) to create a new child item and move all active children inside it (submitted in one atomic batch for up to 249 children). See [Sorting and Moving Branches](docs/sorting.md).
 
-Wait for **Available offline** on a trusted browser before disconnecting. Text, moves, links and new text items work offline. **Saved on this device** means pending. Keep the app open to sync, use **Sync** after reconnecting and review conflicts before leaving. Files, scalar fields, task state, history and archive require connectivity. See [operations](docs/operations.md) for recovery and device limits.
+### Offline editing
 
-## Backup & restore
+Wait for **Available offline** on a trusted browser before going offline. Text edits, new text items, moves (including multi-select moves and groupings), and links work offline (`Saved on this device` means queued locally). Keep the app open to sync when reconnecting, click **Sync**, and resolve conflicts before leaving. Attachments, scalar/task fields, history, and archive actions require connectivity. See [Operations](docs/operations.md#devices-and-offline-recovery).
 
-Use **Backup & restore** in the header to select one workspace. Use **Backup** or **Restore** on an item for a branch backup or to add children there directly. Downloads include a readable offline index. Preview the incoming tree before adding independent copies. Check [content backups](docs/backups.md) for limits, archive handling and recovery.
+### Backups & restore
 
-## API keys and account security
+Use **Backup & restore** in the header for a whole workspace, or **… → Backup branch** / **Restore under item** on any item for a single branch. Downloaded ZIPs include a self-contained offline `index.html` reading view. Restores always preview first and add independent copies without overwriting existing notes. See [Content Backups](docs/backups.md).
 
-- Use **API keys** in the workspace header (with password confirmation) to mint or rotate scoped Bearer tokens (`cms_k1_...` for workspace scope, `cms_s1_...` for single-branch `rootItemId` subtree scope) with `read` or `write` permission, client IP usage tracking, and optional expiration for AI agents and website backends.
-- Use **Account** in the workspace header to change your password (with an option to revoke active API keys) and view or sign out active browser sessions on other devices.
-- See [API](docs/api.md#api-keys-subtrees-batch-commands-and-archived-recovery) for `Authorization: Bearer` usage, `ETag` / `304` caching, `?root={itemId}` subtree snapshots, atomic multi-item writes (`POST W/commands/batch`), and archived-item discovery/recovery (`GET W/archived`).
+## API keys, interactive docs & account security
 
-## Design plans
+- **Interactive API & AI Agent docs (`/docs`, `/docs/api`, `/docs/skill.md`, `/llms.txt`):** Public web guide linked from the workspace header (**API docs**), `/login`, and the **API keys** modal. Shows the live server base URL, cURL / TypeScript / Python examples, and a one-click copyable/downloadable AI agent `SKILL.md`—also fetchable directly as raw Markdown at `GET /docs/skill.md` and indexed at `GET /llms.txt`.
+- **API keys (workspace header → API keys):** Confirm your password to mint or rotate scoped Bearer tokens for AI agents and website backends:
+  - `cms_k1_...` — workspace-level keys (`allWorkspaces` or explicit workspace allowlist)
+  - `cms_s1_...` — subtree-scoped keys pinned to one `rootItemId`
+  - Supports `read` or `write` scope, optional expiration, and client IP tracking.
+- **Account (workspace header → Account):** Change your password (optionally revoking active API keys) and inspect or revoke active browser sessions on other devices.
+- **Repository API docs:** Start with [API Quickstart](docs/api-quickstart.md) for runnable `curl` recipes, or [HTTP API v1 Reference](docs/api.md) for the complete specification.
 
-[Portable backups, restore and guest capture](docs/portable-content.md) records the design history and future plans for signed-in editor handoff.
+## Architecture & verification
 
-## Development
+- `apps/web` serves the React shell, `/docs`, and HTTP API from one Node/Express process.
+- `lib/core` owns schema validation, transactions, tree queries, ordering, portable codecs, history, and SQL migrations.
 
-- `apps/web` serves the React outline and API from one Node process.
-- `lib/core` owns command validation, domain transactions, tree queries, revision storage and migrations.
-- [API](docs/api.md) describes requests and access rules. [Operations](docs/operations.md) covers deployment and restore. [Acceptance](docs/acceptance.md) records tests and limits. [AGENTS.md](AGENTS.md) covers engineering conventions.
+| Command          | What it checks                                                                                  |
+| ---------------- | ----------------------------------------------------------------------------------------------- |
+| `pnpm quick`     | Types, formatting, core tests and build. No database or browser required.                       |
+| `pnpm db:verify` | Disposable clean installation, populated upgrade, rollback on failure and structural contracts. |
+| `pnpm verify`    | Full checks including HTTP, database, backup/restore and Chromium tests.                        |
 
-Install Chromium once with `pnpm --filter @cms/web exec playwright install chromium`. Run `pnpm verify` for type checks, a production build and the regression suite. Integration tests create and drop unique local databases using `CMS_TEST_ADMIN_URL` (default `postgresql://localhost/postgres`). They use temporary storage and never need app credentials. PostgreSQL must allow local connections and database creation.
+For full verification, install Chromium once with `pnpm --filter @cms/web exec playwright install chromium`. Put PostgreSQL 16+ tools on PATH (18 recommended, including matching `pg_dump` and `pg_restore`). Use a local test admin with database creation privileges. The default is `postgresql://127.0.0.1/postgres`. Override with a loopback-only `CMS_TEST_ADMIN_URL` without query parameters.
+
+If no server is listening, the test commands start a private PostgreSQL cluster using `initdb` and `pg_ctl` and remove it on exit. To force this mode, unset `CMS_TEST_ADMIN_URL` and set `CMS_TEST_ISOLATED=1`. Tests create and drop disposable databases and use temporary file storage.
+
+## Documentation
+
+| Document                                             | Purpose                                                                          |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------- |
+| [AGENTS.md](AGENTS.md)                               | Instructions for AI agents (content/API workflow and engineering invariants)     |
+| [docs/api-quickstart.md](docs/api-quickstart.md)     | Practical API guide with `curl` examples for AI agents and scripts               |
+| [docs/api.md](docs/api.md)                           | Complete HTTP API v1 reference (endpoints, commands, errors, auth, batch writes) |
+| [docs/operations.md](docs/operations.md)             | Environments, Railway IaC, proxy/security config, backups, and migration notes   |
+| [docs/sorting.md](docs/sorting.md)                   | Tree ordering modes, inheritance, single/multi-branch moves, and offline rules   |
+| [docs/backups.md](docs/backups.md)                   | User-facing ZIP backup, restore, limits, and recovery guide                      |
+| [docs/temporary.md](docs/temporary.md)               | Signed-out Temporary editing, signup auto-merge, and sign-in merge flows         |
+| [docs/acceptance.md](docs/acceptance.md)             | Automated test coverage summary, local benchmarks, and known verification gaps   |
+| [docs/portable-content.md](docs/portable-content.md) | Archived December 2026 design proposal (historical context and future ideas)     |

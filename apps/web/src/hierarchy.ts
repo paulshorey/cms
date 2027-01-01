@@ -68,6 +68,20 @@ export function treeRows(
   }
   return result;
 }
+export function itemBreadcrumb(tree: Tree, item: Item) {
+  const parts = [title(tree, item)];
+  let p = item.parentId;
+  const seen = new Set<string>([item.id]);
+  while (p && !seen.has(p)) {
+    seen.add(p);
+    const parent = tree.visible.get(p);
+    if (!parent) break;
+    parts.unshift(title(tree, parent));
+    p = parent.parentId;
+  }
+  return parts.join(" / ");
+}
+
 export function itemPath(space: string, id?: string) {
   return "/w/" + space + (id ? "/i/" + id : "");
 }

@@ -21,6 +21,7 @@ import {
   accountExists,
   active,
   archivedSnapshot,
+  assertActiveEditorLease,
   assertInSubtree,
   assertLiveWriteCredential,
   assertReceiptInSubtree,
@@ -28,6 +29,7 @@ import {
   authenticateApiKey,
   beginApiKeyOperation,
   changeAccountPassword,
+  claimEditorLease,
   completeLoginAttempt,
   computeCappedSessionExpireMs,
   createApiKey,
@@ -37,6 +39,7 @@ import {
   fileForDownload,
   findAccountByIdForLogin,
   getApiKeyOperationStatus,
+  getEditorLease,
   history,
   isCurrentCredentialVersion,
   isSessionLifetimeExpired,
@@ -46,7 +49,10 @@ import {
   mutate,
   mutateBatch,
   provision,
+  rebindSessionEditorLeases,
   reconcileApiKeyOperation,
+  releaseEditorLease,
+  releaseSessionEditorLeases,
   requireThat,
   reserveLoginAttempt,
   reservePasswordReset,
@@ -71,11 +77,18 @@ import {
   type WriteCredentialGuard,
 } from "@cms/core";
 import {
+  buildAgentSkillMarkdown,
+  buildLlmsTxt,
+  safeOriginFromHost,
+} from "@cms/core/docs";
+import {
   apiKeyNameSchema,
   apiKeyScopeSchema,
   base,
   batchCommandSchema,
   commandSchema,
+  editorLeaseClaimSchema,
+  editorLeaseReleaseSchema,
   newPasswordSchema,
   resetCodeSchema,
   usernameSchema,
@@ -529,6 +542,7 @@ export function application({
     sessionVersion: number,
     freshLifetime: boolean,
   ) {
+    const previousSessionId = req.sessionID;
     const nowMs = Date.now();
     const preservedCreatedAt = freshLifetime
       ? undefined
@@ -541,6 +555,12 @@ export function application({
       captureAttempt: req.session.captureAttempt,
       createdAt: preservedCreatedAt,
     });
+    await rebindSessionEditorLeases(
+      pool,
+      actor,
+      previousSessionId,
+      req.sessionID,
+    );
   }
 
   function sessionGuardFor(req: Request, res: Response): ApiKeySessionGuard {
@@ -975,6 +995,12 @@ export function application({
   function requireSession(res: Response) {
     requireThat(res.locals.authMode === "session", 403, "session_required");
   }
+  function sessionEditorId(req: Request, res: Response): string | undefined {
+    if (res.locals.authMode !== "session") return undefined;
+    const raw = req.get("X-Editor-Id");
+    if (!raw) return undefined;
+    return uuid.parse(raw);
+  }
   function requireWorkspaceKeyAccess(
     res: Response,
     workspaceId: string,
@@ -994,6 +1020,8 @@ export function application({
 
   api.post("/logout", async (req, res) => {
     requireSession(res);
+    const sid = req.sessionID;
+    await releaseSessionEditorLeases(pool, res.locals.actor, sid);
     await new Promise<void>((ok, fail) =>
       req.session.destroy((err) => (err ? fail(err) : ok())),
     );
@@ -1483,6 +1511,52 @@ export function application({
   };
   api.put(W + "/members/:member", member);
   api.delete(W + "/members/:member", member);
+  api.use(W + "/editor-lease", (_req, res, next) => {
+    requireSession(res);
+    next();
+  });
+  api.get(W + "/editor-lease", async (req, res) => {
+    requireSession(res);
+    const { editorId } = z
+      .strictObject({ editorId: uuid.optional() })
+      .parse(req.query);
+    res.json(
+      await getEditorLease(
+        pool,
+        res.locals.actor,
+        String(req.params.w),
+        editorId,
+      ),
+    );
+  });
+  api.post(W + "/editor-lease", async (req, res) => {
+    requireSession(res);
+    const input = editorLeaseClaimSchema.parse(req.body);
+    const credGuard = writeCredentialGuardFor(req, res);
+    res.json(
+      await claimEditorLease(
+        pool,
+        res.locals.actor,
+        String(req.params.w),
+        input,
+        credGuard,
+      ),
+    );
+  });
+  api.post(W + "/editor-lease/release", async (req, res) => {
+    requireSession(res);
+    const input = editorLeaseReleaseSchema.parse(req.body);
+    const credGuard = writeCredentialGuardFor(req, res);
+    res.json(
+      await releaseEditorLease(
+        pool,
+        res.locals.actor,
+        String(req.params.w),
+        input,
+        credGuard,
+      ),
+    );
+  });
   // Central defense-in-depth workspace allowlist and write-method scope gate
   // for all non-member workspace routes (runs before multer on uploads).
   api.use(W, (req, res, next) => {
@@ -1633,6 +1707,7 @@ export function application({
     const command = commandSchema.parse(req.body);
     const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
     const credGuard = writeCredentialGuardFor(req, res);
+    const editorId = sessionEditorId(req, res);
     res.locals.mutation = command.mutationId;
     res.json(
       await mutate(
@@ -1644,6 +1719,7 @@ export function application({
         apiKey?.id,
         apiKey?.rootItemId,
         credGuard,
+        editorId,
       ),
     );
   });
@@ -1681,12 +1757,14 @@ export function application({
     const batch = parsedBatch.data;
     const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
     const credGuard = writeCredentialGuardFor(req, res);
+    const editorId = sessionEditorId(req, res);
     res.locals.mutation = batch.batchId;
     res.json(
       await mutateBatch(pool, res.locals.actor, w, batch, {
         apiKeyId: apiKey?.id,
         rootItemId: apiKey?.rootItemId,
         credentialGuard: credGuard,
+        editorId,
       }),
     );
   });
@@ -1721,6 +1799,7 @@ export function application({
         const itemId = String(req.params.id);
         const w = String(req.params.w);
         const apiKey = res.locals.apiKey as AuthenticatedApiKey | undefined;
+        const editorId = sessionEditorId(req, res);
         requireThat(
           (baseVersion === "0") === (parentId !== undefined),
           422,
@@ -1743,6 +1822,13 @@ export function application({
             );
             return row;
           }
+          await assertActiveEditorLease(
+            db,
+            res.locals.actor,
+            w,
+            editorId,
+            false,
+          );
           if (apiKey?.rootItemId) {
             if (baseVersion === "0") {
               requireThat(
@@ -1784,6 +1870,7 @@ export function application({
           apiKey?.id,
           apiKey?.rootItemId,
           credGuard,
+          editorId,
         );
         // A concurrent winning upload can have a different key. Leave ambiguous failures for the sweeper.
         if (
@@ -1832,6 +1919,30 @@ export function application({
   }
   app.use("/api", () => {
     throw new Fault(404, "unavailable");
+  });
+  function publicOrigin(req: Request) {
+    const host = req.get("host");
+    const https = Boolean(
+      secure ||
+      (privateHost && host && isTailscaleHostHeader(host, privateHost)),
+    );
+    return safeOriginFromHost(host, https);
+  }
+  app.get("/docs/skill.md", (req, res) => {
+    res
+      .type("text/markdown; charset=utf-8")
+      .set("Cache-Control", "no-cache")
+      .set("X-Content-Type-Options", "nosniff")
+      .vary("Host")
+      .send(buildAgentSkillMarkdown(publicOrigin(req)));
+  });
+  app.get("/llms.txt", (req, res) => {
+    res
+      .type("text/plain; charset=utf-8")
+      .set("Cache-Control", "no-cache")
+      .set("X-Content-Type-Options", "nosniff")
+      .vary("Host")
+      .send(buildLlmsTxt(publicOrigin(req)));
   });
   app.use(express.static("dist", { index: false }));
   app.get("/{*path}", (_req, res) =>

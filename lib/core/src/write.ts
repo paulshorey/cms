@@ -8,6 +8,7 @@ import {
   finalizeLiveWriteCredential,
   type WriteCredentialGuard,
 } from "./api-keys.ts";
+import { assertActiveEditorLease } from "./editor-lease.ts";
 import {
   active,
   assertInSubtree,
@@ -19,6 +20,7 @@ import {
 } from "./read.ts";
 import {
   applyFields,
+  isCustomTaskStatus,
   emptyFields,
   type Item,
   type RequestCommand,
@@ -166,7 +168,13 @@ async function enforceSubtreeCommand(
   rootVerified = false,
 ) {
   if (!rootVerified) await active(db, w, rootItemId);
-  if (c.op === "setRootSort") throw new Fault(403, "insufficient_scope");
+  // A subtree key cannot register a workspace label or probe its existence.
+  if (
+    c.op === "setRootSort" ||
+    ((c.op === "create" || c.op === "setFields") &&
+      isCustomTaskStatus(c.data.taskStatus))
+  )
+    throw new Fault(403, "insufficient_scope");
   const creating =
     c.op === "create" || (c.op === "upload" && c.baseVersion === "0");
   if (creating) {
@@ -496,6 +504,7 @@ export function mutate(
   apiKeyId?: string,
   rootItemId?: string | null,
   credentialGuard?: WriteCredentialGuard,
+  editorId?: string,
 ): Promise<Ack> {
   const { mutationId } = c;
   const payload = { w, ...c };
@@ -524,6 +533,7 @@ export function mutate(
       );
       return receipt.result;
     }
+    await assertActiveEditorLease(db, actor, w, editorId);
     const result = await applyCommand(db, space, actor, c, {
       objectKey,
       apiKeyId,
@@ -547,6 +557,7 @@ export async function mutateBatch(
     apiKeyId?: string;
     rootItemId?: string | null;
     credentialGuard?: WriteCredentialGuard;
+    editorId?: string;
   } = {},
 ): Promise<BatchAck> {
   const batchHash = createHash("sha256")
@@ -594,6 +605,8 @@ export async function mutateBatch(
         return existingBatch.result as BatchAck;
       }
 
+      await assertActiveEditorLease(db, actor, w, options.editorId);
+
       const innerIds = batch.commands.map((c) => c.mutationId);
       const collidingRows = (
         await db.query<{ mutation_id: string }>(
@@ -615,6 +628,7 @@ export async function mutateBatch(
       if (options.rootItemId) await active(db, w, options.rootItemId);
 
       const results: Ack[] = [];
+      const createdItemIds = new Set<string>();
       const lastContentChangeByItem = new Map<
         string,
         { commandIndex: number; mutationId: string }
@@ -630,7 +644,12 @@ export async function mutateBatch(
           });
           if (ack.changed) {
             anyChanged = true;
-            if (cmd.op !== "setRootSort" && contentAffectingOps.has(cmd.op)) {
+            if (cmd.op === "create") createdItemIds.add(cmd.itemId);
+            if (
+              cmd.op !== "setRootSort" &&
+              createdItemIds.has(cmd.itemId) &&
+              contentAffectingOps.has(cmd.op)
+            ) {
               lastContentChangeByItem.set(cmd.itemId, {
                 commandIndex: index,
                 mutationId: cmd.mutationId,
@@ -657,8 +676,7 @@ export async function mutateBatch(
         }
       }
 
-      const contentChangedIds = [...lastContentChangeByItem.keys()];
-      if (contentChangedIds.length) {
+      if (createdItemIds.size) {
         const emptyRows = (
           await db.query<{ id: string }>(
             `SELECT i.id
@@ -666,7 +684,7 @@ export async function mutateBatch(
              WHERE i.workspace_id = $1
                AND i.id = ANY($2::uuid[])
                AND item_lacks_content(i.id)`,
-            [w, contentChangedIds],
+            [w, [...createdItemIds]],
           )
         ).rows;
         if (emptyRows.length) {

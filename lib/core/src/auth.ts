@@ -23,6 +23,12 @@ export function sessionSummaryKey(sid: string) {
   return createHash("sha256").update(sid).digest("hex").slice(0, 16);
 }
 
+export function sessionLeaseHash(sid: string) {
+  return createHash("sha256")
+    .update("cms-editor-lease:" + sid)
+    .digest("hex");
+}
+
 export async function findAccountForLogin(pool: pg.Pool, subject: string) {
   const trimmed = subject.trim();
   if (!trimmed) return undefined;
@@ -326,6 +332,12 @@ export async function resetPasswordWithCode(
       await db.query("DELETE FROM session WHERE sess->>'accountId' = $1", [
         account.id,
       ]);
+      await db.query(
+        `UPDATE workspace_editor_leases
+         SET released_at = clock_timestamp()
+         WHERE account_id = $1 AND released_at IS NULL`,
+        [account.id],
+      );
       // Detach pre-reset account failures so the recovered owner can sign in
       // immediately with the new password while preserving per-IP attempt rows
       // for independent IP-wide spray protection.
@@ -543,6 +555,23 @@ export async function changeAccountPassword(
     const revokedApiKeys = options.revokeApiKeys
       ? await revokeActiveKeysInTx(db, accountId)
       : 0;
+    if (options.currentSessionId !== undefined) {
+      await db.query(
+        `UPDATE workspace_editor_leases
+         SET released_at = clock_timestamp()
+         WHERE account_id = $1
+           AND released_at IS NULL
+           AND session_hash IS DISTINCT FROM $2`,
+        [accountId, sessionLeaseHash(options.currentSessionId)],
+      );
+    } else {
+      await db.query(
+        `UPDATE workspace_editor_leases
+         SET released_at = clock_timestamp()
+         WHERE account_id = $1 AND released_at IS NULL`,
+        [accountId],
+      );
+    }
     const dbNowMs = Number(
       (
         await db.query<{ dbNowMs: number }>(
@@ -786,6 +815,14 @@ export async function revokeAccountSession(
       "DELETE FROM session WHERE sid = $1 AND sess->>'accountId' = $2",
       [match.sid, accountId],
     );
+    await db.query(
+      `UPDATE workspace_editor_leases
+       SET released_at = clock_timestamp()
+       WHERE account_id = $1
+         AND session_hash = $2
+         AND released_at IS NULL`,
+      [accountId, sessionLeaseHash(match.sid)],
+    );
     if (currentSessionId) {
       await assertLiveAccountSession(
         db,
@@ -860,6 +897,14 @@ export async function revokeOtherAccountSessions(
       ),
       401,
       "unauthenticated",
+    );
+    await db.query(
+      `UPDATE workspace_editor_leases
+       SET released_at = clock_timestamp()
+       WHERE account_id = $1
+         AND released_at IS NULL
+         AND session_hash IS DISTINCT FROM $2`,
+      [accountId, sessionLeaseHash(currentSessionId)],
     );
     const revokedCount = deleted.filter(
       (r) =>

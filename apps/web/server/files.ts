@@ -69,11 +69,12 @@ export async function inspect(
   };
 }
 export function storage(
-  directory = process.env.STORAGE_DIR ?? ".storage",
+  directory?: string,
   env: NodeJS.ProcessEnv = process.env,
 ) {
-  const Bucket = env.BUCKET;
-  if (env.RAILWAY_PROJECT_ID && !Bucket)
+  const Bucket = env.BUCKET?.trim();
+  const localDir = directory?.trim() || env.STORAGE_DIR?.trim();
+  if (!Bucket && (env.RAILWAY_PROJECT_ID || !localDir))
     throw new Error("Bucket configuration required");
   const required = z.string().min(1);
   const client = Bucket
@@ -88,6 +89,7 @@ export function storage(
         },
       })
     : null;
+  const dir = localDir ?? "";
   async function put(path: string, size: number, Key = "cms/" + randomUUID()) {
     if (client)
       await client.send(
@@ -100,8 +102,8 @@ export function storage(
         { abortSignal: AbortSignal.timeout(120000) },
       );
     else {
-      await mkdir(join(directory, "cms"), { recursive: true, mode: 0o700 });
-      await copyFile(path, join(directory, Key));
+      await mkdir(join(dir, "cms"), { recursive: true, mode: 0o700 });
+      await copyFile(path, join(dir, Key));
     }
     return Key;
   }
@@ -109,11 +111,11 @@ export function storage(
     if (client)
       return (await client.send(new GetObjectCommand({ Bucket, Key })))
         .Body as Readable;
-    return createReadStream(join(directory, Key));
+    return createReadStream(join(dir, Key));
   }
   async function remove(Key: string) {
     if (client) await client.send(new DeleteObjectCommand({ Bucket, Key }));
-    else await unlink(join(directory, Key));
+    else await unlink(join(dir, Key));
   }
   async function* list() {
     if (client) {
@@ -125,10 +127,10 @@ export function storage(
           if (obj.Key && obj.LastModified)
             yield { key: obj.Key, time: obj.LastModified.getTime() };
     } else {
-      await mkdir(join(directory, "cms"), { recursive: true });
-      for (const name of await readdir(join(directory, "cms"))) {
+      await mkdir(join(dir, "cms"), { recursive: true });
+      for (const name of await readdir(join(dir, "cms"))) {
         const key = "cms/" + name;
-        yield { key, time: (await stat(join(directory, key))).mtimeMs };
+        yield { key, time: (await stat(join(dir, key))).mtimeMs };
       }
     }
   }

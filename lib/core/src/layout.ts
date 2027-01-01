@@ -105,7 +105,7 @@ function readingView(forest: Forest, manifest: Manifest) {
         [
           n.numberValue,
           n.dateValue,
-          n.taskStatus,
+          n.taskStatus && escape(n.taskStatus),
           n.dueOn && "Due " + n.dueOn,
           n.completedAt && "Completed " + n.completedAt,
         ]

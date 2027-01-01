@@ -177,9 +177,7 @@ export async function repair(
     added.set(info.id, captured);
   } else data.attachments.splice(index, 1);
   const row = data.items.find((i) => i.id === old.itemId)!;
-  if (!hasContent(data, row.id)) {
-    if (!text?.trim())
-      throw Error("Enter text to keep this item and its children.");
+  if (!hasContent(data, row.id) && text?.trim()) {
     row.body = text;
   }
   row.updatedAt = new Date().toISOString();

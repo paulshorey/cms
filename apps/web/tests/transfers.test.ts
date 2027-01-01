@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
+import { unzipSync, strFromU8 } from "fflate";
 import { fixture } from "./fixture.ts";
 import type {
   ExportScope,
@@ -213,14 +214,6 @@ test("branch into its own descendant, reciprocal links, file-first, outside link
   );
   await c.call(path + "/archive", { operation: requests[0].operation }, 409);
   const referenceId = copied[1].unresolved![0];
-  await send(
-    c,
-    copied[1].id,
-    "1",
-    "resolveLink",
-    { referenceId, targetId: null },
-    422,
-  );
   await send(c, copied[1].id, "1", "resolveLink", {
     referenceId,
     targetId: root,
@@ -228,6 +221,65 @@ test("branch into its own descendant, reciprocal links, file-first, outside link
   const resolved = await c.call(c.path + "/items/" + copied[1].id);
   assert.deepEqual(resolved.unresolved, []);
   assert.deepEqual(resolved.outgoing, [root]);
+
+  // Removing the last outgoing link on an existing item leaves it empty, and backups/restores handle emptied existing items cleanly.
+  await send(c, copied[1].id, "2", "setLink", {
+    targetId: root,
+    present: false,
+  });
+  const emptied = await c.call(c.path + "/items/" + copied[1].id);
+  assert.equal(emptied.body, "");
+  assert.deepEqual(emptied.outgoing, []);
+
+  // Also verify removing the last unresolved link (targetId: null) succeeds on an imported existing item,
+  // and that an emptied existing item round-trips through backup export + restore.
+  const emptyBackup = await download(c, {
+    scope: "branch",
+    workspace: c.w,
+    item: copied[1].id,
+    includeArchived: false,
+  });
+  assert.equal(
+    emptyBackup.status.description!.sources[0].rows[0].label,
+    "Untitled",
+  );
+  const emptyUpload = await upload(other, emptyBackup.bytes);
+  const emptyPlan: Plan = await other.call(emptyUpload.path + "/plan", {
+    selections: [pick(other.w)],
+  });
+  const emptyReceipt = await other.call(
+    emptyUpload.path + "/commit",
+    confirmation(emptyPlan),
+  );
+  const restoredEmpty = await other.call(
+    other.path + "/items/" + emptyReceipt.roots[0],
+  );
+  assert.equal(restoredEmpty.body, "");
+  assert.equal(restoredEmpty.numberValue, null);
+  assert.deepEqual(restoredEmpty.outgoing, []);
+  assert.deepEqual(restoredEmpty.attachments, []);
+
+  // Restore a fresh copy of the unresolved link branch and remove its only unresolved reference cleanly.
+  const third = await upload(c, out.bytes);
+  const thirdPlan = await c.call(third.path + "/plan", {
+    selections: [pick(c.w)],
+  });
+  const thirdCopy = await c.call(third.path + "/commit", {
+    ...confirmation(thirdPlan),
+    anotherCopy: true,
+  });
+  const afterThird: Snapshot = await c.call(c.path + "/snapshot");
+  const unresolvedOnly = afterThird.items.find(
+    (i) => i.parentId === thirdCopy.roots[0] && i.unresolved?.length === 1,
+  )!;
+  await send(c, unresolvedOnly.id, "1", "resolveLink", {
+    referenceId: unresolvedOnly.unresolved![0],
+    targetId: null,
+  });
+  assert.deepEqual(
+    (await c.call(c.path + "/items/" + unresolvedOnly.id)).unresolved,
+    [],
+  );
 });
 test("single workspace, cross-account restore, empty space and archive flags", async (t) => {
   const { db, client, dir } = await fixture(t),
@@ -710,6 +762,27 @@ test("a device tree can use planning, validation, reservations and the same comm
     (await c.call(c.path + "/items/" + receipt.roots[0])).body,
     "Guest note",
   );
+});
+
+test("custom task labels survive a ZIP into another workspace as plain text", async (t) => {
+  const { client } = await fixture(t);
+  const c = await client("paul"),
+    to = await client("other");
+  const taskStatus = "Check <draft> & send";
+  await send(c, randomUUID(), "0", "create", { parentId: null, taskStatus });
+  const backup = await download(c, { scope: "workspace", workspace: c.w });
+  const html = strFromU8(unzipSync(backup.bytes)["index.html"]);
+  assert.match(html, /Check &lt;draft&gt; &amp; send/);
+  assert(!html.includes(taskStatus));
+  const { path } = await upload(to, backup.bytes);
+  const plan: Plan = await to.call(path + "/plan", {
+    selections: [pick(to.w)],
+  });
+  await to.call(path + "/commit", confirmation(plan));
+  const restored: Snapshot = await to.call(to.path + "/snapshot");
+  assert.deepEqual(restored.taskStatuses, [taskStatus]);
+  assert.equal(restored.items[0].taskStatus, taskStatus);
+  assert.equal(restored.items[0].completedAt, null);
 });
 
 test("manual ranks and automatic and inherited lists survive a ZIP into another account", async (t) => {

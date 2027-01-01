@@ -1,6 +1,8 @@
-import React, { useEffect, useRef, useState } from "react";
+import { workspaceOptions, Picker } from "./picker";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Identity, Space } from "@cms/core/model";
+import { AppHeader } from "./app-header";
 import { request, uuid, HttpError } from "./http";
 import {
   Sync,
@@ -10,9 +12,10 @@ import {
   pending,
   clearAccount,
   quarantine,
+  type SyncNotification,
 } from "./sync";
-import { Outline } from "./outline";
-import { Preview } from "./preview";
+import { toast, ToastViewport } from "./toast";
+import { Outline, type OutlineHandle, type ViewMode } from "./outline";
 import { itemPath } from "./hierarchy";
 import { Transfers, resume } from "./transfers";
 import { TransferContext, type Intent } from "./transfer-actions";
@@ -23,8 +26,37 @@ import { Auth } from "./auth";
 import { AccountModal } from "./account";
 import type { ExternalAuthLoss } from "./api-key-lifecycle";
 import { ApiKeysModal } from "./api-keys";
-import { ApiDocs } from "./api-docs";
 import "./style.css";
+
+const ApiDocs = React.lazy(() =>
+  import("./api-docs").then((m) => ({ default: m.ApiDocs })),
+);
+
+class DocsBoundary extends React.Component<
+  { children: React.ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (this.state.failed)
+      return (
+        <main className="docs-main">
+          <h1>Couldn’t load API docs</h1>
+          <p>
+            A newer version of Outline may have deployed. Reload to fetch the
+            latest bundle, or open <a href="/docs/skill.md">/docs/skill.md</a>.
+          </p>
+          <button type="button" onClick={() => location.reload()}>
+            Reload
+          </button>
+        </main>
+      );
+    return this.props.children;
+  }
+}
 
 function isDocsPath(pathname: string) {
   return (
@@ -47,11 +79,23 @@ function Workspace({
   offlineReady: boolean;
 }) {
   const [, draw] = React.useReducer((n) => n + 1, 0);
-  const mode = location.pathname.endsWith("/preview")
-    ? "preview"
-    : location.pathname.endsWith("/text")
-      ? "text"
-      : "item";
+  const [mode, setMode] = useState<ViewMode>(() =>
+    location.pathname.endsWith("/preview") ? "preview" : "item",
+  );
+  useEffect(() => {
+    if (location.pathname.endsWith("/text")) {
+      window.history.replaceState(
+        null,
+        "",
+        location.pathname.slice(0, -"/text".length) || itemPath(space.id),
+      );
+    }
+    const onPopState = () => {
+      setMode(location.pathname.endsWith("/preview") ? "preview" : "item");
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [space.id]);
   const [showApiKeys, setShowApiKeys] = useState(false);
   const [showAccount, setShowAccount] = useState(false);
   const [externalAuthLoss, setExternalAuthLoss] = useState<ExternalAuthLoss>();
@@ -68,7 +112,14 @@ function Workspace({
         space,
         draw,
         (next, authReason) => authHandlerRef.current(next, authReason),
-        mode === "preview",
+        (notification: SyncNotification) => {
+          if (notification.type === "dismiss") toast.dismiss(notification.id);
+          else
+            toast.show(notification.message, {
+              id: notification.id,
+              variant: notification.variant,
+            });
+        },
       ),
   );
   const finishAuthLoss = () => {
@@ -102,7 +153,8 @@ function Workspace({
     }
     reportAuthLoss(authReason ?? "session_lost");
   };
-  const [notice, setNotice] = useState("");
+  const [localDirty, setLocalDirty] = useState(false);
+  const outlineRef = useRef<OutlineHandle>(null);
   const [transfer, setTransfer] = useState<Intent | undefined>(() =>
     resume(me.accountId),
   );
@@ -113,6 +165,7 @@ function Workspace({
     const check = () => void sync.sync(true);
     window.addEventListener("online", check);
     window.addEventListener("focus", check);
+    window.addEventListener("pageshow", check);
     const offline = () => {
       sync.online = false;
       draw();
@@ -147,28 +200,35 @@ function Workspace({
       sync.stop();
       window.removeEventListener("online", check);
       window.removeEventListener("focus", check);
+      window.removeEventListener("pageshow", check);
       window.removeEventListener("offline", offline);
       document.removeEventListener("visibilitychange", visible);
       channel.removeEventListener("message", broadcast);
     };
   }, [sync]);
-  const go = async (w: string, target = mode, selected?: string) => {
-    const intent = ++navigation.current;
-    const hadProblem = !!sync.meta.problem;
-    // Preview deliberately leaves pending writes to an editor. Give the
-    // current editor a chance to send the last keystrokes before leaving.
-    if (target === "preview" && sync.connected && sync.meta.queue.length) {
-      await sync.waitForSync();
-      if (sync.connected && sync.meta.queue.length) await sync.sync();
+  const switchMode = (target: ViewMode, selected?: string) => {
+    if (sync.failed || Boolean(externalAuthLoss)) return;
+    const raw =
+      selected ??
+      (mode === "preview"
+        ? location.hash.split("#item-")[1]
+        : location.pathname.split("/")[4]);
+    const id =
+      raw && sync.view?.items.some((i) => i.id === raw) ? raw : undefined;
+    const nextUrl =
+      target === "preview"
+        ? itemPath(space.id) + "/preview" + (id ? "#item-" + id : "")
+        : itemPath(space.id, id);
+    if (location.pathname + location.hash !== nextUrl) {
+      window.history.pushState(null, "", nextUrl);
     }
+    setMode(target);
+  };
+  const go = async (w: string, target: ViewMode = mode, selected?: string) => {
+    const intent = ++navigation.current;
     await sync.flush();
-    if (
-      intent !== navigation.current ||
-      sync.failed ||
-      sync.stopped ||
-      (target === "preview" && !hadProblem && sync.meta.problem)
-    )
-      return;
+    if (intent !== navigation.current || sync.failed || sync.stopped) return;
+    if (w !== space.id) sync.releaseServerLeaseBeacon();
     const id =
       selected && sync.view?.items.some((i) => i.id === selected)
         ? selected
@@ -176,7 +236,7 @@ function Workspace({
     location.assign(
       target === "preview"
         ? itemPath(w) + "/preview" + (id ? "#item-" + id : "")
-        : itemPath(w, id) + (target === "text" ? "/text" : ""),
+        : itemPath(w, id),
     );
   };
   async function logout() {
@@ -185,6 +245,7 @@ function Workspace({
       setLeaving(true);
       await sync.sync(true);
       if (sync.failed || !sync.online) throw Error();
+      await sync.releaseServerLease();
       sync.stop();
       channel.postMessage({ freeze: me.accountId });
       await sync.flush();
@@ -236,28 +297,96 @@ function Workspace({
       location.reload();
     }
   }
+  const syncNotice =
+    sync.handoffMessage || (!sync.unsupported ? sync.message : "");
+  useEffect(() => {
+    if (!syncNotice) {
+      toast.dismiss("sync-notice");
+      return;
+    }
+    toast.error(syncNotice, {
+      id: "sync-notice",
+      onDismiss: () => {
+        if (sync.handoffMessage === syncNotice) sync.handoffMessage = "";
+        if (sync.message === syncNotice) sync.message = "";
+        sync.draw();
+      },
+    });
+  }, [sync, syncNotice]);
+  useEffect(
+    () => () => {
+      toast.dismiss("branch-archived");
+      toast.dismiss("branch-restored");
+      toast.dismiss("sync-notice");
+      toast.dismiss("workspace-create-error");
+    },
+    [],
+  );
   const busy = sync.meta.queue.length;
+  const hasUnsavedChanges =
+    !leaving &&
+    (busy > 0 ||
+      sync.saving > 0 ||
+      sync.failed ||
+      sync.protectedChange ||
+      localDirty);
+  useLayoutEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasUnsavedChanges]);
+  const unverifiedEditor =
+    sync.leader &&
+    !sync.guest &&
+    !sync.denied &&
+    sync.space.role !== "viewer" &&
+    sync.data?.role !== "viewer" &&
+    sync.leaseState === "unverified";
   const status = sync.failed
     ? "Not saved — copy your text"
-    : sync.preview
-      ? "Read only" +
-        (sync.online ? "" : " · Offline") +
-        (sync.meta.problem ? " · Review needed" : "")
-      : sync.unsupported
-        ? "Read only · local storage or locks unavailable"
-        : !sync.leader
-          ? "Read only · another tab"
-          : sync.meta.problem
-            ? "Review needed"
-            : sync.saving
-              ? "Saving…"
-              : busy
-                ? "Saved on this device"
-                : sync.busy
-                  ? "Syncing…"
-                  : sync.online
-                    ? "Synced"
-                    : "Offline";
+    : sync.unsupported
+      ? "Read only · local storage or locks unavailable"
+      : sync.blockedByOtherTab
+        ? "Read only · another tab"
+        : sync.blockedByOtherDevice
+          ? "Read only · another device"
+          : unverifiedEditor && sync.leaseCheckFailed
+            ? "Read only · couldn’t verify editor"
+            : sync.meta.problem
+              ? "Review needed"
+              : sync.saving
+                ? "Saving…"
+                : busy
+                  ? "Saved on this device"
+                  : sync.busy || sync.switching
+                    ? "Syncing…"
+                    : unverifiedEditor && sync.online
+                      ? "Read only · verifying editor"
+                      : sync.online
+                        ? "Synced"
+                        : "Offline";
+  const statusText =
+    status +
+    (offlineReady &&
+    sync.data &&
+    !sync.failed &&
+    !sync.saving &&
+    !sync.unsupported
+      ? " · Available offline"
+      : "");
+  const showEditorLockBanner =
+    !sync.unsupported &&
+    !sync.denied &&
+    Boolean(sync.data) &&
+    sync.data?.role !== "viewer" &&
+    space.role !== "viewer" &&
+    (sync.blockedByOtherTab ||
+      sync.blockedByOtherDevice ||
+      (unverifiedEditor && sync.leaseCheckFailed));
   const transferActions = React.useMemo(
     () =>
       me.transfers !== false && sync.online && !sync.denied && !sync.failed
@@ -325,127 +454,152 @@ function Workspace({
         />
       )}
       <Pending key={me.accountId} me={me} sync={sync} />
-      <header>
-        <strong className="brand">✳ Outline</strong>
-        <select
-          aria-label="Workspace"
-          value={space.id}
-          disabled={sync.failed || Boolean(externalAuthLoss)}
-          onChange={(e) => void go(e.target.value)}
-        >
-          {me.workspaces.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-        {!sync.preview && (
-          <button
-            disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
-            onClick={async () => {
-              const name = prompt("Workspace name")?.trim();
-              if (!name) return;
-              const id = uuid();
-              try {
-                await request("/workspaces", me.accountId, { name, id });
-                await go(id);
-              } catch {
-                setNotice("Couldn’t create workspace. Try syncing.");
-              }
-            }}
-          >
-            + Workspace
-          </button>
-        )}
-        <div className="view-switch" role="group" aria-label="View">
-          {(["item", "text", "preview"] as const).map((target) => (
-            <button
-              key={target}
-              aria-pressed={mode === target}
-              disabled={sync.failed || Boolean(externalAuthLoss)}
-              onClick={() => {
-                if (target === mode) return;
-                const selected =
-                  mode === "preview"
-                    ? location.hash.split("#item-")[1]
-                    : location.pathname.split("/")[4];
-                void go(space.id, target, selected);
-              }}
-            >
-              {{ item: "Item", text: "Text tree", preview: "Preview" }[target]}
-            </button>
-          ))}
-        </div>
-        <span className="spacer" />
-        <small role="status">
-          {status}
-          {offlineReady &&
+      <AppHeader
+        canAddRoot={Boolean(
           sync.data &&
-          (!sync.preview || sync.prepared) &&
+          sync.editable &&
+          !sync.denied &&
           !sync.failed &&
-          !sync.saving &&
-          !sync.unsupported
-            ? " · Available offline"
-            : ""}
-        </small>
-        {me.transfers !== false && (
-          <button
-            disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
-            onClick={() => setTransfer({ mode: "backup", workspace: space.id })}
-          >
-            Backup &amp; restore
-          </button>
+          !externalAuthLoss,
         )}
-        <a className="header-link" href="/docs">
-          API docs
-        </a>
-        <button
-          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
-          onClick={() => setShowApiKeys(true)}
-        >
-          API keys
-        </button>
-        <button
-          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
-          onClick={() => setShowAccount(true)}
-        >
-          Account
-        </button>
-        <button
-          disabled={Boolean(externalAuthLoss)}
-          onClick={() => void sync.sync(true)}
-        >
-          Sync
-        </button>
-        <button
-          disabled={!sync.online || sync.failed || Boolean(externalAuthLoss)}
-          onClick={() => void logout()}
-        >
-          Sign out
-        </button>
-      </header>
-      {(notice || sync.message) && (
-        <p className="notice">{notice || sync.message}</p>
-      )}
-      {!sync.preview && !sync.leader && !sync.unsupported && sync.data && (
-        <p className="notice">
-          Close the other editing tab for this workspace to edit here. Preview
-          can stay open.
+        onAddRoot={() => outlineRef.current?.addRoot()}
+        workspacePicker={
+          <Picker
+            label="Workspace"
+            value={space.id}
+            options={workspaceOptions(me.workspaces)}
+            searchable
+            disabled={sync.failed || Boolean(externalAuthLoss)}
+            onSelect={go}
+            validate={(name) =>
+              name.length > 100 ? "Use up to 100 characters." : undefined
+            }
+            onCreate={
+              sync.online
+                ? async (name) => {
+                    const id = uuid();
+                    try {
+                      await request("/workspaces", me.accountId, { name, id });
+                      await go(id);
+                    } catch {
+                      toast.error("Couldn’t create workspace. Try syncing.", {
+                        id: "workspace-create-error",
+                      });
+                    }
+                  }
+                : undefined
+            }
+          />
+        }
+        mode={mode}
+        viewDisabled={sync.failed || Boolean(externalAuthLoss)}
+        onSelectView={switchMode}
+        statusText={statusText}
+        menuTitle={me.username ?? me.accountId}
+        menuGroups={[
+          [
+            {
+              kind: "button",
+              label: "Sync",
+              disabled: Boolean(externalAuthLoss),
+              onSelect: () => void sync.sync(true),
+            },
+            ...(me.transfers !== false
+              ? [
+                  {
+                    kind: "button" as const,
+                    label: "Backup & restore",
+                    disabled:
+                      !sync.online || sync.failed || Boolean(externalAuthLoss),
+                    onSelect: () =>
+                      setTransfer({ mode: "backup", workspace: space.id }),
+                  },
+                ]
+              : []),
+            {
+              kind: "button",
+              label: "API keys",
+              disabled:
+                !sync.online || sync.failed || Boolean(externalAuthLoss),
+              onSelect: () => setShowApiKeys(true),
+            },
+            { kind: "link", label: "API docs", href: "/docs" },
+          ],
+          [
+            {
+              kind: "button",
+              label: "Account",
+              disabled:
+                !sync.online || sync.failed || Boolean(externalAuthLoss),
+              onSelect: () => setShowAccount(true),
+            },
+            {
+              kind: "button",
+              label: "Sign out",
+              disabled:
+                !sync.online || sync.failed || Boolean(externalAuthLoss),
+              onSelect: () => void logout(),
+            },
+          ],
+        ]}
+      />
+      {sync.unsupported && sync.message && (
+        <p className="notice" role="alert">
+          {sync.message}
         </p>
+      )}
+      {showEditorLockBanner && (
+        <div className="notice editor-lock-banner" role="alert">
+          <span>
+            {unverifiedEditor && sync.leaseCheckFailed
+              ? "Couldn’t verify editing control with the server. This tab is read-only until verification succeeds."
+              : sync.leaseState === "superseded"
+                ? "Editing moved to another tab or device. Switch editing here to load the latest changes and disable other instances."
+                : sync.blockedByOtherDevice
+                  ? "This workspace is being edited on another device or browser. To avoid conflicts, this tab is read-only."
+                  : "This workspace is being edited in another tab. To avoid conflicts, this tab is read-only."}
+            {sync.blockedByOtherDevice && busy > 0
+              ? ` (${busy} unsent ${busy === 1 ? "change" : "changes"} on this device will sync when you switch back.)`
+              : ""}
+          </span>
+          {unverifiedEditor && sync.leaseCheckFailed ? (
+            <button
+              type="button"
+              className="primary"
+              disabled={sync.busy || Boolean(externalAuthLoss)}
+              onClick={() => void sync.sync(true)}
+            >
+              {sync.busy ? "Retrying…" : "Retry"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="primary"
+              disabled={sync.switching || Boolean(externalAuthLoss)}
+              onClick={() => void sync.switchToThisTab()}
+            >
+              {sync.switching ? "Switching…" : "Switch editing to this tab"}
+            </button>
+          )}
+        </div>
       )}
       {sync.denied ? (
         <p className="notice">Access removed. Drafts are locked.</p>
       ) : sync.data ? (
-        sync.preview ? (
-          <Preview sync={sync} />
-        ) : (
-          <Outline sync={sync} textMode={mode === "text"} />
-        )
+        <Outline
+          sync={sync}
+          mode={mode}
+          onChangeMode={switchMode}
+          onDirtyChange={setLocalDirty}
+          actionsRef={outlineRef}
+        />
       ) : (
         <main>
           {sync.online
             ? "Opening workspace…"
-            : "Connect to prepare this workspace."}
+            : sync.leaseCheckFailed
+              ? "Couldn’t verify editing control. Retrying…"
+              : "Connect to prepare this workspace."}
         </main>
       )}
     </TransferContext.Provider>
@@ -657,17 +811,22 @@ function App() {
       </button>
     </div>
   );
+  let content: React.ReactNode;
   if (isDocsPath(location.pathname)) {
-    return (
+    content = (
       <>
         {updateNotice}
-        <ApiDocs me={me ?? undefined} />
+        <DocsBoundary>
+          <React.Suspense fallback={<main>Loading API docs…</main>}>
+            <ApiDocs me={me ?? undefined} />
+          </React.Suspense>
+        </DocsBoundary>
       </>
     );
-  }
-  if (me === undefined) return <main>Opening Outline…</main>;
-  if (!me)
-    return (
+  } else if (me === undefined) {
+    content = <main>Opening Outline…</main>;
+  } else if (!me) {
+    content = (
       <>
         {updateNotice}
         {guest ? (
@@ -680,20 +839,29 @@ function App() {
         )}
       </>
     );
-  const space =
-    me.workspaces.find((s) => s.id === location.pathname.split("/")[2]) ??
-    me.workspaces[0];
-  if (!space) return <p>No accessible workspaces</p>;
+  } else {
+    const space =
+      me.workspaces.find((s) => s.id === location.pathname.split("/")[2]) ??
+      me.workspaces[0];
+    content = !space ? (
+      <p>No accessible workspaces</p>
+    ) : (
+      <>
+        {updateNotice}
+        <Workspace
+          key={me.accountId + space.id}
+          me={me}
+          space={space}
+          update={update}
+          offlineReady={ready}
+        />
+      </>
+    );
+  }
   return (
     <>
-      {updateNotice}
-      <Workspace
-        key={me.accountId + space.id}
-        me={me}
-        space={space}
-        update={update}
-        offlineReady={ready}
-      />
+      <ToastViewport />
+      {content}
     </>
   );
 }

@@ -5,95 +5,41 @@ import {
   type KeyboardEvent,
   type PointerEvent,
 } from "react";
-import { wouldCycle } from "@cms/core/model";
-import { manual } from "@cms/core/order";
-import type { Edit, Sync } from "./sync";
-import { title, type Row, type Tree } from "./hierarchy";
+import type { Sync } from "./sync";
+import type { Row, Tree } from "./hierarchy";
+import {
+  WORKSPACE_ROOT,
+  movingSubtreeIds,
+  proposeMove,
+  type Guide,
+  type Target,
+  type Zone,
+} from "./tree-ops";
 
-type Zone = "before" | "inside" | "after";
-type Target = { id: string; zone: Zone };
-type Guide = {
-  target?: Target;
-  message: string;
-  edit?: Extract<Edit, { op: "move" }>;
-};
 type Session = {
-  id: string;
+  anchorId: string;
+  ids: string[];
+  fromSelection: boolean;
   pointer?: number;
   x: number;
   y: number;
   started: boolean;
   target?: Target;
 };
-const root = "workspace";
 const zones: Zone[] = ["before", "inside", "after"];
-function rowAtHeight(node: HTMLDivElement, y: number) {
-  const children = node.children;
+function rowAtHeight(node: HTMLElement, y: number) {
+  const items = Array.from(node.children).filter(
+    (el): el is HTMLElement =>
+      el instanceof HTMLElement && Boolean(el.dataset.itemId),
+  );
   let start = 0;
-  let end = children.length;
+  let end = items.length;
   while (start < end) {
     const middle = Math.floor((start + end) / 2);
-    if (children[middle].getBoundingClientRect().bottom <= y)
-      start = middle + 1;
+    if (items[middle].getBoundingClientRect().bottom <= y) start = middle + 1;
     else end = middle;
   }
-  return children[start] as HTMLElement | undefined;
-}
-function propose(
-  tree: Tree,
-  source: string,
-  target?: Target,
-  draft?: string,
-): Guide {
-  const moving = tree.visible.get(source);
-  if (!target || !moving)
-    return { message: "Choose a row or the workspace root." };
-  const { id, zone } = target;
-  const row = tree.visible.get(id);
-  if (id !== root && (!row || id === draft || id === source))
-    return { message: "Choose another saved item." };
-  const parentId = row ? (zone === "inside" ? id : row.parentId) : null;
-  if (wouldCycle(tree.visible, source, parentId))
-    return { message: "An item can’t contain itself or its own parent." };
-  const mode = tree.modes.get(parentId)!;
-  const same = moving.parentId === parentId;
-  const name = row ? title(tree, row) : "workspace root";
-  if (!manual(mode)) {
-    if (same)
-      return {
-        message:
-          "This list is sorted automatically. Choose Manual to rearrange siblings.",
-      };
-    return {
-      target: { id: parentId ?? root, zone: "inside" },
-      message:
-        "Move into " +
-        (parentId
-          ? title(tree, tree.visible.get(parentId)!)
-          : "workspace root") +
-        " · automatic order",
-      edit: { itemId: source, op: "move", data: { parentId, slot: { mode } } },
-    };
-  }
-  const all = (tree.children.get(parentId) ?? []).filter((i) => i.id !== draft);
-  const siblings = all.filter((i) => i.id !== source);
-  const index =
-    zone === "inside" || !row
-      ? siblings.length
-      : siblings.findIndex((i) => i.id === id) + (zone === "after" ? 1 : 0);
-  if (same && index === all.findIndex((i) => i.id === source))
-    return { message: "Already here." };
-  const slot = {
-    mode,
-    afterId: siblings[index - 1]?.id ?? null,
-    beforeId: siblings[index]?.id ?? null,
-  };
-  return {
-    target,
-    message:
-      { before: "Before ", inside: "Move into ", after: "After " }[zone] + name,
-    edit: { itemId: source, op: "move", data: { parentId, slot } },
-  };
+  return items[start];
 }
 
 export function useTreeMove(
@@ -101,18 +47,28 @@ export function useTreeMove(
   tree: Tree,
   rows: Row[],
   draft?: string,
+  selected: ReadonlySet<string> = new Set(),
+  topSelected: readonly string[] = [],
+  onMoved?: (usedSelection: boolean, targetParentId: string | null) => void,
+  enabled = true,
 ) {
-  const canvas = useRef<HTMLDivElement>(null);
+  const canvas = useRef<HTMLElement>(null);
   const current = useRef<Session | undefined>(undefined);
   const [guide, show] = useState<Guide>();
   const [notice, report] = useState("");
-  const [source, mark] = useState("");
+  const [sources, mark] = useState<Set<string>>(() => new Set());
+  const [activeCount, setActiveCount] = useState(0);
   const frame = useRef(0);
+  function movingFor(id: string) {
+    if (selected.has(id) && topSelected.length) return [...topSelected];
+    return [id];
+  }
   function clear() {
     cancelAnimationFrame(frame.current);
     current.current = undefined;
     show(undefined);
-    mark("");
+    mark(new Set());
+    setActiveCount(0);
   }
   function cancel() {
     if (current.current) report("Move cancelled.");
@@ -124,7 +80,7 @@ export function useTreeMove(
   }
   function aim(s: Session, t?: Target) {
     s.target = t;
-    const g = propose(tree, s.id, t, draft);
+    const g = proposeMove(tree, s.ids, t, draft);
     if (g.target?.zone === "after") {
       const index = rows.findIndex((r) => r.item.id === g.target?.id);
       let end = index;
@@ -139,27 +95,34 @@ export function useTreeMove(
     show(g);
   }
   function finish(s: Session) {
-    const g = propose(tree, s.id, s.target, draft);
+    const g = proposeMove(tree, s.ids, s.target, draft);
+    const usedSelection = s.fromSelection;
+    const multi = s.ids.length > 1;
     clear();
-    if (!g.edit) {
+    if (!g.edits?.length) {
       report(g.message);
       return;
     }
-    report(
-      sync.enqueue(g.edit)
-        ? g.message
-        : "Couldn’t move this item. Check your changes.",
-    );
+    if (sync.enqueueMany(g.edits)) {
+      report(g.message);
+      onMoved?.(usedSelection, g.edits[0].data.parentId);
+    } else {
+      report(
+        multi
+          ? "Couldn’t move these items. Check your changes."
+          : "Couldn’t move this item. Check your changes.",
+      );
+    }
   }
   function point(s: Session) {
     const el = document.elementFromPoint(s.x, s.y);
     if (el?.closest(".root-target"))
-      return aim(s, { id: root, zone: "inside" });
+      return aim(s, { id: WORKSPACE_ROOT, zone: "inside" });
     const node = canvas.current;
     const row =
       node && el === node
         ? rowAtHeight(node, s.y)
-        : el?.closest<HTMLElement>(".text-entry");
+        : el?.closest<HTMLElement>("[data-item-id]");
     if (!row || !node?.contains(row)) return aim(s);
     const rect = row.getBoundingClientRect();
     const y = (s.y - rect.top) / rect.height;
@@ -181,17 +144,38 @@ export function useTreeMove(
         0,
     );
     const left = node.scrollLeft;
-    const top = window.scrollY;
+    const nodeTop = node.scrollTop;
+    const winTop = window.scrollY;
+    const canScrollNodeY = node.scrollHeight > node.clientHeight + 2;
     const dx =
       s.x < box.left + 12 && left > 0
         ? -12
         : s.x > box.right - 22 && left < node.scrollWidth - node.clientWidth
           ? 12
           : 0;
-    const dy = s.y < header + 32 ? -14 : s.y > innerHeight - 40 ? 14 : 0;
+    const dy = canScrollNodeY
+      ? s.y < box.top + 28 && nodeTop > 0
+        ? -14
+        : s.y > box.bottom - 28 &&
+            nodeTop < node.scrollHeight - node.clientHeight
+          ? 14
+          : 0
+      : s.y < header + 32
+        ? -14
+        : s.y > innerHeight - 40
+          ? 14
+          : 0;
     if (dx) node.scrollBy(dx, 0);
-    if (dy) window.scrollBy(0, dy);
-    if (left !== node.scrollLeft || top !== window.scrollY) latest.current(s);
+    if (dy) {
+      if (canScrollNodeY) node.scrollBy(0, dy);
+      else window.scrollBy(0, dy);
+    }
+    if (
+      left !== node.scrollLeft ||
+      nodeTop !== node.scrollTop ||
+      winTop !== window.scrollY
+    )
+      latest.current(s);
     frame.current = requestAnimationFrame(() => scroll(s));
   }
   useEffect(() => {
@@ -211,16 +195,19 @@ export function useTreeMove(
   useEffect(() => {
     if (
       current.current &&
-      (!sync.editable || !tree.visible.has(current.current.id))
+      (!enabled ||
+        !sync.editable ||
+        !current.current.ids.every((id) => tree.visible.has(id)))
     )
       cancel();
-  }, [sync.editable, tree]);
+  }, [enabled, sync.editable, tree]);
   function handle(el: EventTarget) {
+    if (!enabled) return;
     const grip = (el as HTMLElement).closest<HTMLButtonElement>(
       "button.move-grip",
     );
     if (!grip || grip.disabled || !sync.editable) return;
-    return grip.closest<HTMLElement>(".text-entry")?.dataset.itemId;
+    return grip.closest<HTMLElement>("[data-item-id]")?.dataset.itemId;
   }
   function down(e: PointerEvent) {
     const id = handle(e.target);
@@ -228,7 +215,9 @@ export function useTreeMove(
     clear();
     report("");
     current.current = {
-      id,
+      anchorId: id,
+      ids: movingFor(id),
+      fromSelection: selected.has(id),
       pointer: e.pointerId,
       x: e.clientX,
       y: e.clientY,
@@ -242,7 +231,8 @@ export function useTreeMove(
     if (!s.started) {
       if (Math.hypot(e.clientX - s.x, e.clientY - s.y) < 4) return;
       s.started = true;
-      mark(s.id);
+      mark(movingSubtreeIds(tree, s.ids));
+      setActiveCount(s.ids.length);
       frame.current = requestAnimationFrame(() => scroll(s));
     }
     s.x = e.clientX;
@@ -253,8 +243,13 @@ export function useTreeMove(
     const s = current.current;
     if (!s || s.pointer !== e.pointerId) return;
     if (!s.started) {
+      const count = s.ids.length;
       clear();
-      report("Drag the handle or press Space to move this branch.");
+      report(
+        count > 1
+          ? `Drag the handle or press Space to move ${count} selected items.`
+          : "Drag the handle or press Space to move this branch.",
+      );
       return;
     }
     s.x = e.clientX;
@@ -268,13 +263,17 @@ export function useTreeMove(
     const s = current.current;
     if (e.key === " " || e.key === "Enter") {
       e.preventDefault();
-      if (s?.id === id && s.pointer === undefined) finish(s);
+      if (s?.anchorId === id && s.pointer === undefined) finish(s);
       else {
         clear();
         report("");
-        mark(id);
+        const ids = movingFor(id);
+        mark(movingSubtreeIds(tree, ids));
+        setActiveCount(ids.length);
         current.current = {
-          id,
+          anchorId: id,
+          ids,
+          fromSelection: selected.has(id),
           x: 0,
           y: 0,
           started: true,
@@ -282,6 +281,7 @@ export function useTreeMove(
         };
         show({
           message:
+            (ids.length > 1 ? `Moving ${ids.length} items · ` : "") +
             "↑ ↓ choose row · ← → before, inside or after · Home for root · Enter to drop · Esc to cancel",
         });
       }
@@ -299,7 +299,7 @@ export function useTreeMove(
     )
       return;
     e.preventDefault();
-    if (e.key === "Home") return aim(s, { id: root, zone: "inside" });
+    if (e.key === "Home") return aim(s, { id: WORKSPACE_ROOT, zone: "inside" });
     let index = rows.findIndex((r) => r.item.id === s.target?.id);
     let zone = s.target?.zone ?? "inside";
     if (e.key === "ArrowUp" || e.key === "ArrowDown")
@@ -318,6 +318,7 @@ export function useTreeMove(
   }
   return {
     canvas,
+    report,
     handlers: {
       onPointerDown: down,
       onPointerMove: move,
@@ -334,16 +335,20 @@ export function useTreeMove(
     indicator: (id: string) =>
       guide?.target?.id === id
         ? guide.target.zone
-        : source === id
+        : sources.has(id)
           ? "source"
           : undefined,
     feedback: (
       <>
         <div
           className="root-target"
-          data-drop={guide?.target?.id === root ? "inside" : undefined}
+          data-drop={
+            guide?.target?.id === WORKSPACE_ROOT ? "inside" : undefined
+          }
         >
-          Drop here to move to workspace root
+          {activeCount > 1
+            ? `Drop here to move ${activeCount} items to workspace root`
+            : "Drop here to move to workspace root"}
         </div>
         <div
           className={guide ? "drag-guide" : "move-notice"}

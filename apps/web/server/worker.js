@@ -19,7 +19,9 @@ self.addEventListener("fetch", (event) => {
   if (
     req.method !== "GET" ||
     origin !== location.origin ||
-    pathname.startsWith("/api/")
+    pathname.startsWith("/api/") ||
+    pathname === "/docs/skill.md" ||
+    pathname === "/llms.txt"
   )
     return;
   const key = req.mode === "navigate" ? "/index.html" : pathname;

@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { test, type TestContext } from "node:test";
 import { chromium, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
+import { headerAction } from "./picker.ts";
 import type { SmsConfig } from "../server/sms.ts";
 import type { Snapshot } from "@cms/core/model";
 
@@ -15,9 +16,24 @@ const sampleSmsConfig: SmsConfig = {
   to: "+15557654321",
 };
 
+const HEADER_MENU_ITEMS = new Set([
+  "Sync",
+  "Backup & restore",
+  "API keys",
+  "API docs",
+  "Account",
+  "Sign out",
+]);
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
-const click = (p: Page, name: string) => button(p, name).click();
+const click = (p: Page, name: string) =>
+  HEADER_MENU_ITEMS.has(name) ? headerAction(p, name) : button(p, name).click();
+async function chooseItemOption(p: Page, name: string) {
+  await p.locator("main button.item-options").click();
+  const menu = p.getByRole("dialog", { name: /^Options for / });
+  await menu.waitFor();
+  await menu.getByRole("button", { name, exact: true }).click();
+}
 const text = (p: Page) => p.getByLabel("Text", { exact: true });
 const banner = (p: Page) => p.getByRole("region", { name: "Temporary edits" });
 const count = (p: Page, s: string) =>
@@ -118,10 +134,7 @@ test("create account without temporary edits provisions Personal workspace and s
   assert.equal(await banner(p).count(), 0);
   await p.getByLabel("Workspace", { exact: true }).waitFor();
   assert.equal(
-    await p
-      .getByLabel("Workspace", { exact: true })
-      .locator("option")
-      .textContent(),
+    await p.getByLabel("Workspace", { exact: true }).textContent(),
     "Personal",
   );
   await click(p, "+ New item");
@@ -146,14 +159,14 @@ test("create account from Temporary automatically creates Personal workspace and
   await count(p, "1 item, 0 files");
   await p.getByLabel("Number", { exact: true }).fill("0.00");
   await text(p).focus();
-  await click(p, "+ Child");
+  await chooseItemOption(p, "+ Child");
   await attach(p, "notes.txt", "Itinerary");
   await count(p, "2 items, 1 file");
-  await click(p, "+ Child");
+  await chooseItemOption(p, "+ Child");
   await text(p).fill("Flight");
-  await click(p, "Link to");
+  await chooseItemOption(p, "Link to…");
   await p
-    .locator(".picker")
+    .getByRole("dialog", { name: "Link to" })
     .getByRole("button", { name: "Trip", exact: true })
     .click();
   await click(p, "+ New item");
@@ -219,7 +232,7 @@ test("create account auto-merge falls back to banner for invalid file repair and
   await text(p).waitFor();
   await attach(p, "broken.png", "not-a-png");
   await count(p, "1 item, 1 file");
-  await click(p, "+ Child");
+  await chooseItemOption(p, "+ Child");
   await text(p).fill("Line item");
   await count(p, "2 items, 1 file");
 
@@ -529,10 +542,7 @@ test("Sign in / Create account tab switcher works on /login, workspace gate and 
   await load(p);
   assert.equal(new URL(p.url()).pathname, "/");
   assert.equal(
-    await p
-      .getByLabel("Workspace", { exact: true })
-      .locator("option")
-      .textContent(),
+    await p.getByLabel("Workspace", { exact: true }).textContent(),
     "Personal",
   );
   await click(p, "Sign out");

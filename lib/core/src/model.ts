@@ -88,6 +88,28 @@ export const body = z
   .max(250000)
   .refine((s) => !s.includes("\0") && s === s.toWellFormed());
 const day = z.iso.date().refine((s) => !s.startsWith("0000"));
+export function isCustomTaskStatus(status: string | null | undefined) {
+  return !!status && status !== "open" && status !== "done";
+}
+export const taskStatusSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .refine((s) => {
+    // Allow emoji sequences while rejecting invisible or multi-line names.
+    const visible = s.replaceAll("\u200d", "");
+    return (
+      s === s.toWellFormed() &&
+      !!visible.trim() &&
+      !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(visible) &&
+      !/^no\s+task$/iu.test(s)
+    );
+  })
+  .transform((s) => {
+    const key = s.toLowerCase();
+    return isCustomTaskStatus(key) ? s : key;
+  });
 export const fields = {
   numberValue: z
     .string()
@@ -95,7 +117,7 @@ export const fields = {
     .nullable()
     .optional(),
   dateValue: day.nullable().optional(),
-  taskStatus: z.enum(["open", "done"]).nullable().optional(),
+  taskStatus: taskStatusSchema.nullable().optional(),
   dueOn: day.nullable().optional(),
 };
 export type Fields = z.infer<ReturnType<typeof fieldSchema>>;
@@ -186,6 +208,22 @@ export type Upload = {
 };
 export type RequestCommand = Command | Upload;
 export type Role = "owner" | "editor" | "viewer";
+export type EditorLeaseStatus = {
+  workspaceId: string;
+  active: boolean;
+  owner: boolean;
+  epoch: string;
+  claimedAt: string | null;
+};
+export const editorLeaseClaimSchema = z.strictObject({
+  editorId: uuid,
+  previousEditorId: uuid.optional(),
+  force: z.boolean().optional(),
+});
+export const editorLeaseReleaseSchema = z.strictObject({
+  editorId: uuid,
+  epoch: version,
+});
 export type Space = {
   rootSort?: SortMode;
   sortVersion?: string;
@@ -232,6 +270,8 @@ export type Item = {
 } & Required<Fields>;
 export type Link = { sourceId: string; targetId: string };
 export type Snapshot = Space & {
+  // Custom labels only. Absent on subtree snapshots and older local caches.
+  taskStatuses?: string[];
   items: Item[];
   links: Link[];
   attachments: FileInfo[];

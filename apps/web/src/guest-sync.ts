@@ -4,7 +4,7 @@ import {
   type RequestCommand,
   type Identity,
 } from "@cms/core/model";
-import { Sync, channel, type Edit } from "./sync";
+import { Sync, channel, type Edit, type SyncNotification } from "./sync";
 import { apply, indexTree, createsItem } from "./tree";
 import { uuid } from "./http";
 import {
@@ -63,7 +63,6 @@ export async function recoverGuest({ accountId, captureAttempt }: Identity) {
 export class GuestSync extends Sync {
   saved?: Capture;
   current?: Capture;
-  invalid = "";
   private savingSet = Promise.resolve();
   private unsaved = new Map<string, Blob>();
   private unlock?: () => void;
@@ -72,9 +71,21 @@ export class GuestSync extends Sync {
   private yieldPending = false;
   private paused = false;
   private generation = 0;
-  constructor(draw: () => void, preview: boolean) {
-    super("guest", temporary, draw, () => {}, preview);
+  constructor(
+    draw: () => void,
+    onNotify?: (notification: SyncNotification) => void,
+  ) {
+    super("guest", temporary, draw, () => {}, onNotify);
     this.online = true; // All editor operations including files work locally.
+  }
+  override dismissUndo(id?: string) {
+    if (!this.meta.undo || (id && this.meta.undo.id !== id)) return;
+    this.meta.undo = undefined;
+    if (this.leader && !this.failed && this.current) {
+      this.current = { ...this.current, undo: undefined };
+      this.persist();
+    }
+    this.draw();
   }
   override get guest() {
     return true;
@@ -88,14 +99,12 @@ export class GuestSync extends Sync {
       const saved = await activeSet();
       if (this.stopped) return;
       this.install(saved);
-      if (!this.preview && !navigator.locks) throw Error();
+      if (!navigator.locks) throw Error();
       channel.addEventListener("message", this.broadcast);
-      if (!this.preview) {
-        this.polling = window.setInterval(() => {
-          if (!document.hidden) void this.acquire();
-        }, 1200);
-        void this.acquire();
-      }
+      this.polling = window.setInterval(() => {
+        if (!document.hidden) void this.acquire();
+      }, 1200);
+      void this.acquire();
     } catch {
       this.unsupported = true;
       this.message =
@@ -133,17 +142,10 @@ export class GuestSync extends Sync {
   private broadcast = (event: MessageEvent) => {
     if (event.data.pauseGuest) void this.yieldWriter();
     if (event.data.guestChanged && !this.leader) void this.sync();
-    if (event.data.changed && !this.failed && !this.invalid)
-      location.replace("/");
+    if (event.data.changed && !this.failed) location.replace("/");
   };
   async acquire(switchHere = false) {
-    if (
-      this.acquiring ||
-      this.stopped ||
-      this.leader ||
-      this.preview ||
-      this.unsupported
-    )
+    if (this.acquiring || this.stopped || this.leader || this.unsupported)
       return;
     this.acquiring = true;
     try {
@@ -213,11 +215,11 @@ export class GuestSync extends Sync {
       return;
     }
     if (this.paused) return;
-    if (!this.failed && !this.invalid && !this.protectedChange) {
+    if (!this.failed && !this.protectedChange) {
       this.paused = true;
       this.draw();
       await this.flush();
-      if (!this.failed && !this.invalid && !this.protectedChange) {
+      if (!this.failed && !this.protectedChange) {
         this.leader = false;
         this.unlock?.();
         this.draw();
@@ -245,29 +247,22 @@ export class GuestSync extends Sync {
   retryLocal() {
     this.failed = false;
     this.message = "";
-    if (this.invalid) this.draw();
-    else this.persist();
+    this.persist();
   }
   abandonUnsaved() {
     if (!this.saved) return;
     this.unsaved.clear();
-    this.invalid = "";
     this.failed = false;
     this.message = "";
     this.install(this.saved);
   }
   private persist() {
-    if (this.saving || this.invalid) return;
+    if (this.saving) return;
     this.saving = 1;
     this.draw();
     this.savingSet = this.savingSet
       .then(async () => {
-        while (
-          this.saved &&
-          this.current &&
-          this.saved !== this.current &&
-          !this.invalid
-        ) {
+        while (this.saved && this.current && this.saved !== this.current) {
           const next = this.current;
           const additions = new Map(this.unsaved);
           await changeSet(this.saved, next, additions);
@@ -281,111 +276,131 @@ export class GuestSync extends Sync {
       .finally(() => {
         this.saving = 0;
         this.draw();
-        if (!this.failed && !this.invalid && this.saved !== this.current)
-          this.persist();
+        if (!this.failed && this.saved !== this.current) this.persist();
       });
   }
   override enqueue(edit: Edit, file?: File) {
-    if (!this.editable || !this.current || !this.data) return false;
-    const data = this.data,
-      id = edit.itemId,
-      prior = data.items.find((i) => i.id === id);
-    const command = {
-      ...edit,
-      itemId: edit.op === "setRootSort" ? this.current.id : id,
-      baseVersion:
-        edit.op === "setRootSort"
-          ? (data.sortVersion ?? "1")
-          : (prior?.version ?? "0"),
-      mutationId: uuid(),
-    } as RequestCommand;
+    return this.commitEdits([edit], file);
+  }
+  override enqueueMany(edits: Edit[]) {
+    return this.commitEdits(edits);
+  }
+  private commitEdits(edits: Edit[], file?: File) {
+    if (!edits.length || !this.editable || !this.current || !this.data)
+      return false;
     const fail = (msg: string) => {
       this.message = msg;
       this.draw();
       return false;
     };
-    if (command.op !== "upload" && !commandSchema.safeParse(command).success)
-      return fail("Check the field value or text length.");
-    const tree = indexTree(data);
-    if (
-      command.op !== "setRootSort" &&
-      (createsItem(command) ? !!prior : !prior)
-    )
-      return false;
-    if (
-      "parentId" in command.data &&
-      command.data.parentId &&
-      (!tree.visible.has(command.data.parentId) ||
-        wouldCycle(tree.visible, id, command.data.parentId))
-    )
-      return false;
-    if (
-      "targetId" in command.data &&
-      command.data.targetId &&
-      (id === command.data.targetId || !tree.visible.has(command.data.targetId))
-    )
-      return false;
-    const time = Date.now();
-    const next = apply(data, command, undefined, time);
-    if (next === data)
-      return fail(
-        "This position is unavailable. Choose another gap or move a nearby item.",
-      );
-    const now = new Date(time).toISOString();
+    let next = this.data;
+    let visible = indexTree(next).visible;
     const timestamps = { ...this.current.timestamps };
-    if (command.op === "setSort" || command.op === "setRootSort")
-      for (const x of command.data.reset ?? [])
-        timestamps[x.id] = { ...timestamps[x.id], updatedAt: now };
-    if (command.op === "setRootSort") {
-      next.sortVersion = String(BigInt(data.sortVersion ?? "1") + 1n);
-      next.revision = String(BigInt(data.revision) + 1n);
-      this.current = {
-        ...this.current,
-        data: next,
-        login: undefined,
-        autoMerge: undefined,
-        timestamps,
-      };
-      this.data = next;
-      this.persist();
-      this.draw();
-      return true;
-    }
-    const row = next.items.find((i) => i.id === id)!;
-    // Upload and removals reuse the old item. Never mutate a saved snapshot.
-    const updated = {
-      ...row,
-      version: String(BigInt(row.version) + 1n),
-      completedAt: row.taskStatus === "done" ? (row.completedAt ?? now) : null,
-    };
-    next.items = next.items.map((i) => (i.id === id ? updated : i));
-    next.revision = String(BigInt(data.revision) + 1n);
     let hashes = this.current.hashes;
-    let uploadId: string | undefined;
-    try {
-      if (command.op === "upload") {
-        if (!file) return false;
-        const info = fileInfo(file, id);
-        uploadId = info.id;
-        next.attachments = [...next.attachments, info];
-        hashes = { ...hashes, [info.id]: command.data.digest };
-      } else if (command.op === "removeAttachment") {
-        hashes = { ...hashes };
-        delete hashes[command.data.attachmentId];
+    let undo = this.meta.undo;
+    let upload: { id: string; file: File } | undefined;
+    const time = Date.now();
+    const now = new Date(time).toISOString();
+    for (const edit of edits) {
+      if (edit.op === "upload" && edits.length > 1) return false;
+      const id = edit.itemId;
+      const prior = next.items.find((i) => i.id === id);
+      const command = {
+        ...edit,
+        itemId: edit.op === "setRootSort" ? this.current.id : id,
+        baseVersion:
+          edit.op === "setRootSort"
+            ? (next.sortVersion ?? "1")
+            : (prior?.version ?? "0"),
+        mutationId: uuid(),
+      } as RequestCommand;
+      if (command.op !== "upload" && !commandSchema.safeParse(command).success)
+        return fail("Check the field value or text length.");
+      if (
+        command.op !== "setRootSort" &&
+        (createsItem(command) ? !!prior : !prior)
+      )
+        return false;
+      if (
+        "parentId" in command.data &&
+        command.data.parentId &&
+        (!visible.has(command.data.parentId) ||
+          wouldCycle(visible, id, command.data.parentId))
+      )
+        return false;
+      if (
+        "targetId" in command.data &&
+        command.data.targetId &&
+        (id === command.data.targetId || !visible.has(command.data.targetId))
+      )
+        return false;
+      const applied = apply(next, command, undefined, time);
+      if (applied === next)
+        return fail(
+          "This position is unavailable. Choose another gap or move a nearby item.",
+        );
+      if (command.op === "setSort" || command.op === "setRootSort")
+        for (const x of command.data.reset ?? [])
+          timestamps[x.id] = { ...timestamps[x.id], updatedAt: now };
+      if (command.op === "setRootSort") {
+        applied.sortVersion = String(BigInt(next.sortVersion ?? "1") + 1n);
+        next = applied;
+        continue;
       }
-      validateSize(next);
-    } catch (error) {
-      return fail((error as Error).message);
-    }
-    if (!hasContent(next, id) && command.op !== "setText")
-      return fail("Add other content before removing the last field or file.");
-    if (uploadId && file) this.unsaved.set(uploadId, file);
-    const undo =
-      command.op === "setArchived"
-        ? command.data.archived
+      const row = applied.items.find((i) => i.id === id)!;
+      // Upload and removals reuse the old item. Never mutate a saved snapshot.
+      const updated = {
+        ...row,
+        version: String(BigInt(row.version) + 1n),
+        completedAt:
+          row.taskStatus === "done" ? (row.completedAt ?? now) : null,
+      };
+      applied.items = applied.items.map((i) => (i.id === id ? updated : i));
+      try {
+        if (command.op === "upload") {
+          if (!file) return false;
+          const info = fileInfo(file, id);
+          upload = { id: info.id, file };
+          applied.attachments = [...applied.attachments, info];
+          hashes = { ...hashes, [info.id]: command.data.digest };
+        } else if (command.op === "removeAttachment") {
+          hashes = { ...hashes };
+          delete hashes[command.data.attachmentId];
+        }
+        validateSize(applied);
+      } catch (error) {
+        return fail((error as Error).message);
+      }
+      if (createsItem(command) && !hasContent(applied, id))
+        return fail("Add text, a field, a link, or a file to save a new item.");
+      if (command.op === "setArchived") {
+        undo = command.data.archived
           ? { id, version: updated.version }
-          : undefined
-        : this.meta.undo;
+          : undefined;
+        if (!command.data.archived) {
+          this.onNotify?.({
+            type: "show",
+            id: "branch-restored",
+            variant: "success",
+            message: "Branch restored.",
+          });
+        }
+      }
+      timestamps[id] = {
+        createdAt: timestamps[id]?.createdAt ?? now,
+        updatedAt: now,
+      };
+      if (command.op === "setArchived") {
+        visible = indexTree(applied).visible;
+      } else if (createsItem(command) || command.op === "move") {
+        if (updated.archived || (command.op === "move" && !visible.has(id)))
+          visible = indexTree(applied).visible;
+        else visible.set(id, updated);
+      }
+      next = applied;
+    }
+    next = { ...next, revision: String(BigInt(this.data.revision) + 1n) };
+    if (upload) this.unsaved.set(upload.id, upload.file);
     this.current = {
       ...this.current,
       data: next,
@@ -394,30 +409,10 @@ export class GuestSync extends Sync {
       autoMerge: undefined,
       undo,
       hashes,
-      timestamps: {
-        ...timestamps,
-        [id]: {
-          createdAt: this.current.timestamps[id]?.createdAt ?? now,
-          updatedAt: now,
-        },
-      },
+      timestamps,
     };
     this.meta.undo = undo;
     this.data = next;
-    const linked = new Set([
-      ...next.links.map((l) => l.sourceId),
-      ...next.attachments.map((f) => f.itemId),
-    ]);
-    this.invalid = next.items.some(
-      (i) =>
-        !linked.has(i.id) &&
-        !i.body.trim() &&
-        i.numberValue === null &&
-        !i.taskStatus &&
-        !i.dateValue,
-    )
-      ? "An item needs content. Add text, a field, a link or a file to save."
-      : "";
     this.message = "";
     this.persist();
     this.draw();

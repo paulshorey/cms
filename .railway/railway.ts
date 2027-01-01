@@ -31,7 +31,13 @@ export default defineRailway((ctx) => {
     region: "iad",
   });
   const web = service("apps/web", {
-    source: { repo: "paulshorey/cms", branch },
+    // The SDK drops checkSuites from shorthand sources without an explicit type.
+    source: {
+      type: "github",
+      repo: "paulshorey/cms",
+      branch,
+      checkSuites: true,
+    },
     env: {
       OWNER_PASSWORD: preserve(),
       SESSION_SECRET: preserve(),
@@ -67,6 +73,7 @@ export default defineRailway((ctx) => {
     },
     deploy: {
       preDeployCommand: ["pnpm db:migrate"],
+      preDeployTimeoutSeconds: 300,
       startCommand: "pnpm start",
       healthcheckPath: "/api/health",
       healthcheckTimeout: 60,

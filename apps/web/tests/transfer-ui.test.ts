@@ -1,3 +1,4 @@
+import { headerAction, pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -69,10 +70,10 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
   };
   await button("Sign in").click();
   await page.getByRole("status").filter({ hasText: "Synced" }).waitFor();
-  await button("Backup & restore").click();
+  await headerAction(page, "Backup & restore");
   const workspacePicker = dialog.getByLabel("Workspace to back up");
   await workspacePicker.focus();
-  await workspacePicker.selectOption(w);
+  await pick(dialog, "Workspace to back up", w);
   assert(await workspacePicker.evaluate((el) => document.activeElement === el));
   await page.route("**/transfers/*/export", (route) => route.abort(), {
     times: 1,
@@ -87,14 +88,18 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
   await page.reload();
   await page.getByRole("status").filter({ hasText: "Synced" }).waitFor();
   assert.equal(await dialog.count(), 0);
-  await button("Backup & restore").click();
-  await workspacePicker.selectOption(w);
+  await headerAction(page, "Backup & restore");
+  await pick(dialog, "Workspace to back up", w);
   await shot("header");
   await action("Prepare backup").click();
   await dialog.getByText(/Travel · revision 0/).waitFor();
   await close();
-  await button("Backup").click();
-  assert.equal(await dialog.locator("select").count(), 0);
+  await page.locator("main button.item-options").click();
+  await page
+    .getByRole("dialog", { name: /^Options for / })
+    .getByRole("button", { name: "Backup branch", exact: true })
+    .click();
+  assert.equal(await dialog.locator(".picker-trigger").count(), 0);
   await action("Prepare backup").click();
   const downloadZip = dialog.getByRole("button", { name: /Download ZIP/ });
   await page.route(
@@ -142,10 +147,10 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
     200,
     "PUT",
   );
+  await page.locator("nav .row").nth(1).locator("button.item-options").click();
   await page
-    .locator("nav .row")
-    .nth(1)
-    .getByRole("button", { name: "Restore under item" })
+    .getByRole("dialog", { name: /^Options for / })
+    .getByRole("button", { name: "Restore under item", exact: true })
     .click();
   await dialog.getByLabel("Select backup ZIP").setInputFiles(archive);
   await action("Preview restore").click();
@@ -169,7 +174,7 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
   await consent.waitFor();
   assert.equal(await consent.isChecked(), false);
   assert.equal(await restoreCopy.isDisabled(), true);
-  assert.equal(await dialog.locator("select").count(), 0);
+  assert.equal(await dialog.locator(".picker-trigger").count(), 0);
   assert.match(await dialog.innerText(), /Personal \/ Trip \/ Tickets/);
   await shot("restore");
   await page.setViewportSize({ width: 375, height: 780 });
@@ -192,9 +197,9 @@ test("workspace selection, contextual branch ZIP, offline reading, lost acknowle
   assert.equal(snapshot.items.length, 4);
   assert(snapshot.items.some((i) => i.body === "Trip" && i.parentId === b));
   await close();
-  await button("Backup & restore").click();
+  await headerAction(page, "Backup & restore");
   await action("Restore").click();
-  await dialog.getByLabel("Restore into workspace").selectOption(w);
+  await pick(dialog, "Restore into workspace", w);
   await dialog.getByLabel("Select backup ZIP").setInputFiles(archive);
   await action("Preview restore").click();
   await action("Make another copy").waitFor();

@@ -1,3 +1,4 @@
+import { Picker } from "./picker";
 import { useEffect, useState } from "react";
 import type {
   Identity,
@@ -90,23 +91,22 @@ export function Restore({
         {!choice.parent && source.rows.length > 1 && (
           <label>
             Content to restore
-            <select
+            <Picker
+              label="Content to restore"
+              searchable
               value={choice.root ?? ""}
-              onChange={(e) =>
-                set({
-                  ...choice,
-                  root: e.target.value || null,
-                  keepHidden: true,
-                })
+              onSelect={(root) =>
+                set({ ...choice, root: root || null, keepHidden: true })
               }
-            >
-              <option value="">All items in {source.name}</option>
-              {source.rows.map((r) => (
-                <option key={r.ref} value={r.ref}>
-                  {indent(r.depth) + r.label + (r.hidden ? " · Archived" : "")}
-                </option>
-              ))}
-            </select>
+              options={[
+                { id: "", label: "All items in " + source.name },
+                ...source.rows.map((r) => ({
+                  id: r.ref,
+                  label:
+                    indent(r.depth) + r.label + (r.hidden ? " · Archived" : ""),
+                })),
+              ]}
+            />
           </label>
         )}
         {inherited && (

@@ -2,13 +2,30 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
+import { headerAction, openAccountMenu } from "./picker.ts";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Snapshot } from "@cms/core/model";
+const HEADER_MENU_ITEMS = new Set([
+  "Sync",
+  "Backup & restore",
+  "API keys",
+  "API docs",
+  "Account",
+  "Sign out",
+]);
 const click = (p: Page, name: string) =>
-  p.getByRole("button", { name, exact: true }).first().click();
+  HEADER_MENU_ITEMS.has(name)
+    ? headerAction(p, name)
+    : p.getByRole("button", { name, exact: true }).first().click();
+async function chooseItemOption(p: Page, name: string) {
+  await p.locator("main button.item-options").click();
+  const menu = p.getByRole("dialog", { name: /^Options for / });
+  await menu.waitFor();
+  await menu.getByRole("button", { name, exact: true }).click();
+}
 const input = (p: Page) => p.getByLabel("Text", { exact: true });
 async function status(p: Page, text: string) {
   await p
@@ -26,7 +43,11 @@ async function enter(p: Page, origin: string, password: string) {
   await status(p, "Synced · Available offline");
 }
 async function create(p: Page, text: string, action = "+ New item") {
-  await click(p, action);
+  if (action === "+ Child" || action === "+ Sibling") {
+    await chooseItemOption(p, action);
+  } else {
+    await click(p, action);
+  }
   await input(p).fill(text);
 }
 test("T06,11,16 · offline standalone restart, tabs and lost upload response", async (t) => {
@@ -46,8 +67,11 @@ test("T06,11,16 · offline standalone restart, tabs and lost upload response", a
   await create(p, "Renew passport", "+ Child");
   const b = p.url().split("/").pop()!;
   await click(p, "Japan trip");
-  await click(p, "Link to");
-  await click(p, "Japan trip / Renew passport");
+  await chooseItemOption(p, "Link to…");
+  await p
+    .getByRole("dialog", { name: "Link to" })
+    .getByRole("button", { name: "Japan trip / Renew passport", exact: true })
+    .click();
   await input(p).fill("Japan trip 2027");
   await status(p, "Saved on this device");
   const url = p.url();
@@ -98,7 +122,7 @@ test("T06,11,16 · offline standalone restart, tabs and lost upload response", a
   const after = await user.call(user.path + "/items/" + a);
   assert.equal(after.attachments.length, 1);
   assert.equal(after.body, "Typed while uploading");
-  await click(p, "Archive");
+  await chooseItemOption(p, "Archive");
   await status(p, "Synced");
   await p.reload();
   await click(p, "Undo");
@@ -109,28 +133,32 @@ test("T07,08,13,15 · delayed writes, stale text, move followed by text, hidden 
   const { origin, password, client } = await fixture(t);
   const browser = await chromium.launch();
   t.after(async () => browser.close());
-  const p = await browser.newPage(),
-    other = await browser.newPage();
+  const p = await browser.newPage();
   const user = await client("paul");
+  const remote = async (itemId: string, op: string, data: object) => {
+    const item = await user.call(user.path + "/items/" + itemId);
+    await user.call(user.path + "/commands", {
+      itemId,
+      op,
+      data,
+      baseVersion: item.version,
+      mutationId: randomUUID(),
+    });
+  };
   await enter(p, origin, password);
   await create(p, "Parent");
   await status(p, "Synced");
   await create(p, "Child", "+ Child");
   await status(p, "Synced");
   const id = p.url().split("/").pop()!;
-  await enter(other, origin, password);
-  await other.goto(p.url());
-  await status(other, "Synced");
-  await input(other).fill("Other device");
-  await status(other, "Synced");
+  await remote(id, "setText", { body: "Other device" });
   await input(p).fill("My draft");
   await status(p, "Review needed");
   assert.equal(
     await p.getByLabel("Current", { exact: true }).inputValue(),
     "Other device",
   );
-  await input(other).fill("Third save");
-  await status(other, "Synced");
+  await remote(id, "setText", { body: "Third save" });
   await click(p, "Keep mine");
   await p
     .getByLabel("Current", { exact: true })
@@ -165,20 +193,13 @@ test("T07,08,13,15 · delayed writes, stale text, move followed by text, hidden 
   await status(p, "Synced");
   assert.equal(await input(p).inputValue(), "Late");
   await p.context().setOffline(true);
-  await click(p, "Move under");
-  await click(p, "Workspace root");
+  await chooseItemOption(p, "Move under…");
+  await p
+    .getByRole("dialog", { name: "Move under" })
+    .getByRole("button", { name: "Workspace root", exact: true })
+    .click();
   await input(p).fill("Moved draft");
   await status(p, "Saved on this device");
-  const remote = async (itemId: string, op: string, data: object) => {
-    const item = await user.call(user.path + "/items/" + itemId);
-    await user.call(user.path + "/commands", {
-      itemId,
-      op,
-      data,
-      baseVersion: item.version,
-      mutationId: randomUUID(),
-    });
-  };
   await remote(id, "setText", { body: "Changed elsewhere" });
   await p.context().setOffline(false);
   await click(p, "Sync");
@@ -244,16 +265,11 @@ test("cancelling rejected operations preserves later text and orphaned drafts", 
   await input(p).fill("Later valid edit");
   await status(p, "Saved on this device");
   release();
-  await p.getByRole("heading", { name: /content required/ }).waitFor();
-  await p.reload();
-  await click(p, "Cancel operation");
-  await p.getByRole("heading", { name: /stale version/ }).waitFor();
-  assert.equal(
-    await p.getByLabel("Mine", { exact: true }).inputValue(),
-    "Later valid edit",
-  );
-  await click(p, "Keep mine");
   await status(p, "Synced");
+  assert.equal(
+    await p.getByRole("heading", { name: /content required/ }).count(),
+    0,
+  );
   assert.equal(
     (await user.call(user.path + "/items/" + id)).body,
     "Later valid edit",
@@ -261,6 +277,8 @@ test("cancelling rejected operations preserves later text and orphaned drafts", 
 
   await p.context().setOffline(true);
   await create(p, "Initial child", "+ Child");
+  await create(p, "Independent root");
+  await click(p, "Initial child");
   await input(p).fill("Recoverable child draft");
   await status(p, "Saved on this device");
   const parent = await user.call(user.path + "/items/" + id);
@@ -281,6 +299,11 @@ test("cancelling rejected operations preserves later text and orphaned drafts", 
   assert.equal(
     await p.getByLabel("Mine", { exact: true }).inputValue(),
     "Recoverable child draft",
+  );
+  assert(
+    ((await user.call(user.path + "/snapshot")) as Snapshot).items.some(
+      (i) => i.body === "Independent root",
+    ),
   );
 });
 
@@ -315,7 +338,11 @@ test("upload queued before creation is acknowledged preserves nested text", asyn
     },
     { times: 1 },
   );
-  await click(p, "Add child to Nested parent");
+  await click(p, "Options for Nested parent");
+  await p
+    .getByRole("dialog", { name: "Options for Nested parent" })
+    .getByRole("button", { name: "+ Child", exact: true })
+    .click();
   await input(p).fill("Original nested note");
   await started;
   const id = p.url().split("/").pop()!;
@@ -352,7 +379,9 @@ test("restore settles when another device archives it before read-back", async (
   const id = p.url().split("/").pop()!;
   await input(p).fill("Current text");
   await status(p, "Synced");
-  await click(p, "History");
+  await chooseItemOption(p, "History");
+  const historyDialog = p.getByRole("dialog", { name: "History" });
+  await historyDialog.waitFor();
   await p.route(
     "**/commands",
     async (route) => {
@@ -369,7 +398,9 @@ test("restore settles when another device archives it before read-back", async (
     },
     { times: 1 },
   );
-  await click(p, "Restore text v1");
+  await historyDialog
+    .getByRole("button", { name: "Restore text v1", exact: true })
+    .click();
   await p.getByRole("heading", { name: "Item unavailable" }).waitFor();
   await status(p, "Synced");
   assert.equal((await user.call(user.path + "/snapshot")).items.length, 0);
@@ -570,7 +601,12 @@ test("T10,11 · denied replay, expired session, quota failure and sign-out", asy
   await input(p).fill("Copy this draft");
   await status(p, "Not saved");
   assert.equal(await input(p).inputValue(), "Copy this draft");
-  assert(await p.getByText("Sign out").isDisabled());
+  const accountMenu = await openAccountMenu(p);
+  assert(
+    await accountMenu
+      .getByRole("button", { name: "Sign out", exact: true })
+      .isDisabled(),
+  );
 });
 
 test("stale archive undo retires cleanly on Use current, Keep mine, and remote unarchive across snapshot refreshes and workspace reopen", async (t) => {
@@ -587,7 +623,7 @@ test("stale archive undo retires cleanly on Use current, Keep mine, and remote u
   const idA = p.url().split("/").pop()!;
   const wsUrl = new URL(`/workspaces/${user.w}`, origin).href;
 
-  await click(p, "Archive");
+  await chooseItemOption(p, "Archive");
   await status(p, "Synced");
   await p.getByText("Branch archived").waitFor();
 
@@ -644,7 +680,7 @@ test("stale archive undo retires cleanly on Use current, Keep mine, and remote u
   await status(p, "Synced");
   const idB = p.url().split("/").pop()!;
 
-  await click(p, "Archive");
+  await chooseItemOption(p, "Archive");
   await status(p, "Synced");
   await p.getByText("Branch archived").waitFor();
 
@@ -693,7 +729,7 @@ test("stale archive undo retires cleanly on Use current, Keep mine, and remote u
 
   // 3. Archive item B again, restore it from another client before clicking Undo, and verify Sync retires the stale Undo banner!
   await click(p, "Item B restored via Keep mine");
-  await click(p, "Archive");
+  await chooseItemOption(p, "Archive");
   await status(p, "Synced");
   await p.getByText("Branch archived").waitFor();
   await user.call(`${user.path}/commands`, {
@@ -709,4 +745,314 @@ test("stale archive undo retires cleanly on Use current, Keep mine, and remote u
     .getByRole("button", { name: "Item B restored via Keep mine", exact: true })
     .waitFor();
   assert.equal(await p.getByText("Branch archived").count(), 0);
+});
+
+test("floating toasts, debounced autosave, empty existing items, and beforeunload guard", async (t) => {
+  const { origin, password, client } = await fixture(t);
+  const user = await client("paul");
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const p = await browser.newPage();
+  await enter(p, origin, password);
+
+  // 1. Debounced autosave: rapid edits on a new item coalesce into a single create POST.
+  let commandPosts = 0;
+  p.on("request", (req) => {
+    if (
+      req.method() === "POST" &&
+      req.url().includes("/api/v1/workspaces/") &&
+      req.url().endsWith("/commands")
+    ) {
+      commandPosts++;
+    }
+  });
+  await click(p, "+ New item");
+  await input(p).fill("Draft 1");
+  await new Promise((r) => setTimeout(r, 400));
+  await input(p).fill("Draft 12");
+  await new Promise((r) => setTimeout(r, 400));
+  await input(p).fill("Draft 123");
+  await new Promise((r) => setTimeout(r, 400));
+  await input(p).fill("Final debounced text");
+  assert.equal(
+    commandPosts,
+    0,
+    "Autosave must not fire while user is still typing within debounce window",
+  );
+  await status(p, "Synced");
+  assert.equal(
+    commandPosts,
+    1,
+    "Rapid typing on a new item should coalesce into one create command",
+  );
+  const idA = p.url().split("/").pop()!;
+
+  // 1b. Typing into a NEW item and deleting all text BEFORE it saves reverts to an unsaved blank draft
+  // and does NOT create an empty item on the server.
+  const postsBeforeCancelledNew = commandPosts;
+  await click(p, "+ New item");
+  await input(p).fill("Oops typo");
+  await input(p).fill("");
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.equal(
+    commandPosts,
+    postsBeforeCancelledNew,
+    "Deleting text on a brand-new unsaved item must not save an empty item",
+  );
+  assert.equal((await user.call(user.path + "/snapshot")).items.length, 1);
+
+  // Create a second item to verify editing multiple items cleanly.
+  await create(p, "Second item");
+  await status(p, "Synced");
+  const idB = p.url().split("/").pop()!;
+
+  // 2. Deleting all text on an ALREADY-SAVED existing item autosaves cleanly (no content_required error/toast).
+  await click(p, "Final debounced text");
+  await input(p).fill("");
+  await status(p, "Synced");
+  assert.equal(
+    await p.locator('[data-toast-id="content-required"]').count(),
+    0,
+  );
+  assert.equal(await p.getByRole("heading", { name: /Review / }).count(), 0);
+  assert.equal(await input(p).inputValue(), "");
+  assert(await input(p).isEditable());
+  assert.equal((await user.call(user.path + "/items/" + idA)).body, "");
+
+  // Reloading after clearing text shows NO beforeunload prompt and preserves the empty saved item as "Untitled".
+  let beforeUnloadCount = 0;
+  const onDialog = async (d: {
+    type: () => string;
+    dismiss: () => Promise<void>;
+  }) => {
+    if (d.type() === "beforeunload") {
+      beforeUnloadCount++;
+      await d.dismiss();
+    }
+  };
+  p.on("dialog", onDialog);
+  await p.reload();
+  await status(p, "Synced");
+  assert.equal(
+    beforeUnloadCount,
+    0,
+    "Expected no beforeunload prompt once cleared existing item is synced",
+  );
+  await p.getByRole("button", { name: "Untitled", exact: true }).waitFor();
+  assert.equal(await input(p).inputValue(), "");
+
+  // Typing new text into the emptied item triggers beforeunload during debounce and syncs cleanly!
+  await input(p).fill("Recovered text");
+  await p.reload({ timeout: 2000 }).catch(() => {});
+  assert(
+    beforeUnloadCount >= 1,
+    "Expected beforeunload prompt while debounced text edit is unsaved",
+  );
+  await status(p, "Synced");
+  assert.equal(
+    (await user.call(user.path + "/items/" + idA)).body,
+    "Recovered text",
+  );
+
+  // Once synced, reloading triggers NO beforeunload prompt!
+  const beforeUnloadWhenClean = beforeUnloadCount;
+  await p.reload();
+  await status(p, "Synced");
+  assert.equal(
+    beforeUnloadCount,
+    beforeUnloadWhenClean,
+    "Expected no beforeunload prompt when all changes are synced",
+  );
+
+  // Uncommitted Number field triggers beforeunload before blur; clearing text AND clearing Number both save cleanly!
+  await p.getByPlaceholder("0.00").click();
+  await p.getByPlaceholder("0.00").fill("99");
+  const beforeUnloadWhileNumberDirty = beforeUnloadCount;
+  await p.reload({ timeout: 2000 }).catch(() => {});
+  assert(
+    beforeUnloadCount > beforeUnloadWhileNumberDirty,
+    "Expected beforeunload prompt while Number input has uncommitted change",
+  );
+  await p.getByPlaceholder("0.00").blur();
+  await status(p, "Synced");
+  await input(p).fill("");
+  await status(p, "Synced");
+  assert.equal((await user.call(user.path + "/items/" + idA)).body, "");
+  assert.equal(
+    (await user.call(user.path + "/items/" + idA)).numberValue,
+    "99",
+  );
+
+  // Clearing the last scalar field on an existing item also saves cleanly!
+  await click(p, "Second item");
+  await p.getByPlaceholder("0.00").fill("7");
+  await p.getByPlaceholder("0.00").blur();
+  await status(p, "Synced");
+  await input(p).fill("");
+  await status(p, "Synced");
+  await p.getByPlaceholder("0.00").fill("");
+  await p.getByPlaceholder("0.00").blur();
+  await status(p, "Synced");
+  assert.equal(
+    await p.locator('[data-toast-id="content-required"]').count(),
+    0,
+  );
+  const itemBAfter = await user.call(user.path + "/items/" + idB);
+  assert.equal(itemBAfter.body, "");
+  assert.equal(itemBAfter.numberValue, null);
+
+  // Clearing text while a new item's create is already in-flight saves the cleared text right behind create.
+  let releaseCreate!: () => void;
+  let createStarted!: () => void;
+  const createGate = new Promise<void>((ok) => {
+    releaseCreate = ok;
+  });
+  const createHit = new Promise<void>((ok) => {
+    createStarted = ok;
+  });
+  await p.route(
+    "**/commands",
+    async (route) => {
+      const response = await route.fetch();
+      createStarted();
+      await createGate;
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  await click(p, "+ New item");
+  await input(p).fill("Inflight create");
+  const idC = p.url().split("/").pop()!;
+  await createHit;
+  try {
+    await input(p).fill("");
+    await status(p, "Saved on this device");
+  } finally {
+    releaseCreate();
+  }
+  await status(p, "Synced");
+  assert.equal(await input(p).inputValue(), "");
+  assert.equal((await user.call(user.path + "/items/" + idC)).body, "");
+  const beforeUnloadAfterInflight = beforeUnloadCount;
+  await p.reload();
+  await status(p, "Synced");
+  assert.equal(beforeUnloadCount, beforeUnloadAfterInflight);
+  assert.equal(await input(p).inputValue(), "");
+  p.off("dialog", onDialog);
+
+  // 4. Branch archived toast floats fixed, closes via X (and does not resurrect on reload), and Undo shows success toast!
+  await click(p, "99");
+  const topBeforeArchive = await p
+    .locator(".layout")
+    .evaluate((el) => el.getBoundingClientRect().top);
+  await chooseItemOption(p, "Archive");
+  await status(p, "Synced");
+  const archiveToast = p.locator('[data-toast-id="branch-archived"]');
+  await archiveToast.waitFor();
+  assert.equal(
+    await archiveToast.getAttribute("data-toast-variant"),
+    "warning",
+  );
+  const topWithArchiveToast = await p
+    .locator(".layout")
+    .evaluate((el) => el.getBoundingClientRect().top);
+  assert(Math.abs(topWithArchiveToast - topBeforeArchive) < 1);
+
+  // Dismiss via X -> closes immediately and stays gone across reload!
+  await archiveToast
+    .getByRole("button", { name: "Close notification" })
+    .click();
+  await archiveToast.waitFor({ state: "detached" });
+  await status(p, "Synced");
+  await p.reload();
+  await status(p, "Synced");
+  assert.equal(await p.getByText("Branch archived").count(), 0);
+
+  // Archive an empty item and click Undo -> restores branch and shows success toast!
+  await p
+    .locator('aside nav .row[data-item-id="' + idB + '"] button.title')
+    .click();
+  await chooseItemOption(p, "Archive");
+  await status(p, "Synced");
+  await archiveToast.waitFor();
+  await archiveToast.getByRole("button", { name: "Undo", exact: true }).click();
+  await archiveToast.waitFor({ state: "detached" });
+  await status(p, "Synced");
+  const restoredToast = p.locator('[data-toast-id="branch-restored"]');
+  await restoredToast.waitFor();
+  assert.equal(
+    await restoredToast.getAttribute("data-toast-variant"),
+    "success",
+  );
+});
+
+test("toast auto-dismiss durations: 5s success, 10s warning with pause on hover, and 20s error", async (t) => {
+  const { origin, password } = await fixture(t);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const p = await browser.newPage();
+  await enter(p, origin, password);
+  await create(p, "Toast timing note");
+  await status(p, "Synced");
+
+  // Install fake clock after initial sign-in/sync so setTimeout/Date.now are deterministic.
+  await p.clock.install();
+
+  // 1. Warning toast ("Branch archived"): stays visible at 9.5s, pauses while hovered, auto-dismisses at 10s!
+  await chooseItemOption(p, "Archive");
+  const archiveToast = p.locator('[data-toast-id="branch-archived"]');
+  await archiveToast.waitFor();
+  await p.clock.runFor(6000);
+  assert.equal(await archiveToast.count(), 1);
+  // Hover pauses auto-dismiss even across 10s of elapsed time.
+  await archiveToast.hover();
+  await p.clock.runFor(12000);
+  assert.equal(await archiveToast.count(), 1);
+  // Move pointer away -> resumes remaining ~4s.
+  await p.mouse.move(5, 5);
+  await p.clock.runFor(3500);
+  assert.equal(await archiveToast.count(), 1);
+  await p.clock.runFor(600);
+  await archiveToast.waitFor({ state: "detached" });
+
+  // Wait for sync/IndexedDB persist of dismissed undo, then verify reload does NOT resurrect it.
+  await p.clock.runFor(500);
+
+  // 2. Success toast ("Branch restored."): stays visible at 4.5s, auto-dismisses at 5s!
+  await create(p, "Restore timing note");
+  await p.clock.runFor(2500);
+  await status(p, "Synced");
+  await chooseItemOption(p, "Archive");
+  await archiveToast.waitFor();
+  await archiveToast.getByRole("button", { name: "Undo", exact: true }).click();
+  const restoredToast = p.locator('[data-toast-id="branch-restored"]');
+  await restoredToast.waitFor();
+  await p.clock.runFor(4500);
+  assert.equal(await restoredToast.count(), 1);
+  await p.clock.runFor(600);
+  await restoredToast.waitFor({ state: "detached" });
+
+  // 3. Error toast (workspace creation failure): stays visible at 19.5s, auto-dismisses at 20s!
+  await p.route("**/api/v1/workspaces", async (route) => {
+    if (route.request().method() === "POST") {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "server_error" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await click(p, "Workspace");
+  const name = p.getByLabel("Find or create workspace");
+  await name.fill("Failing Space");
+  await name.press("Enter");
+  const errorToast = p.locator('[data-toast-id="workspace-create-error"]');
+  await errorToast.waitFor();
+  assert.equal(await errorToast.getAttribute("data-toast-variant"), "error");
+  await p.clock.runFor(19500);
+  assert.equal(await errorToast.count(), 1);
+  await p.clock.runFor(600);
+  await errorToast.waitFor({ state: "detached" });
 });

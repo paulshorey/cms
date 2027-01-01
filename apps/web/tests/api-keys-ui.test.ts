@@ -1,3 +1,4 @@
+import { headerAction, pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -14,11 +15,23 @@ const sampleSmsConfig: SmsConfig = {
   to: "+15557654321",
 };
 
+const HEADER_MENU_ITEMS = new Set([
+  "Sync",
+  "Backup & restore",
+  "API keys",
+  "API docs",
+  "Account",
+  "Sign out",
+]);
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
-const click = (p: Page, name: string) => button(p, name).click();
+const click = (p: Page, name: string) =>
+  HEADER_MENU_ITEMS.has(name) ? headerAction(p, name) : button(p, name).click();
 const load = (p: Page) =>
-  p.getByRole("status").filter({ hasText: "Synced" }).waitFor();
+  p
+    .getByRole("status")
+    .filter({ hasText: /Synced|Read only · another device/ })
+    .waitFor();
 
 test("API keys & Account security UI: password confirmation, subtree scoping, key rotation, active session revocation, and password change", async (t) => {
   const { origin, db, password, client } = await fixture(t, {
@@ -110,7 +123,7 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
     }
     await route.continue();
   });
-  await p.getByLabel("Workspace", { exact: true }).selectOption(websiteId);
+  await pick(p, "Workspace", websiteId);
   await load(p);
   failSubtreeSnapOnce = true;
   await click(p, "API keys");
@@ -127,7 +140,7 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
 
   // Attempting to create without retrying or checking explicit full-workspace confirmation is blocked.
   await dialog.getByLabel("Key name").fill("Blog Agent");
-  await dialog.getByLabel("Permission").selectOption("write");
+  await pick(dialog, "Permission", "write");
   await dialog.getByLabel("Current password").fill(password);
   await dialog
     .getByRole("button", { name: "Create API key", exact: true })
@@ -141,10 +154,10 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   await dialog
     .getByRole("button", { name: "Retry loading items", exact: true })
     .click();
-  await dialog.getByLabel("Subtree scope").selectOption(blogBranchId);
+  await pick(dialog, "Subtree scope", blogBranchId);
 
   // Wrong current password rejected before minting a key
-  await dialog.getByLabel("Expiration").selectOption("30");
+  await pick(dialog, "Expiration", "30");
   await dialog.getByLabel("Current password").fill("wrong-password");
   await dialog
     .getByRole("button", { name: "Create API key", exact: true })
@@ -441,9 +454,16 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await click(p, "Sync");
   await click(p, "Published by Blog Agent");
-  await click(p, "History");
-  await p.getByText(/via Blog Agent/).waitFor();
-  await click(p, "Close history");
+  await p.locator("main button.item-options").click();
+  await p
+    .getByRole("dialog", { name: /^Options for / })
+    .getByRole("button", { name: "History", exact: true })
+    .click();
+  const historyDialog = p.getByRole("dialog", { name: "History" });
+  await historyDialog.getByText(/via Blog Agent/).waitFor();
+  await historyDialog
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
 
   // 3. Open Account & security modal at 390px width, inspect 3 active sessions (fixture client + p + p2),
   // revoke one session directly, then change password + revoke API keys!
@@ -652,7 +672,7 @@ test("API keys & Account UI preserve freshly minted plaintext tokens against out
   await p.unroute("**/api/v1/api-keys");
 
   // --- 3. Confirmation password consumption on unavailable subtree (404) & api_key_limit (422) & already-revoked rotation (409) ---
-  await dialog.getByLabel("Subtree scope").selectOption(subBranchId);
+  await pick(dialog, "Subtree scope", subBranchId);
   // Archive subBranchId on the server so creation fails 404 unavailable AFTER valid password submission!
   await other.call(`${other.path}/commands`, {
     op: "setArchived",
@@ -673,7 +693,7 @@ test("API keys & Account UI preserve freshly minted plaintext tokens against out
     "unavailable subtree failure must consume currentPassword",
   );
   // Submitting again without re-entering password is blocked by the empty required password input (no POST sent)!
-  await dialog.getByLabel("Subtree scope").selectOption("");
+  await pick(dialog, "Subtree scope", "");
   assert.equal(
     await dialog
       .getByLabel("Current password")
@@ -1345,7 +1365,7 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
 
   await click(p, "API keys");
   const dialog = p.getByRole("dialog", { name: "API keys" });
-  await dialog.getByLabel("Subtree scope").selectOption(blogId);
+  await pick(dialog, "Subtree scope", blogId);
   await dialog.getByLabel("Current password").fill(password);
   await dialog
     .getByTestId("grant-summary")
@@ -1365,13 +1385,19 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
     .filter({ hasText: /2 workspaces/ })
     .waitFor();
   await secondCheckbox.uncheck();
-  assert.equal(await dialog.getByLabel("Subtree scope").inputValue(), blogId);
+  assert.equal(
+    await dialog.getByLabel("Subtree scope").getAttribute("value"),
+    blogId,
+  );
 
   // Toggle All workspaces on/off and Permission Read -> Read & write -> Blog Branch restriction still survives!
   await dialog.getByLabel("All workspaces in this account").check();
   await dialog.getByLabel("All workspaces in this account").uncheck();
-  await dialog.getByLabel("Permission").selectOption("write");
-  assert.equal(await dialog.getByLabel("Subtree scope").inputValue(), blogId);
+  await pick(dialog, "Permission", "write");
+  assert.equal(
+    await dialog.getByLabel("Subtree scope").getAttribute("value"),
+    blogId,
+  );
   await dialog
     .getByTestId("grant-summary")
     .filter({
@@ -1414,7 +1440,10 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
   await dialog
     .getByRole("button", { name: "Retry loading items", exact: true })
     .click();
-  assert.equal(await dialog.getByLabel("Subtree scope").inputValue(), blogId);
+  assert.equal(
+    await dialog.getByLabel("Subtree scope").getAttribute("value"),
+    blogId,
+  );
 
   // 3. If blogId was archived before rediscovery, creation is blocked until an explicit new scope (docsId) is chosen!
   await paul.call(`${paul.path}/commands`, {
@@ -1441,7 +1470,7 @@ test("API keys UI preserves per-workspace subtree selection across form changes 
 
   // Select docsId explicitly, fail the post-creation GET /api-keys refresh on this first-ever key creation,
   // and verify the issued credential is acknowledged, copyable, and never reported as zero active keys!
-  await dialog.getByLabel("Subtree scope").selectOption(docsId);
+  await pick(dialog, "Subtree scope", docsId);
   let capturedCreatePayload: Record<string, unknown> | undefined;
   let failGetAfterFirstCreate = true;
   await p.route("**/api/v1/api-keys", async (route) => {
@@ -2280,8 +2309,8 @@ test("failed rotation on an archived subtree root preserves the displayed plaint
   await click(p, "API keys");
   const dialog = p.getByRole("dialog", { name: "API keys" });
   await dialog.getByLabel("Key name").fill("Live Subtree Key");
-  await dialog.getByLabel("Permission").selectOption("write");
-  await dialog.getByLabel("Subtree scope").selectOption(branchId);
+  await pick(dialog, "Permission", "write");
+  await pick(dialog, "Subtree scope", branchId);
   await dialog.getByLabel("Current password").fill(password);
   await dialog
     .getByRole("button", { name: "Create API key", exact: true })
@@ -2497,10 +2526,9 @@ test("API keys and Account & security modals block Close and Escape dismissal wh
   // --- 1. Duplicate subtree labels show short IDs in picker and full ancestor path + short ID in Effective grant ---
   await click(p, "API keys");
   const keyDialog = p.getByRole("dialog", { name: "API keys" });
-  await keyDialog.getByLabel("Subtree scope").selectOption(projB);
+  await pick(keyDialog, "Subtree scope", projB);
   const selectedOptText = await keyDialog
     .getByLabel("Subtree scope")
-    .locator(`option[value="${projB}"]`)
     .textContent();
   assert.match(
     selectedOptText ?? "",
@@ -3992,8 +4020,8 @@ test("background workspace membership promotions never silently widen a subtree 
   await workspacesGroup.getByLabel(/Confidential Beta/).check();
 
   // 2. Switch to Read & write -> Confidential Beta is viewer-only, so Publishing Alpha is the single writable workspace!
-  await dialog.getByLabel("Permission").selectOption("write");
-  await dialog.getByLabel("Subtree scope").selectOption(allowedSubtreeId);
+  await pick(dialog, "Permission", "write");
+  await pick(dialog, "Subtree scope", allowedSubtreeId);
   await dialog.getByLabel("Key name").fill("Scoped Alpha Writer");
   await dialog.getByLabel("Current password").fill(password);
   await dialog
@@ -4040,7 +4068,7 @@ test("background workspace membership promotions never silently widen a subtree 
     true,
   );
   assert.equal(
-    await dialog.getByLabel("Subtree scope").inputValue(),
+    await dialog.getByLabel("Subtree scope").getAttribute("value"),
     allowedSubtreeId,
   );
   await dialog
@@ -4423,7 +4451,7 @@ test("delayed key-creation responses preserve newer subtree drafts and backgroun
   await wsGroup.getByLabel(/Personal/).uncheck();
   await wsGroup.getByLabel(/Draft Guard Alpha/).check();
   await wsGroup.getByLabel(/Draft Guard Beta/).check();
-  await keyDialog.getByLabel("Permission").selectOption("write");
+  await pick(keyDialog, "Permission", "write");
 
   // 1a. Submit creation for Subtree Alpha; while delayed, switch Subtree scope to Subtree Bravo and prepare next draft!
   let releaseCreate1!: () => void;
@@ -4454,7 +4482,7 @@ test("delayed key-creation responses preserve newer subtree drafts and backgroun
     await route.continue();
   });
 
-  await keyDialog.getByLabel("Subtree scope").selectOption(subtreeA);
+  await pick(keyDialog, "Subtree scope", subtreeA);
   await keyDialog.getByLabel("Key name").fill("First Alpha Subtree Key");
   await keyDialog.getByLabel("Current password").fill(password);
   await keyDialog
@@ -4463,7 +4491,7 @@ test("delayed key-creation responses preserve newer subtree drafts and backgroun
   await create1Committed;
 
   // Before first response arrives, user selects Subtree Bravo and starts configuring Second Bravo Subtree Key!
-  await keyDialog.getByLabel("Subtree scope").selectOption(subtreeB);
+  await pick(keyDialog, "Subtree scope", subtreeB);
   await keyDialog.getByLabel("Key name").fill("Second Bravo Subtree Key");
   await keyDialog.getByLabel("Current password").fill(password);
 
@@ -4477,7 +4505,7 @@ test("delayed key-creation responses preserve newer subtree drafts and backgroun
 
   // Newer Subtree Bravo selection and new key name MUST survive (never reset to Entire workspace)!
   assert.equal(
-    await keyDialog.getByLabel("Subtree scope").inputValue(),
+    await keyDialog.getByLabel("Subtree scope").getAttribute("value"),
     subtreeB,
   );
   assert.equal(
@@ -4552,7 +4580,7 @@ test("delayed key-creation responses preserve newer subtree drafts and backgroun
   await keyDialog.getByLabel("API key for Second Bravo Subtree Key").waitFor();
   await keyDialog.getByTestId("scope-review-notice").waitFor();
   assert.equal(
-    await keyDialog.getByLabel("Subtree scope").inputValue(),
+    await keyDialog.getByLabel("Subtree scope").getAttribute("value"),
     subtreeB,
   );
   assert.equal(await keyDialog.getByLabel("Current password").inputValue(), "");
@@ -5226,7 +5254,15 @@ test("background Sync authentication loss immediately invalidates open API-key p
 
   // O2: When a second Modal is stacked over an open Modal, Escape dismisses ONLY the topmost active dialog!
   await p.evaluate(() => {
-    const btns = Array.from(document.querySelectorAll("header button"));
+    document
+      .querySelector<HTMLButtonElement>("header button.header-menu-trigger")
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await p.locator(".header-menu-panel").waitFor();
+  await p.evaluate(() => {
+    const btns = Array.from(
+      document.querySelectorAll(".header-menu-panel button"),
+    );
     btns
       .find((b) => b.textContent?.trim() === "Account")
       ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -7612,7 +7648,7 @@ test("confirmed authentication loss forgets offline user/last identity immediate
       await tab
         .locator("textarea")
         .fill("Paul draft preserved across undismissed tab close");
-      for (let i = 0; i < 100 && !heldQueuedDraft; i++) {
+      for (let i = 0; i < 300 && !heldQueuedDraft; i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
       assert.ok(heldQueuedDraft?.mutationId);
@@ -7685,7 +7721,8 @@ test("confirmed authentication loss forgets offline user/last identity immediate
     });
     await offlineTab.goto(origin);
     await offlineTab
-      .getByRole("button", { name: "Sign in", exact: true })
+      .getByRole("button", { name: "Workspace", exact: true })
+      .filter({ hasText: "Temporary" })
       .waitFor();
     assert.equal(
       await offlineTab.getByText("Paul private offline-cached note").count(),
@@ -7706,7 +7743,8 @@ test("confirmed authentication loss forgets offline user/last identity immediate
     });
     await unavailableTab.goto(origin);
     await unavailableTab
-      .getByRole("button", { name: "Sign in", exact: true })
+      .getByRole("button", { name: "Workspace", exact: true })
+      .filter({ hasText: "Temporary" })
       .waitFor();
     assert.equal(
       await unavailableTab

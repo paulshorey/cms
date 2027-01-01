@@ -39,7 +39,7 @@ function body(
             archived: false,
             numberValue: null,
             dateValue: null,
-            taskStatus: null,
+            taskStatus: attachment ? null : "Guest task",
             dueOn: null,
             completedAt: null,
             createdAt: now,
@@ -109,7 +109,10 @@ test("guest API rejects public writes, binds the plan and atomically claims a si
     "already_claimed",
   );
   assert.equal((await b.call(b.path + "/snapshot")).items.length, 0);
-  assert.equal((await a.call(a.path + "/snapshot")).items.length, 1);
+  const merged = await a.call(a.path + "/snapshot");
+  assert.equal(merged.items.length, 1);
+  assert.equal(merged.items[0].taskStatus, "Guest task");
+  assert.deepEqual(merged.taskStatuses, ["Guest task"]);
   const claims = await db.query("SELECT secret_digest FROM guest_claims");
   assert.equal(claims.rowCount, 1);
   assert(claims.rows[0].secret_digest === checksum(secret));

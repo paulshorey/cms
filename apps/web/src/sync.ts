@@ -1,8 +1,12 @@
 import { openDB } from "idb";
 import {
+  MAX_BATCH_COMMANDS,
+  isCustomTaskStatus,
   wouldCycle,
   type Ack,
+  type BatchAck,
   type Detail,
+  type EditorLeaseStatus,
   type Identity,
   type Item,
   type RequestCommand,
@@ -10,7 +14,30 @@ import {
   type Space,
 } from "@cms/core/model";
 import { apply, affected, createsItem, indexTree } from "./tree";
-import { request, HttpError, uuid, digest } from "./http";
+import { chunkBatchCommands } from "./tree-ops";
+import {
+  request,
+  sendKeepalive,
+  HttpError,
+  rateLimitMessage,
+  uuid,
+  digest,
+} from "./http";
+import type { ToastVariant } from "./toast";
+
+export const AUTOSAVE_DEBOUNCE_MS = 2_000;
+
+export type SyncNotification =
+  | {
+      type: "show";
+      id: string;
+      variant: ToastVariant;
+      message: string;
+    }
+  | {
+      type: "dismiss";
+      id: string;
+    };
 
 type Entry = {
   seq: number;
@@ -20,6 +47,7 @@ type Entry = {
   sent: boolean;
   time: number;
   check?: boolean;
+  batchId?: string;
 };
 type Meta = {
   generation: number;
@@ -27,13 +55,66 @@ type Meta = {
   high: string;
   queue: Entry[];
   undo?: { id: string; version: string };
-  problem?: { reason: string; current?: Detail };
+  problem?: { reason: string; current?: Detail; batch?: number };
   held?: boolean;
   accessChecked?: string;
   lastSync?: number;
 };
+function nextBatch(queue: Entry[]): Entry[] {
+  const first = queue[0];
+  if (!first) return [];
+  if (!first.batchId || first.command.op === "upload") return [first];
+  const entries = [first];
+  for (
+    let i = 1;
+    i < queue.length && entries.length < MAX_BATCH_COMMANDS;
+    i++
+  ) {
+    const e = queue[i];
+    if (e.batchId !== first.batchId || e.command.op === "upload") break;
+    entries.push(e);
+  }
+  return entries;
+}
+function createHasNonTextContent(
+  data: Extract<RequestCommand, { op: "create" }>["data"],
+) {
+  return Boolean(
+    data.numberValue != null ||
+    data.dateValue != null ||
+    data.taskStatus != null ||
+    data.dueOn != null ||
+    data.targetId != null,
+  );
+}
+function commandReferencesItem(command: RequestCommand, itemId: string) {
+  if (command.itemId === itemId) return true;
+  if ("parentId" in command.data && command.data.parentId === itemId)
+    return true;
+  if ("targetId" in command.data && command.data.targetId === itemId)
+    return true;
+  if ("slot" in command.data && command.data.slot) {
+    const slot = command.data.slot;
+    if (
+      "beforeId" in slot &&
+      (slot.beforeId === itemId || slot.afterId === itemId)
+    )
+      return true;
+  }
+  if (
+    "reset" in command.data &&
+    command.data.reset?.some((entry) => entry.id === itemId)
+  )
+    return true;
+  return false;
+}
+
 const empty = (): Meta => ({ generation: 0, next: 1, high: "0", queue: [] });
 const accessKey = (key: string) => "access/" + key;
+const editorKey = (key: string) => "editor/" + key;
+type StoredEditor = { editorId: string; epoch: string };
+export type LeaseState =
+  "unverified" | "offline" | "active" | "other_device" | "superseded";
 export const channel = new BroadcastChannel("cms-events");
 // Drop offline access to missing workspaces even when the user opens a different one.
 export async function quarantine(me: Identity) {
@@ -108,8 +189,14 @@ export async function clearAccount(account: string) {
       await tx.objectStore("data").delete(k);
     }
   const users = tx.objectStore("user");
-  for (const k of await users.getAllKeys())
-    if (String(k).startsWith(accessKey(account + "/"))) await users.delete(k);
+  for (const k of await users.getAllKeys()) {
+    const name = String(k);
+    if (
+      name.startsWith(accessKey(account + "/")) ||
+      name.startsWith(editorKey(account + "/"))
+    )
+      await users.delete(k);
+  }
   if ((await users.get("last"))?.accountId === account)
     await users.delete("last");
   await tx.done;
@@ -119,11 +206,16 @@ type Intent<T> = T extends RequestCommand
   : never;
 export type Edit = Intent<RequestCommand>;
 export class Sync {
+  readonly editorId = uuid();
   key: string;
   path: string;
   data?: Snapshot;
   meta = empty();
   leader = false;
+  leaseState: LeaseState = "unverified";
+  leaseEpoch = "0";
+  switching = false;
+  handoffMessage = "";
   prepared = false;
   online = false;
   private cycle?: Promise<void>;
@@ -140,13 +232,30 @@ export class Sync {
   private release?: () => void;
   private writing = Promise.resolve();
   private timer?: number;
-  private firstKey = 0;
+  private pollTimer?: number;
   private uploads = new Map<string, File>();
   private again = false;
   private retryAt = 0;
+  private dismissedUndoId?: string;
   private rotatingCount = 0;
   private rotationEpoch = 0;
   private authPendingAfterRotation = false;
+  private yielding = false;
+  private localAcquiring = false;
+  private localYieldPending = false;
+  private localAcquireAttempt = 0;
+  private handoffEpoch = 0;
+  private deferAutoAcquireUntil = 0;
+  private pendingForceClaim = false;
+  private leaseCheckError?: HttpError;
+  private releaseSentFor?: string;
+  private pendingHandoff?: {
+    nonce: string;
+    controller: AbortController;
+    blockedReason?: string;
+    previousLeaseState?: LeaseState;
+    previousLeaseEpoch?: string;
+  };
   constructor(
     public account: string,
     public space: Space,
@@ -155,7 +264,7 @@ export class Sync {
       i?: Identity,
       authReason?: "session_lost" | "wrong_account",
     ) => void,
-    public preview = false,
+    public onNotify?: (notification: SyncNotification) => void,
   ) {
     this.key = account + "/" + space.id;
     this.path = "/workspaces/" + space.id;
@@ -180,12 +289,38 @@ export class Sync {
     throw Error("No local file");
   }
   protectedChange = false;
-  get editable() {
+  get blockedByOtherTab() {
+    return !this.leader && !this.unsupported;
+  }
+  get blockedByOtherDevice() {
+    return (
+      !this.guest &&
+      this.leader &&
+      (this.leaseState === "other_device" || this.leaseState === "superseded")
+    );
+  }
+  get leaseCheckFailed() {
+    return Boolean(this.leaseCheckError);
+  }
+  private currentLeaseCheckError(): HttpError | undefined {
+    return this.leaseCheckError;
+  }
+  get hasEditControl() {
     return (
       this.leader &&
+      (this.guest ||
+        this.leaseState === "active" ||
+        this.leaseState === "offline")
+    );
+  }
+  get editable() {
+    return (
+      this.hasEditControl &&
+      !this.yielding &&
       !this.denied &&
       !this.meta.held &&
       this.data?.role !== "viewer" &&
+      this.space.role !== "viewer" &&
       !this.meta.problem &&
       !this.failed &&
       !this.stopped
@@ -193,6 +328,33 @@ export class Sync {
   }
   get connected() {
     return this.online && this.editable;
+  }
+  get activeUndo() {
+    const pendingArchive = this.meta.queue.find(
+      (e) => e.command.op === "setArchived" && e.command.data.archived,
+    );
+    if (pendingArchive) {
+      if (this.dismissedUndoId === pendingArchive.command.itemId)
+        return undefined;
+      return { id: pendingArchive.command.itemId, version: "0" };
+    }
+    return this.meta.undo;
+  }
+  dismissUndo(id?: string) {
+    const pendingArchive = this.meta.queue.find(
+      (e) => e.command.op === "setArchived" && e.command.data.archived,
+    );
+    if (id && pendingArchive?.command.itemId === id) {
+      this.dismissedUndoId = id;
+    }
+    if (this.meta.undo && (!id || this.meta.undo.id === id)) {
+      this.meta.undo = undefined;
+      void this.save();
+    }
+    this.draw();
+  }
+  pendingItemIds() {
+    return new Set(this.meta.queue.map((e) => e.command.itemId));
   }
   get view() {
     if (!this.data || this.denied) return;
@@ -208,35 +370,425 @@ export class Sync {
           this.data,
         );
   }
+  private onPageHide = () => {
+    if (this.stopped) return;
+    this.releaseServerLeaseBeacon();
+    if (this.leader) channel.postMessage({ editorReleased: this.key });
+  };
+  private onChannelMessage = (e: MessageEvent) => {
+    const data = e.data;
+    if (!data || typeof data !== "object") return;
+    if (
+      data.handoffRequest &&
+      data.handoffRequest.key === this.key &&
+      data.handoffRequest.targetEditorId !== this.editorId
+    ) {
+      this.deferAutoAcquireUntil = Date.now() + 6000;
+      if (this.leader) {
+        void this.yieldToHandoff(
+          data.handoffRequest.targetEditorId,
+          data.handoffRequest.nonce,
+        );
+      } else if (this.localAcquiring && !this.switching) {
+        this.localYieldPending = true;
+      }
+    }
+    const handoff = this.pendingHandoff;
+    if (
+      data.handoffBlocked &&
+      data.handoffBlocked.key === this.key &&
+      data.handoffBlocked.targetEditorId === this.editorId &&
+      handoff &&
+      handoff.nonce === data.handoffBlocked.nonce
+    ) {
+      handoff.blockedReason = data.handoffBlocked.reason;
+      handoff.controller.abort();
+    }
+    if (
+      data.handoffYielded &&
+      data.handoffYielded.key === this.key &&
+      data.handoffYielded.targetEditorId === this.editorId &&
+      handoff &&
+      handoff.nonce === data.handoffYielded.nonce
+    ) {
+      handoff.previousLeaseState = data.handoffYielded.leaseState;
+      handoff.previousLeaseEpoch = data.handoffYielded.leaseEpoch;
+    }
+    if (
+      data.editorReleased === this.key &&
+      !this.leader &&
+      !this.stopped &&
+      !document.hidden &&
+      Date.now() >= this.deferAutoAcquireUntil
+    ) {
+      void this.acquireLocalLock(false);
+    }
+    if (
+      data.editorClaimed &&
+      data.editorClaimed.key === this.key &&
+      data.editorClaimed.editorId !== this.editorId &&
+      !this.leader &&
+      !this.stopped
+    ) {
+      this.handoffMessage = "";
+      void this.load();
+    }
+  };
   async start() {
     try {
-      if (this.preview) {
-        await this.sync();
-        return;
-      }
       await this.load();
       if (this.stopped) return;
       if (!navigator.locks) throw Error();
-      await navigator.locks.request(
-        "cms-signout/" + this.account,
-        { mode: "shared" },
-        async () =>
-          navigator.locks.request("cms/" + this.key, async () => {
-            if (this.stopped) return;
-            await this.load();
-            if (this.stopped) return;
-            this.leader = true;
-            this.draw();
-            void this.sync();
-            await new Promise<void>((resolve) => {
-              this.release = resolve;
-            });
-          }),
-      );
+      channel.addEventListener("message", this.onChannelMessage);
+      window.addEventListener("pagehide", this.onPageHide);
+      this.pollTimer = window.setInterval(() => {
+        if (
+          !this.leader &&
+          !this.stopped &&
+          !document.hidden &&
+          Date.now() >= this.deferAutoAcquireUntil
+        )
+          void this.acquireLocalLock(false);
+      }, 1200);
+      const acquired = await this.acquireLocalLock(false);
+      if (!acquired && !this.stopped && !this.unsupported && !this.online) {
+        void this.sync();
+      }
     } catch {
       this.unsupported = true;
       this.draw();
       void this.sync();
+    }
+  }
+  private acquireLocalLock(switchHere: boolean): Promise<boolean> {
+    if (this.stopped || this.unsupported) return Promise.resolve(false);
+    if (this.leader) return Promise.resolve(true);
+    if (this.localAcquiring && !switchHere) return Promise.resolve(false);
+
+    return new Promise<boolean>((resolveAcquire) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolveAcquire(ok);
+      };
+
+      const run = async () => {
+        while (this.localAcquiring && !this.stopped) {
+          await new Promise((r) => setTimeout(r, 20));
+          if (this.leader) {
+            finish(true);
+            return;
+          }
+        }
+        if (this.stopped || this.leader) {
+          finish(this.leader);
+          return;
+        }
+        const attempt = ++this.localAcquireAttempt;
+        let becameLeader = false;
+        this.localAcquiring = true;
+        this.localYieldPending = false;
+        const controller = switchHere ? new AbortController() : undefined;
+        const nonce = switchHere ? uuid() : "";
+        let timeoutId: number | undefined;
+        let retryBroadcastId: number | undefined;
+        if (switchHere && controller) {
+          this.pendingHandoff = { nonce, controller };
+          timeoutId = window.setTimeout(() => controller.abort(), 5000);
+        }
+        try {
+          await navigator.locks.request(
+            "cms-signout/" + this.account,
+            switchHere
+              ? { mode: "shared", signal: controller!.signal }
+              : { mode: "shared", ifAvailable: true },
+            async (signoutLock) => {
+              if (!signoutLock || this.stopped || this.localYieldPending) {
+                finish(false);
+                return;
+              }
+              const inner = navigator.locks.request(
+                "cms/" + this.key,
+                switchHere
+                  ? { signal: controller!.signal }
+                  : { ifAvailable: true },
+                async (lock) => {
+                  if (!lock || this.stopped || this.localYieldPending) {
+                    finish(false);
+                    return;
+                  }
+                  window.clearTimeout(timeoutId);
+                  window.clearTimeout(retryBroadcastId);
+                  const handoff =
+                    this.pendingHandoff?.nonce === nonce
+                      ? this.pendingHandoff
+                      : undefined;
+                  await this.load();
+                  if (this.pendingHandoff?.nonce === nonce) {
+                    this.pendingHandoff = undefined;
+                  }
+                  if (this.stopped || this.localYieldPending) {
+                    finish(false);
+                    return;
+                  }
+                  becameLeader = true;
+                  this.handoffEpoch++;
+                  this.leader = true;
+                  this.yielding = false;
+                  this.localAcquiring = false;
+                  this.localYieldPending = false;
+                  this.handoffMessage = "";
+                  this.leaseCheckError = undefined;
+                  const inheritedBlocked =
+                    handoff?.previousLeaseState === "other_device" ||
+                    handoff?.previousLeaseState === "superseded";
+                  this.leaseState = inheritedBlocked
+                    ? handoff.previousLeaseState!
+                    : "unverified";
+                  this.leaseEpoch = inheritedBlocked
+                    ? (handoff.previousLeaseEpoch ?? "0")
+                    : "0";
+                  this.releaseSentFor = undefined;
+                  if (switchHere) {
+                    this.pendingForceClaim = true;
+                    channel.postMessage({
+                      editorClaimed: {
+                        key: this.key,
+                        editorId: this.editorId,
+                      },
+                    });
+                  }
+                  if (!switchHere) {
+                    void this.sync();
+                  } else {
+                    this.draw();
+                  }
+                  finish(true);
+                  let releaseSelf: (() => void) | undefined;
+                  await new Promise<void>((resolve) => {
+                    releaseSelf = resolve;
+                    this.release = resolve;
+                  });
+                  if (this.release === releaseSelf) this.release = undefined;
+                  if (attempt === this.localAcquireAttempt) this.leader = false;
+                },
+              );
+              if (switchHere) {
+                const postRequest = () =>
+                  channel.postMessage({
+                    handoffRequest: {
+                      key: this.key,
+                      targetEditorId: this.editorId,
+                      nonce,
+                    },
+                  });
+                postRequest();
+                retryBroadcastId = window.setTimeout(() => {
+                  if (!settled && !this.stopped) postRequest();
+                }, 1500);
+              }
+              await inner;
+            },
+          );
+          finish(false);
+        } catch (err) {
+          if (switchHere) {
+            const reason = this.pendingHandoff?.blockedReason;
+            this.handoffMessage =
+              reason === "storage_failed"
+                ? "Couldn’t switch yet. Another tab has unsaved changes that couldn’t be written to local storage."
+                : reason === "upload_in_progress"
+                  ? "Couldn’t switch yet. Wait for the active upload in the other tab to finish and try again."
+                  : "Couldn’t switch yet. Close the other tab or try again.";
+            this.draw();
+          } else if (err instanceof Error && err.name !== "AbortError") {
+            this.unsupported = true;
+            this.draw();
+            void this.sync();
+          }
+          finish(false);
+        } finally {
+          window.clearTimeout(timeoutId);
+          window.clearTimeout(retryBroadcastId);
+          if (this.pendingHandoff?.nonce === nonce) {
+            this.pendingHandoff = undefined;
+          }
+          if (attempt === this.localAcquireAttempt && !becameLeader) {
+            this.localAcquiring = false;
+            this.localYieldPending = false;
+          }
+        }
+      };
+      void run();
+    });
+  }
+  private async yieldToHandoff(targetEditorId: string, nonce: string) {
+    if (!this.leader || this.stopped) return;
+    if (this.failed) {
+      channel.postMessage({
+        handoffBlocked: {
+          key: this.key,
+          targetEditorId,
+          nonce,
+          reason: "storage_failed",
+        },
+      });
+      return;
+    }
+    if (this.yielding) return;
+    this.yielding = true;
+    this.draw();
+    const deadline = Date.now() + 2000;
+    while (this.protectedChange && !this.stopped && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    if (this.stopped) return;
+    if (this.protectedChange) {
+      this.yielding = false;
+      this.draw();
+      channel.postMessage({
+        handoffBlocked: {
+          key: this.key,
+          targetEditorId,
+          nonce,
+          reason: "upload_in_progress",
+        },
+      });
+      return;
+    }
+    window.clearTimeout(this.timer);
+    this.handoffEpoch++;
+    await this.writing;
+    if (this.stopped) return;
+    if (this.failed) {
+      this.yielding = false;
+      this.draw();
+      channel.postMessage({
+        handoffBlocked: {
+          key: this.key,
+          targetEditorId,
+          nonce,
+          reason: "storage_failed",
+        },
+      });
+      return;
+    }
+    const previousLeaseState = this.leaseState;
+    const previousLeaseEpoch = this.leaseEpoch;
+    this.leader = false;
+    this.leaseState = "unverified";
+    this.leaseEpoch = "0";
+    this.leaseCheckError = undefined;
+    this.pendingForceClaim = false;
+    this.yielding = false;
+    channel.postMessage({
+      handoffYielded: {
+        key: this.key,
+        targetEditorId,
+        nonce,
+        leaseState: previousLeaseState,
+        leaseEpoch: previousLeaseEpoch,
+      },
+    });
+    this.release?.();
+    this.draw();
+  }
+  async switchToThisTab(): Promise<boolean> {
+    if (this.stopped || this.unsupported || this.failed || this.switching) {
+      return false;
+    }
+    this.switching = true;
+    this.handoffMessage = "";
+    this.leaseCheckError = undefined;
+    this.draw();
+    try {
+      const wasBlockedByDevice = this.blockedByOtherDevice;
+      if (!this.leader) {
+        const acquired = await this.acquireLocalLock(true);
+        if (!acquired || this.stopped) return false;
+      }
+      while (this.cycle && !this.stopped) await this.cycle;
+      if (this.stopped) return false;
+      if (this.leaseState !== "active") this.pendingForceClaim = true;
+      await this.sync(true);
+      if (this.stopped) return false;
+      if (
+        this.leader &&
+        !this.guest &&
+        !this.denied &&
+        this.space.role !== "viewer" &&
+        this.leaseState !== "active"
+      ) {
+        this.pendingForceClaim = false;
+        const leaseError = this.currentLeaseCheckError();
+        if (leaseError) {
+          this.handoffMessage =
+            leaseError.status === 429
+              ? rateLimitMessage(leaseError, "editor switch requests")
+              : "Couldn’t switch editing to this tab right now. Try again.";
+          this.draw();
+          return false;
+        }
+        if (!this.online) {
+          if (wasBlockedByDevice || this.blockedByOtherDevice) {
+            this.handoffMessage =
+              "Connect to switch editing to this tab and load the latest changes.";
+            this.draw();
+            return false;
+          }
+          if (this.leaseState === "unverified") {
+            this.leaseState = "offline";
+            this.draw();
+          }
+          return true;
+        }
+        this.handoffMessage =
+          "Couldn’t switch editing to this tab right now. Try again.";
+        this.draw();
+        return false;
+      }
+      return this.leader;
+    } finally {
+      this.switching = false;
+      this.draw();
+    }
+  }
+  releaseServerLeaseBeacon() {
+    if (
+      this.guest ||
+      !this.leader ||
+      this.leaseState !== "active" ||
+      this.leaseEpoch === "0"
+    )
+      return;
+    const token = `${this.editorId}:${this.leaseEpoch}`;
+    if (this.releaseSentFor === token) return;
+    this.releaseSentFor = token;
+    sendKeepalive(this.path + "/editor-lease/release", this.account, {
+      editorId: this.editorId,
+      epoch: this.leaseEpoch,
+    });
+  }
+  async releaseServerLease() {
+    if (
+      this.guest ||
+      !this.leader ||
+      this.leaseState !== "active" ||
+      this.leaseEpoch === "0"
+    )
+      return;
+    const token = `${this.editorId}:${this.leaseEpoch}`;
+    if (this.releaseSentFor === token) return;
+    this.releaseSentFor = token;
+    try {
+      await request<{ released: boolean }>(
+        this.path + "/editor-lease/release",
+        this.account,
+        { editorId: this.editorId, epoch: this.leaseEpoch },
+      );
+    } catch {
+      // Best-effort release on sign-out or workspace navigation.
     }
   }
   async load() {
@@ -260,9 +812,19 @@ export class Sync {
     }
   }
   stop() {
+    const wasLeader = this.leader;
+    this.releaseServerLeaseBeacon();
     this.stopped = true;
+    this.handoffEpoch++;
     window.clearTimeout(this.timer);
-    void this.writing.finally(() => this.release?.());
+    window.clearInterval(this.pollTimer);
+    channel.removeEventListener("message", this.onChannelMessage);
+    window.removeEventListener("pagehide", this.onPageHide);
+    this.pendingHandoff?.controller.abort();
+    void this.writing.finally(() => {
+      this.release?.();
+      if (wasLeader) channel.postMessage({ editorReleased: this.key });
+    });
   }
   async flush() {
     await this.writing;
@@ -310,7 +872,7 @@ export class Sync {
         await tx.done;
       })
       .catch(() => {
-        this.failed = true;
+        if (this.leader) this.failed = true;
       })
       .finally(() => {
         this.saving--;
@@ -322,19 +884,54 @@ export class Sync {
     clearTimeout(this.timer);
     this.timer = window.setTimeout(
       () => {
-        this.firstKey = 0;
+        this.timer = undefined;
         void this.sync();
       },
       Math.max(delay, this.retryAt - Date.now()),
     );
   }
+  revertUnsentTextCreate(
+    itemId: string,
+  ): { parentId: string | null } | undefined {
+    if (!this.editable || !this.data) return undefined;
+    if (this.data.items.some((i) => i.id === itemId)) return undefined;
+    const queue = this.meta.queue;
+    let createIndex = -1;
+    for (let i = 0; i < queue.length; i++) {
+      const entry = queue[i];
+      if (!commandReferencesItem(entry.command, itemId)) continue;
+      if (
+        createIndex !== -1 ||
+        entry.sent ||
+        entry.batchId ||
+        entry.command.itemId !== itemId ||
+        entry.command.op !== "create" ||
+        createHasNonTextContent(entry.command.data)
+      )
+        return undefined;
+      createIndex = i;
+    }
+    if (createIndex === -1) return undefined;
+    const [removed] = queue.splice(createIndex, 1);
+    const parentId =
+      removed.command.op === "create"
+        ? (removed.command.data.parentId ?? null)
+        : null;
+    this.message = "";
+    if (!queue.length) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    void this.save();
+    return { parentId };
+  }
   enqueue(edit: Edit, file?: File, undoVersion?: string) {
     const s = this.view;
     if (!this.editable || !s) return false;
-    const queue = this.meta.queue,
-      last = queue.at(-1);
-    const id = edit.itemId,
-      item = s.items.find((i) => i.id === id);
+    const queue = this.meta.queue;
+    const last = queue.at(-1);
+    const id = edit.itemId;
+    const item = s.items.find((i) => i.id === id);
     if (
       !this.online &&
       ![
@@ -362,14 +959,80 @@ export class Sync {
     )
       return false;
     if (edit.op === "setLink" && id === edit.data.targetId) return false;
-    if (
-      edit.op === "setText" &&
+
+    if (edit.op === "setArchived" && edit.data.archived) {
+      if (this.dismissedUndoId === id) this.dismissedUndoId = undefined;
+    }
+
+    if (edit.op === "setText") {
+      const committedBody = this.data?.items.find((i) => i.id === id)?.body;
+      if (
+        last &&
+        !last.sent &&
+        !last.batchId &&
+        last.command.itemId === id &&
+        last.command.op === "create" &&
+        (edit.data.body.trim().length > 0 ||
+          createHasNonTextContent(last.command.data))
+      ) {
+        last.command.data = { ...last.command.data, body: edit.data.body };
+        last.time = Date.now();
+      } else if (
+        last &&
+        !last.sent &&
+        !last.batchId &&
+        last.command.itemId === id &&
+        last.command.op === "setText"
+      ) {
+        if (
+          !last.predecessor &&
+          committedBody !== undefined &&
+          edit.data.body === committedBody
+        ) {
+          queue.pop();
+          this.message = "";
+          if (!queue.length) {
+            clearTimeout(this.timer);
+            this.timer = undefined;
+          }
+          void this.save();
+          return true;
+        }
+        last.command.data.body = edit.data.body;
+        last.time = Date.now();
+      } else {
+        const predecessor = queue.findLast(
+          (e) =>
+            e.command.itemId === id &&
+            (e.command.op === "setRootSort") === false,
+        )?.command.mutationId;
+        const command = {
+          ...edit,
+          mutationId: uuid(),
+          baseVersion: undoVersion ?? item?.version ?? "0",
+        } as RequestCommand;
+        queue.push({
+          seq: this.meta.next++,
+          command,
+          predecessor,
+          original: affected(s, command),
+          time: Date.now(),
+          sent: false,
+        });
+      }
+    } else if (
+      edit.op === "setFields" &&
       last &&
       !last.sent &&
+      !last.batchId &&
       last.command.itemId === id &&
-      last.command.op === "setText"
+      last.command.op === "setFields" &&
+      // A status assignment can also register a new workspace option.
+      !isCustomTaskStatus(last.command.data.taskStatus) &&
+      Object.keys(last.command.data).sort().join(",") ===
+        Object.keys(edit.data).sort().join(",")
     ) {
-      last.command.data.body = edit.data.body;
+      last.command.data = { ...last.command.data, ...edit.data };
       last.time = Date.now();
     } else {
       const predecessor = queue.findLast(
@@ -395,19 +1058,238 @@ export class Sync {
         sent: false,
       });
     }
+
     this.message = "";
     void this.save();
-    if (edit.op === "setText" || edit.op === "create") {
-      this.firstKey ||= Date.now();
-      this.schedule(
-        Math.min(750, Math.max(0, this.firstKey + 5000 - Date.now())),
-      );
+    if (
+      edit.op === "setText" ||
+      edit.op === "create" ||
+      edit.op === "setFields"
+    ) {
+      this.schedule(AUTOSAVE_DEBOUNCE_MS);
     } else this.schedule();
     return true;
   }
-  private async verify() {
+  enqueueMany(edits: Edit[]) {
+    if (!edits.length) return false;
+    if (edits.length === 1) return this.enqueue(edits[0]);
+    const s = this.view;
+    if (!this.editable || !s) return false;
+    const queue = this.meta.queue;
+    const time = Date.now();
+    let sim = s;
+    let visible = indexTree(sim).visible;
+    const touched = new Set<string>();
+    const prepared: Omit<Entry, "seq" | "sent" | "batchId">[] = [];
+    for (const edit of edits) {
+      if (edit.op === "upload") return false;
+      if (
+        !this.online &&
+        ![
+          "create",
+          "move",
+          "setText",
+          "setLink",
+          "setSort",
+          "setRootSort",
+        ].includes(edit.op)
+      )
+        return false;
+      if (
+        (edit.op === "setSort" || edit.op === "setRootSort") &&
+        edit.data.reset &&
+        (queue.length || prepared.length)
+      )
+        return false;
+      const key = (edit.op === "setRootSort" ? "root:" : "item:") + edit.itemId;
+      if (touched.has(key)) return false;
+      touched.add(key);
+      if (edit.op === "setLink" && edit.itemId === edit.data.targetId)
+        return false;
+      if (
+        edit.op === "move" &&
+        wouldCycle(visible, edit.itemId, edit.data.parentId)
+      )
+        return false;
+      const item = sim.items.find((i) => i.id === edit.itemId);
+      const command = {
+        ...edit,
+        mutationId: uuid(),
+        baseVersion:
+          edit.op === "setRootSort"
+            ? (sim.sortVersion ?? "1")
+            : (item?.version ?? "0"),
+      } as RequestCommand;
+      const next = apply(sim, command, undefined, time);
+      if (next === sim) return false;
+      const predecessor = queue.findLast(
+        (e) =>
+          e.command.itemId === edit.itemId &&
+          (e.command.op === "setRootSort") === (edit.op === "setRootSort"),
+      )?.command.mutationId;
+      prepared.push({
+        command,
+        predecessor,
+        original: affected(sim, command),
+        time,
+      });
+      if (command.op === "setArchived") {
+        visible = indexTree(next).visible;
+      } else if (createsItem(command) || command.op === "move") {
+        const updated = next.items.find((i) => i.id === command.itemId);
+        if (
+          !updated ||
+          updated.archived ||
+          (updated.parentId && !visible.has(updated.parentId)) ||
+          (command.op === "move" && !visible.has(updated.id))
+        )
+          visible = indexTree(next).visible;
+        else visible.set(updated.id, updated);
+      }
+      sim = next;
+    }
+    for (const { batchId, items } of chunkBatchCommands(prepared, uuid)) {
+      for (const item of items) {
+        queue.push({
+          ...item,
+          seq: this.meta.next++,
+          sent: false,
+          ...(batchId ? { batchId } : {}),
+        });
+      }
+    }
+    this.message = "";
+    void this.save();
+    this.schedule();
+    return true;
+  }
+  private async readStoredEditor(): Promise<StoredEditor | undefined> {
+    if (this.unsupported) return undefined;
+    try {
+      return (await (await database).get("user", editorKey(this.key))) as
+        StoredEditor | undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  private async writeStoredEditor(editorId: string, epoch: string) {
+    if (this.unsupported || this.stopped || !this.leader) return;
+    try {
+      await (
+        await database
+      ).put(
+        "user",
+        { editorId, epoch } satisfies StoredEditor,
+        editorKey(this.key),
+      );
+    } catch {
+      // Non-fatal: server remains authoritative for the lease.
+    }
+  }
+  private async reconcileServerLease(startHandoffEpoch: number) {
+    const applyClaimResult = async (
+      status: EditorLeaseStatus,
+      fallbackBlocked: "other_device" | "superseded",
+    ) => {
+      if (status.owner) {
+        this.leaseState = "active";
+        this.leaseEpoch = status.epoch;
+        this.leaseCheckError = undefined;
+        this.releaseSentFor = undefined;
+        this.handoffMessage = "";
+        await this.writeStoredEditor(this.editorId, status.epoch);
+      } else {
+        this.leaseState = this.meta.queue.length
+          ? "superseded"
+          : fallbackBlocked;
+        this.leaseEpoch = status.epoch;
+        this.leaseCheckError = undefined;
+        this.handoffMessage = "";
+      }
+      this.draw();
+    };
+
+    const claimWithoutForce = async (
+      fallbackBlocked: "other_device" | "superseded",
+    ) => {
+      const prior = await this.readStoredEditor();
+      if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
+      const status = await request<EditorLeaseStatus>(
+        this.path + "/editor-lease",
+        this.account,
+        {
+          editorId: this.editorId,
+          ...(prior?.editorId ? { previousEditorId: prior.editorId } : {}),
+          force: false,
+        },
+      );
+      if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
+      await applyClaimResult(status, fallbackBlocked);
+    };
+
+    try {
+      if (this.pendingForceClaim) {
+        const status = await request<EditorLeaseStatus>(
+          this.path + "/editor-lease",
+          this.account,
+          { editorId: this.editorId, force: true },
+        );
+        if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
+        this.pendingForceClaim = false;
+        await applyClaimResult(status, "other_device");
+        return;
+      }
+
+      if (this.leaseState === "unverified" || this.leaseState === "offline") {
+        await claimWithoutForce("other_device");
+        return;
+      }
+
+      if (this.leaseState === "active") {
+        const status = await request<EditorLeaseStatus>(
+          this.path +
+            "/editor-lease?editorId=" +
+            encodeURIComponent(this.editorId),
+          this.account,
+        );
+        if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
+        this.leaseCheckError = undefined;
+        if (!status.owner) {
+          if (!status.active) {
+            await claimWithoutForce("superseded");
+            return;
+          }
+          this.leaseState = "superseded";
+          this.leaseEpoch = status.epoch;
+          this.draw();
+        } else {
+          this.releaseSentFor = undefined;
+          if (status.epoch !== this.leaseEpoch) {
+            this.leaseEpoch = status.epoch;
+            await this.writeStoredEditor(this.editorId, status.epoch);
+          }
+        }
+        return;
+      }
+
+      this.leaseCheckError = undefined;
+    } catch (err) {
+      if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
+      if (
+        err instanceof HttpError &&
+        err.status !== 401 &&
+        err.code !== "wrong_account" &&
+        err.status !== 403 &&
+        err.status !== 404
+      ) {
+        this.leaseCheckError = err;
+      }
+      throw err;
+    }
+  }
+  private async verify(startHandoffEpoch = this.handoffEpoch) {
     const me = await request<Identity>("/me", this.account);
-    if (this.stopped) return false;
+    if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return false;
     const space = me.workspaces.find((w) => w.id === this.space.id);
     if (
       !this.leader &&
@@ -418,7 +1300,7 @@ export class Sync {
     const access = this.unsupported
       ? undefined
       : await (await database).get("user", accessKey(this.key));
-    if (this.stopped) return false;
+    if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return false;
     const accessChanged = this.observeAccess(access);
     if (space) this.denied = false;
     if (!space || space.role === "viewer") {
@@ -426,6 +1308,14 @@ export class Sync {
       this.meta.problem = undefined;
       this.meta.undo = undefined;
       this.meta.held = !!this.meta.queue.length;
+      if (this.leaseState !== "unverified") {
+        this.leaseState = "unverified";
+        this.leaseEpoch = "0";
+      }
+      if (this.leaseCheckError) {
+        this.leaseCheckError = undefined;
+        this.handoffMessage = "";
+      }
       if (!space || this.data?.role !== "viewer") {
         this.data = undefined;
         this.prepared = false;
@@ -435,16 +1325,39 @@ export class Sync {
       if (this.leader) await this.save(true);
       this.draw();
     }
-    if (this.stopped) return false;
+    if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return false;
     this.identity(me);
     if (space) this.space = space;
+    if (!space) {
+      if (this.leaseCheckError) {
+        this.leaseCheckError = undefined;
+        this.handoffMessage = "";
+      }
+      this.online = true;
+      return false;
+    }
+    if (this.leader && !this.guest && space.role !== "viewer") {
+      await this.reconcileServerLease(startHandoffEpoch);
+      if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return false;
+    } else if (this.leaseCheckError) {
+      this.leaseCheckError = undefined;
+      this.handoffMessage = "";
+    }
     this.online = true;
-    return !!space;
+    return true;
   }
   private async send(entry: Entry) {
     const c = entry.command;
+    const editorHeader = { "X-Editor-Id": this.editorId };
     if (c.op !== "upload")
-      return request<Ack>(this.path + "/commands", this.account, c);
+      return request<Ack>(
+        this.path + "/commands",
+        this.account,
+        c,
+        undefined,
+        undefined,
+        editorHeader,
+      );
     try {
       return await request<Ack>(
         this.path + "/receipts/" + c.mutationId,
@@ -465,9 +1378,16 @@ export class Sync {
       this.path + "/items/" + c.itemId + "/attachments",
       this.account,
       form,
+      undefined,
+      undefined,
+      editorHeader,
     );
   }
-  private async acknowledge(entry: Entry, ack: Ack) {
+  private async acknowledge(
+    entry: Entry,
+    ack: Ack,
+    startHandoffEpoch = this.handoffEpoch,
+  ) {
     const c = entry.command;
     if (
       ack.itemId !== c.itemId ||
@@ -493,7 +1413,12 @@ export class Sync {
         // The receipt is final even when a later archive hides the revision.
         hidden = true;
       }
-      if (this.stopped || this.failed) return;
+      if (
+        this.stopped ||
+        this.failed ||
+        startHandoffEpoch !== this.handoffEpoch
+      )
+        return;
     }
     this.uploads.delete(c.mutationId);
     if (needsProjection) {
@@ -512,14 +1437,63 @@ export class Sync {
     }
     if (BigInt(ack.workspaceRevision) > BigInt(this.meta.high))
       this.meta.high = ack.workspaceRevision;
-    if (c.op === "setArchived")
-      this.meta.undo =
-        c.data.archived &&
-        (needsProjection || !snapshot.items.some((i) => i.id === c.itemId))
-          ? { id: c.itemId, version: ack.version }
-          : undefined;
+    if (c.op === "setArchived") {
+      if (c.data.archived) {
+        if (this.dismissedUndoId === c.itemId) {
+          this.dismissedUndoId = undefined;
+          this.meta.undo = undefined;
+        } else {
+          this.meta.undo =
+            needsProjection || !snapshot.items.some((i) => i.id === c.itemId)
+              ? { id: c.itemId, version: ack.version }
+              : undefined;
+        }
+      } else {
+        this.meta.undo = undefined;
+        this.onNotify?.({
+          type: "show",
+          id: "branch-restored",
+          variant: "success",
+          message: "Branch restored.",
+        });
+      }
+    }
     this.meta.queue.shift();
     this.advance(c.mutationId, ack.version, c.op === "restoreText");
+    await this.save(true);
+  }
+  private async acknowledgeBatch(entries: Entry[], ack: BatchAck) {
+    const batchId = entries[0].batchId;
+    if (
+      !batchId ||
+      ack.batchId !== batchId ||
+      ack.results.length !== entries.length ||
+      ack.results.some(
+        (r, i) =>
+          r.itemId !== entries[i].command.itemId ||
+          r.mutationId !== entries[i].command.mutationId ||
+          r.actorId !== this.account,
+      )
+    )
+      throw new HttpError(409, "invalid_receipt");
+    const snapshot = this.data!;
+    const needsProjection =
+      BigInt(snapshot.revision) < BigInt(ack.workspaceRevision);
+    if (needsProjection) {
+      let projected = snapshot;
+      for (let i = 0; i < entries.length; i++)
+        projected = apply(projected, entries[i].command, ack.results[i]);
+      this.data = projected;
+    }
+    if (BigInt(ack.workspaceRevision) > BigInt(this.meta.high))
+      this.meta.high = ack.workspaceRevision;
+    this.meta.queue.splice(0, entries.length);
+    for (let i = 0; i < entries.length; i++)
+      this.advance(
+        entries[i].command.mutationId,
+        ack.results[i].version,
+        entries[i].command.op === "restoreText",
+      );
     await this.save(true);
   }
   private advance(mutationId: string, version: string, check: boolean) {
@@ -530,50 +1504,13 @@ export class Sync {
         entry.check = entry.check || check;
       }
   }
-  // Preview never joins the queue of writer tabs. Only cache a clean snapshot
-  // if no editor has the lock and the previous generation still matches.
-  private async cachePreview(generation: number, data: Snapshot) {
-    if (!navigator.locks || this.meta.queue.length) return;
-    await navigator.locks.request(
-      "cms/" + this.key,
-      { ifAvailable: true },
-      async (lock) => {
-        if (!lock || this.stopped) return;
-        const db = await database;
-        const tx = db.transaction(["meta", "data", "user"], "readwrite");
-        const previous: Meta | undefined = await tx
-          .objectStore("meta")
-          .get(this.key);
-        const user: Identity | undefined = await tx
-          .objectStore("user")
-          .get("last");
-        const access = await tx.objectStore("user").get(accessKey(this.key));
-        if (
-          this.stopped ||
-          access !== this.meta.accessChecked ||
-          user?.accountId !== this.account ||
-          !user.workspaces.some(
-            (space) => space.id === data.id && space.role === data.role,
-          ) ||
-          (previous?.generation ?? 0) !== generation ||
-          previous?.queue.length
-        )
-          return;
-        await tx.objectStore("data").put(data, this.key);
-        await tx
-          .objectStore("meta")
-          .put({ ...this.meta, generation: generation + 1 }, this.key);
-        await tx.done;
-        this.prepared = true;
-      },
-    );
-  }
-  private async refresh() {
+  private async refresh(startHandoffEpoch = this.handoffEpoch) {
     const generation = this.meta.generation;
     const data = await request<Snapshot>(this.path + "/snapshot", this.account);
     if (
       this.stopped ||
       this.failed ||
+      startHandoffEpoch !== this.handoffEpoch ||
       generation !== this.meta.generation ||
       BigInt(data.revision) < BigInt(this.meta.high)
     )
@@ -594,11 +1531,8 @@ export class Sync {
     }
     this.meta.high = data.revision;
     this.meta.lastSync = Date.now();
-    if (this.leader) await this.save(true);
-    else if (this.preview && !this.unsupported)
-      await this.cachePreview(generation, data).catch(() => {
-        this.unsupported = true;
-      });
+    if (this.leader && startHandoffEpoch === this.handoffEpoch)
+      await this.save(true);
   }
   async sync(manual = false) {
     if (this.stopped || this.failed) return;
@@ -610,35 +1544,105 @@ export class Sync {
       this.again = true;
       return this.cycle;
     }
+    window.clearTimeout(this.timer);
+    this.timer = undefined;
     const { promise, resolve } = Promise.withResolvers<void>();
     this.cycle = promise;
     this.draw();
+    const startHandoffEpoch = this.handoffEpoch;
     const cycleEpoch = this.rotationEpoch;
     const cycleSawRotation = this.rotatingCount > 0;
     let current: Entry | undefined;
+    let currentBatch: Entry[] | undefined;
     try {
       if (!this.leader && !this.unsupported) {
-        if (this.preview)
-          await this.load().catch(() => {
-            this.unsupported = true;
-          });
-        else await this.load();
+        await this.load();
       }
-      if (!(await this.verify()) || this.stopped) return;
-      if (!this.preview && !this.leader && !this.unsupported && this.data)
-        return;
       if (
-        !this.data &&
+        !(await this.verify(startHandoffEpoch)) ||
+        this.stopped ||
+        startHandoffEpoch !== this.handoffEpoch
+      )
+        return;
+      if (!this.leader && !this.unsupported && this.data) return;
+      const canSend =
         this.leader &&
+        (this.guest || this.leaseState === "active") &&
         !this.meta.held &&
-        this.meta.queue.length
-      ) {
-        await this.refresh();
-        if (!this.data || this.failed || this.stopped) return;
+        !this.meta.problem;
+      if (!this.data && canSend && this.meta.queue.length) {
+        await this.refresh(startHandoffEpoch);
+        if (
+          !this.data ||
+          this.failed ||
+          this.stopped ||
+          startHandoffEpoch !== this.handoffEpoch
+        )
+          return;
       }
-      if (this.leader && !this.meta.held && !this.meta.problem) {
+      if (canSend) {
         while (this.meta.queue.length) {
-          current = this.meta.queue[0];
+          window.clearTimeout(this.timer);
+          this.timer = undefined;
+          const batch = nextBatch(this.meta.queue);
+          if (batch.length > 1) {
+            currentBatch = batch;
+            for (const entry of batch) {
+              const c = entry.command;
+              if (entry.predecessor)
+                throw new HttpError(409, "unresolved_dependency");
+              if (c.baseVersion === "0" && !createsItem(c))
+                throw new HttpError(422, "creation_cancelled");
+              if (
+                entry.check &&
+                JSON.stringify(entry.original) !==
+                  JSON.stringify(affected(this.data!, c))
+              ) {
+                if (c.op === "setRootSort")
+                  throw new HttpError(409, "sorting_changed");
+                const detail = await request<Detail>(
+                  this.path + "/items/" + c.itemId,
+                  this.account,
+                );
+                throw new HttpError(409, "stale_version", detail);
+              }
+            }
+            for (const entry of batch) entry.sent = true;
+            await this.save();
+            if (
+              this.failed ||
+              this.stopped ||
+              startHandoffEpoch !== this.handoffEpoch
+            )
+              return;
+            const ack = await request<BatchAck>(
+              this.path + "/commands/batch",
+              this.account,
+              {
+                batchId: batch[0].batchId!,
+                commands: batch.map((e) => e.command),
+              },
+              undefined,
+              undefined,
+              { "X-Editor-Id": this.editorId },
+            );
+            if (
+              this.stopped ||
+              this.failed ||
+              startHandoffEpoch !== this.handoffEpoch
+            )
+              return;
+            await this.acknowledgeBatch(batch, ack);
+            if (
+              this.failed ||
+              this.stopped ||
+              startHandoffEpoch !== this.handoffEpoch
+            )
+              return;
+            currentBatch = undefined;
+            continue;
+          }
+          current = batch[0];
           const c = current.command;
           if (current.predecessor)
             throw new HttpError(409, "unresolved_dependency");
@@ -659,15 +1663,32 @@ export class Sync {
           }
           current.sent = true;
           await this.save();
-          if (this.failed || this.stopped) return;
+          if (
+            this.failed ||
+            this.stopped ||
+            startHandoffEpoch !== this.handoffEpoch
+          )
+            return;
           const ack = await this.send(current);
-          if (this.stopped || this.failed) return;
-          await this.acknowledge(current, ack);
-          if (this.failed || this.stopped) return;
+          if (
+            this.stopped ||
+            this.failed ||
+            startHandoffEpoch !== this.handoffEpoch
+          )
+            return;
+          await this.acknowledge(current, ack, startHandoffEpoch);
+          if (
+            this.failed ||
+            this.stopped ||
+            startHandoffEpoch !== this.handoffEpoch
+          )
+            return;
           current = undefined;
         }
       }
-      if (!this.meta.queue.length || this.meta.held) await this.refresh();
+      if (!this.meta.queue.length || this.meta.held)
+        await this.refresh(startHandoffEpoch);
+      if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
       this.attempt = 0;
       this.message = "";
       console.debug("sync", {
@@ -678,10 +1699,15 @@ export class Sync {
         lastSync: this.meta.lastSync,
       });
     } catch (e) {
-      if (this.stopped) return;
+      if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
       if (e instanceof HttpError && e.code === "wrong_account") {
         this.stop();
         this.identity(undefined, "wrong_account");
+        return;
+      }
+      if (e instanceof HttpError && e.code === "editor_superseded") {
+        this.leaseState = "superseded";
+        this.draw();
         return;
       }
       if (e instanceof HttpError && e.status === 401) {
@@ -695,13 +1721,13 @@ export class Sync {
         const probeEpoch = this.rotationEpoch;
         const probeRotating = this.rotatingCount > 0;
         try {
-          if (await this.verify()) {
+          if (await this.verify(startHandoffEpoch)) {
             this.authPendingAfterRotation = false;
             this.again = true;
           }
           return;
         } catch (verifyErr) {
-          if (this.stopped) return;
+          if (this.stopped || startHandoffEpoch !== this.handoffEpoch) return;
           if (
             verifyErr instanceof HttpError &&
             verifyErr.code === "wrong_account"
@@ -733,7 +1759,7 @@ export class Sync {
       if (e instanceof HttpError && e.status < 500 && e.status !== 429) {
         if (e.status === 403 || e.status === 404) {
           try {
-            if (!(await this.verify())) return;
+            if (!(await this.verify(startHandoffEpoch))) return;
             if (!this.data) this.again = true;
             if (this.meta.held || !this.data) return;
           } catch {
@@ -741,13 +1767,56 @@ export class Sync {
             return;
           }
         }
-        if (current) {
+        if (currentBatch) {
+          if (e.code === "mutation_reused")
+            console.error("Mutation reused", currentBatch[0].batchId);
+          this.meta.problem = {
+            reason: e.code,
+            current: e.current,
+            batch: currentBatch.length,
+          };
+          await this.save();
+        } else if (current) {
           if (e.code === "mutation_reused")
             console.error("Mutation reused", current.command.mutationId);
           this.meta.problem = { reason: e.code, current: e.current };
           await this.save();
         } else this.message = e.code;
-      } else this.retry(e instanceof HttpError ? e.delay : 0);
+      } else {
+        const tracksLease =
+          this.leader && !this.guest && this.space.role !== "viewer";
+        if (
+          e instanceof HttpError &&
+          tracksLease &&
+          (this.pendingForceClaim || this.leaseState === "unverified")
+        ) {
+          this.leaseCheckError = e;
+        }
+        if (
+          !(e instanceof HttpError) &&
+          tracksLease &&
+          this.leaseState === "unverified" &&
+          !this.pendingForceClaim
+        ) {
+          this.leaseState = "offline";
+          this.leaseCheckError = undefined;
+          this.handoffMessage = "";
+        }
+        this.retry(e instanceof HttpError ? e.delay : 0);
+        if (
+          tracksLease &&
+          this.leaseCheckError &&
+          this.leaseState === "unverified" &&
+          !this.switching
+        ) {
+          this.handoffMessage =
+            this.leaseCheckError.status === 429
+              ? rateLimitMessage(this.leaseCheckError, "editor checks")
+              : this.attempt > 6
+                ? "Couldn’t verify editing control. Choose Sync to retry."
+                : "Couldn’t verify editing control right now. Retrying…";
+        }
+      }
     } finally {
       this.cycle = undefined;
       resolve();
@@ -770,6 +1839,7 @@ export class Sync {
     else this.message = "Automatic retries paused. Choose Sync to retry.";
   }
   async reselect(file: File) {
+    if (!this.hasEditControl || this.failed || this.stopped) return;
     const c = this.meta.queue[0]?.command;
     if (
       c?.op !== "upload" ||
@@ -787,7 +1857,7 @@ export class Sync {
   }
   async resume() {
     if (
-      !this.leader ||
+      !this.hasEditControl ||
       !this.online ||
       !this.data ||
       this.space.role === "viewer"
@@ -799,8 +1869,12 @@ export class Sync {
   }
   async resolve(keep: boolean, body?: string) {
     const p = this.meta.problem;
-    if (!p || !this.data || !this.leader || this.failed) return;
-    const [entry, ...rest] = this.meta.queue,
+    if (!p || !this.data || !this.hasEditControl || this.failed) return;
+    const batch = nextBatch(this.meta.queue);
+    const isBatch = batch.length > 1;
+    if (keep && isBatch) return;
+    const entry = batch[0],
+      rest = this.meta.queue.slice(batch.length),
       c = entry.command,
       d = p.current;
     if (keep && !d) return;
@@ -844,6 +1918,32 @@ export class Sync {
               ...attachments,
             ],
           };
+    }
+    if (isBatch) {
+      if (this.meta.undo && d && !d.archived && this.meta.undo.id === d.id) {
+        this.meta.undo = undefined;
+      }
+      this.meta.queue = rest;
+      for (const cancelled of batch) {
+        const cc = cancelled.command;
+        const ver = d?.id === cc.itemId ? d.version : cc.baseVersion;
+        let nextPred: string | undefined;
+        for (const e of this.meta.queue) {
+          if (
+            e.command.itemId !== cc.itemId ||
+            (e.command.op === "setRootSort") !== (cc.op === "setRootSort")
+          )
+            continue;
+          e.predecessor = nextPred;
+          e.command.baseVersion = ver;
+          e.check = true;
+          nextPred = e.command.mutationId;
+        }
+      }
+      this.meta.problem = undefined;
+      await this.save(true);
+      this.schedule();
+      return;
     }
     if (
       this.meta.undo?.id === c.itemId &&
