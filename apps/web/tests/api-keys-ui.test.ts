@@ -1,4 +1,4 @@
-import { headerAction, pick } from "./picker.ts";
+import { expandMobileSidebar, headerAction, pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -453,6 +453,7 @@ test("API keys & Account security UI: password confirmation, subtree scoping, ke
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await click(p, "Sync");
+  await expandMobileSidebar(p);
   await click(p, "Published by Blog Agent");
   await p.locator("main button.item-options").click();
   await p
@@ -1184,6 +1185,7 @@ test("Account & security modal keeps session management usable across delayed lo
     await load(page);
   }
   await click(p1, "Sync");
+  await expandMobileSidebar(p1);
   await click(p1, "Synced before session expiry");
 
   let blockCommandsOnP1 = true;
@@ -1795,6 +1797,7 @@ test("Account password change recovers cleanly from a post-commit session save o
   }
 
   // 1. Create an unsaved local edit in IndexedDB on p1 and hold /commands so it stays queued locally during password change!
+  await expandMobileSidebar(p1);
   await click(p1, "Initial synced note");
   let holdCommands = true;
   await p1.route("**/api/v1/workspaces/*/commands", async (route) => {
@@ -4598,6 +4601,7 @@ test("delayed key-creation responses preserve newer subtree drafts and backgroun
 
   // 2a. Pending unacknowledged edit started with old session returns 401 after Sign out other sessions rotates cookie ->
   // Sync probes /me under replacement cookie, stays in workspace, and commits original mutationId exact-once!
+  await expandMobileSidebar(pPaul1);
   await click(pPaul1, "Initial rotation sync note");
   let releaseOldRevokeOthersCmd!: () => void;
   let markOldRevokeOthersCmdStarted!: () => void;
@@ -5490,6 +5494,7 @@ test("background Sync authentication loss immediately invalidates open API-key p
   await p.reload();
   await load(p);
   await signInPage(pOther);
+  await expandMobileSidebar(p);
   await click(p, "Withheld rotation sync seed");
   const accDialog = p.getByRole("dialog", { name: "Account & security" });
 
@@ -7156,6 +7161,7 @@ test("modal-detected authentication loss immediately stops Sync and unmounts the
     await route.continue();
   });
 
+  await expandMobileSidebar(pA);
   await click(pA, "Modal auth loss seed note");
   await pA
     .locator("textarea")
@@ -7221,6 +7227,7 @@ test("modal-detected authentication loss immediately stops Sync and unmounts the
   await pA.getByLabel("Password").fill(password);
   await click(pA, "Sign in");
   await load(pA);
+  await expandMobileSidebar(pA);
   await pA
     .getByText("Paul private queued draft before modal 401")
     .first()
@@ -7315,6 +7322,7 @@ test("modal-detected authentication loss immediately stops Sync and unmounts the
   await pA.getByLabel("Password").fill(password);
   await click(pA, "Sign in");
   await load(pA);
+  await expandMobileSidebar(pA);
   await pA
     .getByText("Paul private queued draft before modal 401")
     .first()
@@ -7333,6 +7341,7 @@ test("modal-detected authentication loss immediately stops Sync and unmounts the
   await pA.getByLabel("Password").fill(password);
   await click(pA, "Sign in");
   await load(pA);
+  await expandMobileSidebar(pA);
   await pA.getByText("Paul secret unsaved queued draft").first().waitFor();
   await pA.getByText("Synced").waitFor();
   assert.deepEqual(recoveredDraftCommits, [heldDraftMutation]);
@@ -7612,6 +7621,7 @@ test("confirmed authentication loss forgets offline user/last identity immediate
     "background_sync",
   ] as const) {
     const tab = await signInTab(ctxA, "paul");
+    await expandMobileSidebar(tab);
     await tab.getByText("Paul private offline-cached note").first().waitFor();
 
     // If testing draft recovery on the final detector pass, enqueue an unsaved edit before auth loss!
@@ -7781,6 +7791,7 @@ test("confirmed authentication loss forgets offline user/last identity immediate
       await recoveryTab.getByLabel("Password").fill(password);
       await click(recoveryTab, "Sign in");
       await load(recoveryTab);
+      await expandMobileSidebar(recoveryTab);
       await recoveryTab
         .getByText("Paul draft preserved across undismissed tab close")
         .first()
@@ -7811,6 +7822,7 @@ test("confirmed authentication loss forgets offline user/last identity immediate
   await newerEditorTab.getByLabel("Password").fill(password);
   await click(newerEditorTab, "Sign in");
   await load(newerEditorTab);
+  await expandMobileSidebar(newerEditorTab);
   await newerEditorTab
     .getByText("Editor newer remembered workspace note")
     .first()
@@ -7839,6 +7851,7 @@ test("confirmed authentication loss forgets offline user/last identity immediate
     });
   });
   await editorOfflineCheck.goto(origin);
+  await expandMobileSidebar(editorOfflineCheck);
   await editorOfflineCheck
     .getByText("Editor newer remembered workspace note")
     .first()

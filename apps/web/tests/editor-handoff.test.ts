@@ -1,4 +1,4 @@
-import { headerAction, pick } from "./picker.ts";
+import { expandMobileSidebar, headerAction, pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -41,6 +41,7 @@ async function createItem(p: Page, body: string, action = "+ New item") {
     await menu.waitFor();
     await menu.getByRole("button", { name: action, exact: true }).click();
   } else {
+    if (action === "+ New item") await expandMobileSidebar(p);
     await click(p, action);
   }
   await input(p).fill(body);

@@ -1,4 +1,4 @@
-import { headerAction, pick } from "./picker.ts";
+import { expandMobileSidebar, headerAction, pick } from "./picker.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
@@ -830,9 +830,24 @@ test("T18b · Item view unified … options menu, popup modals for Move under / 
     ),
   );
 
-  // 390px mobile layout: enlarged editor and modals fit without horizontal overflow.
+  // 390px mobile layout: outline collapses to an accordion showing parent/workspace, enlarged editor and modals fit cleanly.
   await p.setViewportSize({ width: 390, height: 844 });
+  const mobileToggle = p.locator("aside > button.sidebar-mobile-toggle");
+  await mobileToggle.waitFor();
+  assert.equal(await mobileToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await p.locator("aside .sidebar-body").isVisible(), false);
+  await expandMobileSidebar(p);
+  assert.equal(await mobileToggle.getAttribute("aria-expanded"), "true");
   await sidebarRow(p, note).locator("button.title").click();
+  // Active item `note` is a child of `Reference`, so the mobile accordion shows `Reference`.
+  assert.equal(
+    await mobileToggle.locator(".sidebar-mobile-label").textContent(),
+    "Reference",
+  );
+  // Collapsing hides the sidebar body again like an accordion.
+  await mobileToggle.click();
+  assert.equal(await mobileToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await p.locator("aside .sidebar-body").isVisible(), false);
   const mobileHeight = (await editor.boundingBox())!.height;
   assert(
     mobileHeight >= 260,
@@ -1072,6 +1087,10 @@ test("Workspace and Task pickers create, filter, reuse and retain custom choices
   await page.setViewportSize({ width: 390, height: 844 });
   await workspace.click();
   const name = page.getByLabel("Find or create workspace");
+  assert.equal(
+    await name.getAttribute("placeholder"),
+    "Find or create workspace…",
+  );
   await name.fill("Field work");
   await shot("workspace");
   await button(page, "Create “Field work”").click();
@@ -1095,4 +1114,84 @@ test("Workspace and Task pickers create, filter, reuse and retain custom choices
   await page.waitForURL(url);
   await status(page, "Synced");
   assert.equal(await workspace.textContent(), "Personal");
+});
+
+test("mobile outline accordion collapses by default, shows active parent or workspace, and toggles expand/collapse", async (t) => {
+  const { page: p, login, create } = await setup(t);
+  const project = await create("Project");
+  const checklist = await create("Checklist", project);
+  const task = await create("Pack passport", checklist);
+
+  await login("/i/" + project);
+  const toggle = p.locator("aside > button.sidebar-mobile-toggle");
+  const body = p.locator("aside .sidebar-body");
+
+  // Desktop (> 730px): accordion toggle is hidden and sidebar body is visible.
+  assert.equal(await toggle.isVisible(), false);
+  assert.equal(await body.isVisible(), true);
+
+  // Mobile (<= 730px): collapsed by default; editing a root item shows the workspace name and right-end caret.
+  await p.setViewportSize({ width: 390, height: 844 });
+  await toggle.waitFor();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await body.isVisible(), false);
+  assert.equal(
+    await toggle.locator(".sidebar-mobile-label").textContent(),
+    "Personal",
+  );
+
+  const toggleGeometry = await p.evaluate(() => {
+    const btn = document.querySelector("aside > button.sidebar-mobile-toggle")!;
+    const caret = btn.querySelector(".sidebar-mobile-caret")!;
+    const label = btn.querySelector(".sidebar-mobile-label")!;
+    const btnRect = btn.getBoundingClientRect();
+    const caretRect = caret.getBoundingClientRect();
+    const labelRect = label.getBoundingClientRect();
+    return {
+      caretAtRight:
+        caretRect.left > labelRect.left &&
+        btnRect.right - caretRect.right <= 20,
+      docOverflow:
+        document.documentElement.scrollWidth >
+        document.documentElement.clientWidth,
+    };
+  });
+  assert.equal(toggleGeometry.caretAtRight, true);
+  assert.equal(toggleGeometry.docOverflow, false);
+
+  // Expanding toggles accordion open and reveals the outline tree.
+  await toggle.click();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(await body.isVisible(), true);
+
+  // Selecting depth-1 child shows its parent ("Project").
+  await sidebarRow(p, checklist).locator("button.title").click();
+  assert.equal(
+    await toggle.locator(".sidebar-mobile-label").textContent(),
+    "Project",
+  );
+
+  // Selecting depth-2 grandchild shows its immediate parent ("Checklist").
+  await sidebarRow(p, task).locator("button.title").click();
+  assert.equal(
+    await toggle.locator(".sidebar-mobile-label").textContent(),
+    "Checklist",
+  );
+
+  // Selecting root item again switches back to workspace name ("Personal").
+  await sidebarRow(p, project).locator("button.title").click();
+  assert.equal(
+    await toggle.locator(".sidebar-mobile-label").textContent(),
+    "Personal",
+  );
+
+  // Clicking toggle again collapses the accordion.
+  await toggle.click();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await body.isVisible(), false);
+
+  // Resizing back to desktop restores the always-visible sidebar.
+  await p.setViewportSize({ width: 1280, height: 900 });
+  assert.equal(await toggle.isVisible(), false);
+  assert.equal(await body.isVisible(), true);
 });

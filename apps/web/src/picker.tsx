@@ -201,7 +201,11 @@ function PickerPopup<T extends string>({
                 : "Find " + label.toLowerCase()
             }
             aria-controls={id}
-            placeholder={onCreate ? "Find or create…" : "Filter…"}
+            placeholder={
+              onCreate
+                ? "Find or create " + label.toLowerCase() + "…"
+                : "Filter…"
+            }
             value={input}
             onChange={(event) => setInput(event.target.value)}
           />

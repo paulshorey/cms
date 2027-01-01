@@ -11,7 +11,7 @@ import {
 } from "@cms/core/model";
 import type { SortMode } from "@cms/core/order";
 import { fixture } from "./fixture.ts";
-import { headerAction } from "./picker.ts";
+import { expandMobileSidebar, guestSaved, headerAction } from "./picker.ts";
 import { apply, indexTree } from "../src/tree.ts";
 import { treeRows } from "../src/hierarchy.ts";
 import {
@@ -551,6 +551,7 @@ test("T29 · multi-select drag, keyboard multi-move, wrap-children, batch sync a
 
   // 8. Item view: Move children into new item via main … item-options menu (at 390px mobile width too).
   await p.setViewportSize({ width: 390, height: 844 });
+  await expandMobileSidebar(p);
   await p.locator('nav [data-item-id="' + newPmFolder.id + '"] .title').click();
   await p.locator("main button.item-options").click();
   const mainMenu = p.getByRole("dialog", { name: /^Options for / });
@@ -652,7 +653,7 @@ test("T30 · guest/temporary multi-select drag and move children into new item p
     .getByRole("status")
     .filter({ hasText: "Saved in this browser" })
     .waitFor();
-  await p.getByText("Temporary edits: 5 items, 0 files").waitFor();
+  await guestSaved(p, 5, 0);
 
   // Reload offline and confirm hierarchy and order persisted.
   await p.context().setOffline(true);

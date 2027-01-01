@@ -8,6 +8,7 @@
   font-size: 15px;
   --line: #dce3dc;
   --green: #256147;
+  --header-padding: 0.7rem 1.5vw;
 }
 body,
 h1,
@@ -103,6 +104,7 @@ header {
 }
 .app-header {
   position: relative;
+  padding: var(--header-padding);
   flex-wrap: nowrap;
   gap: 0.45rem;
   overflow: hidden;
@@ -194,6 +196,16 @@ aside {
   max-height: calc(100dvh - 58px);
   position: sticky;
   top: 0;
+}
+.sidebar-mobile-toggle {
+  display: none;
+}
+.sidebar-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
 }
 .resize-handle {
   position: relative;
@@ -598,11 +610,14 @@ button.quiet:hover:not(:disabled) {
   color: #154c32;
 }
 @media (max-width: 730px) {
+  :root {
+    --header-padding: 0.5rem 0.6rem;
+  }
   header {
     padding: 0.65rem;
   }
   .app-header {
-    padding: 0.5rem 0.6rem;
+    padding: var(--header-padding);
     gap: 0.35rem;
   }
   .brand {
@@ -634,9 +649,53 @@ button.quiet:hover:not(:disabled) {
   aside {
     position: static;
     max-height: none;
-    padding: 0.55rem 0.65rem;
+    padding: 0;
     border: 0;
     border-bottom: 1px solid var(--line);
+  }
+  .sidebar-mobile-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    width: 100%;
+    min-height: 40px;
+    padding: 0.55rem 0.6rem;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: #263b33;
+    font-size: 0.91rem;
+    font-weight: 550;
+    text-align: left;
+  }
+  .sidebar-mobile-toggle:hover:not(:disabled) {
+    background: #e5ece4;
+  }
+  .sidebar-mobile-toggle:focus-visible {
+    outline-offset: -2px;
+  }
+  .sidebar-mobile-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .sidebar-mobile-caret {
+    flex: none;
+    color: #546e5e;
+    transition: transform 150ms ease;
+  }
+  .sidebar-mobile-toggle[aria-expanded="true"] .sidebar-mobile-caret {
+    transform: rotate(180deg);
+  }
+  aside.mobile-collapsed .sidebar-body {
+    display: none;
+  }
+  aside.mobile-expanded .sidebar-body {
+    padding: 0.45rem 0.6rem 0.55rem;
+    border-top: 1px solid var(--line);
   }
   .sidebar-tree {
     max-height: 30dvh;
@@ -1206,13 +1265,27 @@ button.quiet:hover:not(:disabled) {
   align-items: center;
   justify-content: space-between;
   gap: 0.6rem 1.3rem;
-  padding: 0.85rem 2vw;
+  padding: var(--header-padding);
   background: #fff6de;
   color: #563d0e;
   border-bottom: 1px solid #ead9ac;
   overflow-wrap: anywhere;
   max-height: 45dvh;
   overflow-y: auto;
+}
+.guest-banner-content {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem 1.1rem;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 1.9rem;
+}
+.guest-banner-body {
+  flex: 1 1 20rem;
+  min-width: 0;
 }
 .guest-banner .count {
   font-weight: 650;
@@ -1227,11 +1300,46 @@ button.quiet:hover:not(:disabled) {
   margin: 0.15rem 0 0;
   color: #695326;
 }
+.guest-banner p:first-child {
+  margin-top: 0;
+}
 .guest-banner .actions {
   margin: 0;
 }
 .guest-banner .actions button {
   overflow-wrap: anywhere;
+}
+.guest-banner .guest-banner-dismiss {
+  background: #e5e7e4;
+  border-color: #c9cec8;
+  color: #464e4a;
+}
+.guest-banner .guest-banner-dismiss:hover:not(:disabled) {
+  background: #d7dcd6;
+  border-color: #b7beb6;
+  color: #2f3733;
+}
+.guest-banner-close {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.5rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #695326;
+  opacity: 0.75;
+}
+.guest-banner-close:hover:not(:disabled),
+.guest-banner-close:focus-visible {
+  opacity: 1;
+  background: #ead9ac80;
+  color: #563d0e;
 }
 .transfer summary {
   cursor: pointer;
@@ -1252,19 +1360,31 @@ button.quiet:hover:not(:disabled) {
 }
 @media (max-width: 730px) {
   .guest-banner {
-    padding: 0.6rem 1rem;
+    padding: var(--header-padding);
     gap: 0.4rem;
+  }
+  .guest-banner-content {
+    gap: 0.45rem;
+    padding-right: 0;
+  }
+  .guest-banner-body {
+    flex: 1 1 100%;
+    padding-right: 2rem;
   }
   .guest-banner p {
     font-size: 0.8rem;
     line-height: 1.3;
   }
-  .guest-banner button {
+  .guest-banner .actions button {
     font-size: 0.8rem;
     padding: 0.4rem 0.55rem;
   }
   .guest-banner .actions {
     gap: 0.3rem;
+  }
+  .guest-banner-close {
+    top: 0.35rem;
+    right: 0.35rem;
   }
 }
 
@@ -2103,6 +2223,9 @@ button.quiet:hover:not(:disabled) {
 @media (prefers-reduced-motion: reduce) {
   .toast {
     animation: none;
+  }
+  .sidebar-mobile-caret {
+    transition: none;
   }
 }
 @media (max-width: 730px) {
