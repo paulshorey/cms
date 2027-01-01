@@ -26,7 +26,7 @@ pnpm dev
 [Temporary editing](docs/temporary.md) stores guest notes, files, and links locally in your browser:
 
 - Download a local ZIP backup anytime.
-- Click **Create account** (`/signup`) to provision a new **Personal** workspace and automatically merge your temporary edits into it.
+- Click **Sign up** in the banner (or **Create account** from the account menu or `/signup`) to provision a new **Personal** workspace and automatically merge your temporary edits into it.
 - Click **Sign in** (`/login`) to choose a destination workspace or item and confirm the merge.
 - Use **Forgot password?** on the sign-in screen for operator-verified SMS recovery.
 
@@ -36,7 +36,7 @@ Use the workspace name in the header to switch workspaces. While online, type a 
 
 Under **Details → Task**, choose **Open**, **Done**, or type a custom status such as **Waiting for feedback**. Saved choices stay available throughout the workspace even after the last item using them changes. Only **Done** completes a task. **No task** removes its status and due date.
 
-The global outline sidebar (`<aside>`) stays visible on both **Item** and **Preview** views. It is resizable by dragging the divider between the sidebar and main content (or using `←`/`→`/`Home` with the divider focused), opens expanded with compact indentation per level, and keeps ancestors visible during search.
+The global outline sidebar (`<aside>`) stays visible on both **Item** and **Preview** views. On desktop, it is resizable by dragging the divider between the sidebar and main content (or using `←`/`→`/`Home` with the divider focused), opens expanded with compact indentation per level, and keeps ancestors visible during search. On mobile (`<= 730px`), it collapses by default into an expandable accordion header showing the active item's parent (or the workspace name when editing a root item).
 
 - **Global outline sidebar:**
   - Top bar includes search, **+ New item**, **Drag to order** / **Done dragging**, **Sort workspace** / **Sort this branch**, **Parent branch**, **All items**, **Expand all**, **Collapse all**, and a compact **Shortcuts** popover.

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { chromium, firefox, webkit, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
-import { headerAction } from "./picker.ts";
+import { expandMobileSidebar, guestSaved, headerAction } from "./picker.ts";
 import { compareDates, between, freshDate, sortedTree } from "@cms/core/order";
 import type { Snapshot } from "@cms/core/model";
 import { apply } from "../src/tree.ts";
@@ -428,6 +428,7 @@ test("T23 · Sidebar drag toggle, pointer and keyboard moves, offline replay and
   await synced();
   assert.equal((await snapshot()).rootSort, "name");
   await p.setViewportSize({ width: 390, height: 844 });
+  await expandMobileSidebar(p);
   await shot(p, "sorting-mobile");
 
   const version = (await snapshot()).sortVersion!;
@@ -528,7 +529,7 @@ test("T24 · guest sorting, editing, offline ZIP and sign-in merge", async (t) =
     .getByRole("status")
     .filter({ hasText: "Saved in this browser" })
     .waitFor();
-  await p.getByText("Temporary edits: 4 items, 0 files").waitFor();
+  await guestSaved(p, 4, 0);
   const order = () =>
     p
       .locator("aside nav .row")
@@ -542,7 +543,7 @@ test("T24 · guest sorting, editing, offline ZIP and sign-in merge", async (t) =
   assert.deepEqual(await order(), [a, x, b, d]);
   const [zip] = await Promise.all([
     p.waitForEvent("download"),
-    button(p, "Download backup").click(),
+    button(p, "Download .zip").click(),
   ]);
   const { readArchive } = await import("../server/archive.ts");
   const data = await readArchive(await zip.path(), dir, 32768, async () => {});
@@ -653,6 +654,7 @@ test("T26 · touch nesting and typing in a self-sorting list keep the same edito
   });
   p.setDefaultTimeout(7000);
   await p.goto(origin + "/w/guest");
+  await expandMobileSidebar(p);
   for (const name of ["Apricot", "Melon", "Peach"]) {
     await button(p, "+ New item").click();
     await p.getByLabel("Text", { exact: true }).fill(name);

@@ -20,11 +20,6 @@ If you are reading, organizing, or writing CMS notes—or troubleshooting the UI
 
 Start with [README](README.md), [API Reference](docs/api.md), and [Operations](docs/operations.md).
 
-### Repo workflow
-
-- Independent `pnpm` workspace (`Node 24`, `pnpm 10.28.1`). Keep `Notes` credentials, services, code, and databases separate.
-- Check `git status` and open PRs first. Use a task worktree from the current `main` tip, keep unrelated work intact, and open a ready PR stating verification and limitations. Promote all of reviewed `main` to `prod` by PR.
-
 ### Where changes belong
 
 - **`apps/`** — Deployable entry points. Today this is only `apps/web`, where Express serves the built React shell, same-origin session, `/docs` (plus raw `/docs/skill.md` and `/llms.txt`), and `/api/v1`. The plain `<textarea>` is replaceable; keep durable edits in the sync layer when adding a richer editor.
