@@ -1,3 +1,4 @@
+import { X } from "@phosphor-icons/react";
 import { Picker } from "./picker";
 import {
   useEffect,
@@ -17,6 +18,37 @@ import type { SyncNotification } from "./sync";
 import { toast } from "./toast";
 import { TransferContext } from "./transfer-actions";
 import { itemPath } from "./hierarchy";
+
+const GUEST_BANNER_DISMISSED_UNTIL_KEY = "cms.guestBannerDismissedUntil";
+const GUEST_BANNER_DISMISS_MS = 4 * 60 * 60 * 1000;
+
+function readBannerDismissedUntil(): number {
+  try {
+    const raw = window.localStorage.getItem(GUEST_BANNER_DISMISSED_UNTIL_KEY);
+    if (!raw) return 0;
+    const until = Number(raw);
+    if (Number.isFinite(until) && until > Date.now()) return until;
+    window.localStorage.removeItem(GUEST_BANNER_DISMISSED_UNTIL_KEY);
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+  return 0;
+}
+
+function writeBannerDismissedUntil(until: number) {
+  try {
+    if (until > Date.now()) {
+      window.localStorage.setItem(
+        GUEST_BANNER_DISMISSED_UNTIL_KEY,
+        String(until),
+      );
+    } else {
+      window.localStorage.removeItem(GUEST_BANNER_DISMISSED_UNTIL_KEY);
+    }
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+}
 
 export function Temporary({
   enter,
@@ -71,6 +103,55 @@ export function Temporary({
     if (sync.leader) read(false);
   }, [sync.leader]);
   const [downloading, wait] = useState(false);
+  const [dismissedUntil, setDismissedUntil] = useState<number>(() =>
+    readBannerDismissedUntil(),
+  );
+  const bannerDismissed = dismissedUntil > Date.now();
+  function dismissBanner() {
+    const until = Date.now() + GUEST_BANNER_DISMISS_MS;
+    writeBannerDismissedUntil(until);
+    setDismissedUntil(until);
+  }
+  useEffect(() => {
+    const syncFromStorage = () => {
+      const stored = readBannerDismissedUntil();
+      setDismissedUntil((prev) => {
+        const current = prev > Date.now() ? prev : 0;
+        return stored > current ? stored : current;
+      });
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === GUEST_BANNER_DISMISSED_UNTIL_KEY) {
+        setDismissedUntil(readBannerDismissedUntil());
+      }
+    };
+    const onVisible = () => {
+      if (!document.hidden) syncFromStorage();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", syncFromStorage);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", syncFromStorage);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
+  useEffect(() => {
+    if (!dismissedUntil) return;
+    let timer: number | undefined;
+    const check = () => {
+      const remaining = dismissedUntil - Date.now();
+      if (remaining <= 0) {
+        writeBannerDismissedUntil(0);
+        setDismissedUntil(0);
+        return;
+      }
+      timer = window.setTimeout(check, Math.min(remaining, 2_147_483_647));
+    };
+    check();
+    return () => window.clearTimeout(timer);
+  }, [dismissedUntil]);
   useEffect(() => {
     void sync.start();
     const refresh = () => void sync.sync();
@@ -149,15 +230,17 @@ export function Temporary({
   }
   const createAccount = (
     <button
+      type="button"
       className="primary"
       disabled={warning || sync.protectedChange}
       onClick={() => openAuth("signup")}
     >
-      Create account
+      Sign up
     </button>
   );
   const signIn = (
     <button
+      type="button"
       disabled={warning || sync.protectedChange}
       onClick={() => openAuth("signin")}
     >
@@ -165,8 +248,17 @@ export function Temporary({
     </button>
   );
   const download = (
-    <button disabled={downloading} onClick={() => void backup()}>
-      {downloading ? "Preparing backup…" : "Download backup"}
+    <button type="button" disabled={downloading} onClick={() => void backup()}>
+      {downloading ? "Preparing backup…" : "Download .zip"}
+    </button>
+  );
+  const dismiss = (
+    <button
+      type="button"
+      className="guest-banner-dismiss"
+      onClick={dismissBanner}
+    >
+      Dismiss
     </button>
   );
   const guestStatus =
@@ -220,21 +312,36 @@ export function Temporary({
           </div>
         </section>
       ) : (
-        has && (
-          <section className="guest-banner" aria-label="Temporary edits">
-            <div>
-              <strong>Temporary edits: {counts(set)}</strong>
-              <p>
-                Changes to your notes and files are stored in this browser.
-                Create an account or sign in to sync them across devices, or
-                download a backup.
-              </p>
+        has &&
+        !bannerDismissed && (
+          <section
+            className="guest-banner guest-banner-dismissible"
+            aria-label="Temporary edits"
+          >
+            <div className="guest-banner-content">
+              <div className="guest-banner-body">
+                <p>
+                  ☁️ Your changes are stored in your browser. If you clear your
+                  cache and cookies, they will be lost. Sign in to save your
+                  changes.
+                </p>
+              </div>
+              <div className="actions">
+                {createAccount}
+                {signIn}
+                {download}
+                {dismiss}
+              </div>
             </div>
-            <div className="actions">
-              {createAccount}
-              {signIn}
-              {download}
-            </div>
+            <button
+              type="button"
+              className="guest-banner-close"
+              aria-label="Dismiss banner"
+              title="Dismiss for 4 hours"
+              onClick={dismissBanner}
+            >
+              <X size={15} weight="bold" aria-hidden />
+            </button>
           </section>
         )
       )}

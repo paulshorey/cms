@@ -1,4 +1,10 @@
-import { headerAction, openAccountMenu, pick } from "./picker.ts";
+import {
+  expandMobileSidebar,
+  guestSaved,
+  headerAction,
+  openAccountMenu,
+  pick,
+} from "./picker.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
@@ -134,12 +140,12 @@ test("temporary tree, offline ZIP, rejected login and confirmed nested merge wit
   const task = p.getByLabel("Find or create task");
   await task.fill("Planning");
   await task.press("Enter");
-  await count(p, "1 item, 0 files");
+  await guestSaved(p, 1, 0);
   await p.getByLabel("Number", { exact: true }).fill("0.00");
   await text(p).focus();
   await chooseItemOption(p, "+ Child");
   await attach();
-  await count(p, "2 items, 1 file");
+  await guestSaved(p, 2, 1);
   await chooseItemOption(p, "+ Child");
   await text(p).fill("Flight");
   await chooseItemOption(p, "Link to…");
@@ -149,9 +155,9 @@ test("temporary tree, offline ZIP, rejected login and confirmed nested merge wit
     .click();
   await click(p, "+ New item");
   await text(p).fill("Groceries");
-  await count(p, "4 items, 1 file");
+  await guestSaved(p, 4, 1);
   await p.reload();
-  await count(p, "4 items, 1 file");
+  await guestSaved(p, 4, 1);
   await pick(p, "View", "preview");
   await p.locator(".preview-item").nth(3).waitFor();
   await p
@@ -161,7 +167,7 @@ test("temporary tree, offline ZIP, rejected login and confirmed nested merge wit
   await shot(p, "guest");
   const [download] = await Promise.all([
     p.waitForEvent("download"),
-    click(p, "Download backup"),
+    click(p, "Download .zip"),
   ]);
   const archive = await readArchive(
     await download.path(),
@@ -183,7 +189,7 @@ test("temporary tree, offline ZIP, rejected login and confirmed nested merge wit
   await login(p, "paul", "bad");
   await p.getByText(/Couldn’t sign in/).waitFor();
   await click(p, "Close");
-  await count(p, "4 items, 1 file");
+  await guestSaved(p, 4, 1);
   await login();
   await load(p);
   await count(p, "4 items, 1 file");
@@ -246,7 +252,7 @@ test("first visits share a writer, stale discard checks, failed saves block cros
   const writer = (await text(p).isVisible()) ? p : q,
     reader = writer === p ? q : p;
   await text(writer).fill("Local draft");
-  await count(reader, "1 item, 0 files");
+  await guestSaved(reader, 1, 0);
   await button(reader, "Workspace").click();
   await click(reader, "Discard anonymous content");
   await reader
@@ -257,14 +263,14 @@ test("first visits share a writer, stale discard checks, failed saves block cros
   await reader
     .getByRole("dialog", { name: "Discard anonymous content?" })
     .waitFor({ state: "detached" });
-  await count(reader, "1 item, 0 files");
+  await guestSaved(reader, 1, 0);
   await button(reader, "Workspace").click();
   await click(reader, "Discard anonymous content");
   await chooseItemOption(writer, "+ Child");
   await text(writer).fill("Second");
   await button(reader, "Review updated counts").waitFor();
   await click(reader, "Cancel");
-  await count(reader, "2 items, 0 files");
+  await guestSaved(reader, 2, 0);
   await writer.evaluate(() => {
     const original = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (...args) {
@@ -281,7 +287,7 @@ test("first visits share a writer, stale discard checks, failed saves block cros
   await reader.getByText(/Finish saving temporary edits/).waitFor();
   assert.equal(await text(writer).inputValue(), "Keep failed text");
   await click(writer, "Retry save");
-  await count(writer, "2 items, 0 files");
+  await guestSaved(writer, 2, 0);
   await login(reader);
   await load(reader);
   await count(reader, "2 items, 0 files");
@@ -298,7 +304,7 @@ test("bound sets stay separate after sign-out, review before discard and merge m
   const { p, origin, login, snapshot } = await setup(t);
   await p.goto(origin);
   await text(p).fill("First");
-  await count(p, "1 item, 0 files");
+  await guestSaved(p, 1, 0);
   await login();
   await load(p);
   await count(p, "1 item, 0 files");
@@ -313,7 +319,7 @@ test("bound sets stay separate after sign-out, review before discard and merge m
   await text(p).fill("Second");
   await chooseItemOption(p, "+ Child");
   await text(p).fill("Child");
-  await count(p, "2 items, 0 files");
+  await guestSaved(p, 2, 0);
   await login();
   await load(p);
   await count(p, "2 items, 0 files");
@@ -388,13 +394,13 @@ test("invalid file-only parent can be repaired without text, emptied guest items
   await p.goto(origin);
   await text(p).waitFor();
   await attach("broken.png", "not an image");
-  await count(p, "1 item, 1 file");
+  await guestSaved(p, 1, 1);
   await chooseItemOption(p, "+ Child");
   await text(p).fill("Line item");
   // Also verify clearing text on an existing Temporary item saves cleanly without blocking merge.
   await click(p, "+ New item");
   await text(p).fill("Temporary text");
-  await count(p, "3 items, 1 file");
+  await guestSaved(p, 3, 1);
   await text(p).fill("");
   await p
     .getByRole("status")
@@ -444,7 +450,7 @@ test("guest switch hands off the saved revision and offline file downloads survi
   await p.goto(origin);
   await text(p).fill("Receipts");
   await attach("ticket.txt");
-  await count(p, "1 item, 1 file");
+  await guestSaved(p, 1, 1);
   const q = await context.newPage();
   await q.goto(p.url());
   await click(q, "Continue reading");
@@ -463,7 +469,7 @@ test("guest switch hands off the saved revision and offline file downloads survi
   ]);
   assert.equal(download.suggestedFilename(), "ticket.txt");
   await p.reload();
-  await count(p, "1 item, 1 file");
+  await guestSaved(p, 1, 1);
   await button(p, "Workspace").click();
   await click(p, "Discard anonymous content");
   await click(p, "Discard permanently");
@@ -487,7 +493,7 @@ test("dropped login, staged upload and cleanup acknowledgements recover one merg
   await p.goto(origin);
   await text(p).waitFor();
   await attach();
-  await count(p, "1 item, 1 file");
+  await guestSaved(p, 1, 1);
   await loseResponse(p, "/login$");
   await login();
   await p.getByText(/Couldn’t sign in/).waitFor();
@@ -558,7 +564,7 @@ test("a dropped sign-in acknowledgement cannot bind a later guest revision", asy
   const { p, origin, login, snapshot } = await setup(t);
   await p.goto(origin);
   await text(p).fill("Before sign-in");
-  await count(p, "1 item, 0 files");
+  await guestSaved(p, 1, 0);
   await loseResponse(p, "/login$");
   await login();
   await p.getByText(/Couldn’t sign in/).waitFor();
@@ -574,7 +580,7 @@ test("a dropped sign-in acknowledgement cannot bind a later guest revision", asy
   assert.equal((await snapshot()).items.length, 0);
   await click(p, "Sign out");
   await p.getByRole("link", { name: "Write without signing in" }).click();
-  await count(p, "1 item, 0 files");
+  await guestSaved(p, 1, 0);
   await click(p, "After sign-in was interrupted");
   assert.equal(await text(p).inputValue(), "After sign-in was interrupted");
 });
@@ -583,7 +589,7 @@ test("a rejected registration closes its job before a late registration can arri
   const { p, origin, login, snapshot } = await setup(t);
   await p.goto(origin);
   await text(p).fill("Keep this draft");
-  await count(p, "1 item, 0 files");
+  await guestSaved(p, 1, 0);
   await login();
   await load(p);
   await p.evaluate(() => {
@@ -634,7 +640,7 @@ test("read-only destinations stay disabled and a delayed upload can be cancelled
   await p.goto(origin);
   await text(p).waitFor();
   await attach();
-  await count(p, "1 item, 1 file");
+  await guestSaved(p, 1, 1);
   await login();
   await load(p);
   // Both accounts call their workspace Personal. Require an explicit choice.
@@ -734,11 +740,11 @@ test("six items and two files, image preview, branch ZIP and root order", async 
     ),
   });
   await click(p, "Upload");
-  await count(p, "1 item, 1 file");
+  await guestSaved(p, 1, 1);
   await chooseItemOption(p, "+ Child");
   await text(p).fill("Invoice");
   await attach();
-  await count(p, "2 items, 2 files");
+  await guestSaved(p, 2, 2);
   const [zip] = await Promise.all([
     p.waitForEvent("download"),
     chooseItemOption(p, "Backup branch"),
@@ -752,11 +758,12 @@ test("six items and two files, image preview, branch ZIP and root order", async 
   assert.equal(archive.manifest.scope, "branch");
   assert.equal(archive.manifest.counts.files, 1);
   assert.equal(archive.manifest.counts.items, 1);
+  await expandMobileSidebar(p);
   for (const title of ["A", "B", "C", "D"]) {
     await click(p, "+ New item");
     await text(p).fill(title);
   }
-  await count(p, "6 items, 2 files");
+  await guestSaved(p, 6, 2);
   await shot(p, "mobile");
   await pick(p, "View", "preview");
   await p.waitForFunction(
@@ -790,6 +797,10 @@ test("anonymous workspace picker stays visible and prompts account creation for 
   await workspace.click();
   const input = p.getByLabel("Find or create workspace");
   await input.waitFor();
+  assert.equal(
+    await input.getAttribute("placeholder"),
+    "Find or create workspace…",
+  );
   assert.equal(
     await p.getByRole("option", { name: "Temporary", exact: true }).count(),
     1,
@@ -859,7 +870,7 @@ test("anonymous workspace picker stays visible and prompts account creation for 
   // Once edits exist, the picker includes Discard anonymous content when idle, hides it while typing,
   // and clicking Create “Travel” opens Create account so the guest can sign up and auto-merge.
   await text(p).fill("Draft note");
-  await count(p, "1 item, 0 files");
+  await guestSaved(p, 1, 0);
   await workspace.click();
   await button(p, "Discard anonymous content").waitFor();
   await input.fill("Travel");
@@ -956,14 +967,14 @@ test("single-line header stays unwrapped across viewports, + jot.new adds root i
   // Guest clicking + jot.new from a nested child in a focused branch adds a new item at workspace root.
   await p.setViewportSize({ width: 1280, height: 840 });
   await text(p).fill("Parent folder");
-  await count(p, "1 item, 0 files");
+  await guestSaved(p, 1, 0);
   await chooseItemOption(p, "+ Child");
   await text(p).fill("Nested child");
-  await count(p, "2 items, 0 files");
+  await guestSaved(p, 2, 0);
   await chooseItemOption(p, "Focus branch");
   await jotBtn.click();
   await text(p).fill("Guest root item");
-  await count(p, "3 items, 0 files");
+  await guestSaved(p, 3, 0);
 
   // Guest user menu contains Create account, Sign in, and API docs (and closes on Escape).
   const guestMenu = await openAccountMenu(p);
@@ -1016,4 +1027,189 @@ test("single-line header stays unwrapped across viewports, + jot.new adds root i
   await userMenu.getByRole("link", { name: "API docs", exact: true }).waitFor();
   await p.keyboard.press("Escape");
   await userMenu.waitFor({ state: "detached" });
+});
+
+test("guest banner copy, buttons, header-matched padding, and 4-hour dismissal via Dismiss and X", async (t) => {
+  const { p, origin } = await setup(t);
+  await p.setViewportSize({ width: 1280, height: 840 });
+  await p.goto(origin);
+  await text(p).waitFor();
+  await text(p).fill("Local note");
+  await guestSaved(p, 1, 0);
+
+  const guestBanner = banner(p);
+  assert.equal(
+    await guestBanner.getByText(/Temporary edits:/).count(),
+    0,
+    "Guest banner must not display Temporary edits count heading",
+  );
+  await guestBanner
+    .getByText(
+      "☁️ Your changes are stored in your browser. If you clear your cache and cookies, they will be lost. Sign in to save your changes.",
+      { exact: true },
+    )
+    .waitFor();
+  await guestBanner
+    .getByRole("button", { name: "Sign up", exact: true })
+    .waitFor();
+  await guestBanner
+    .getByRole("button", { name: "Sign in", exact: true })
+    .waitFor();
+  await guestBanner
+    .getByRole("button", { name: "Download .zip", exact: true })
+    .waitFor();
+  await guestBanner
+    .getByRole("button", { name: "Dismiss", exact: true })
+    .waitFor();
+  await guestBanner
+    .getByRole("button", { name: "Dismiss banner", exact: true })
+    .waitFor();
+  assert.equal(
+    await guestBanner
+      .getByRole("button", { name: "Create account", exact: true })
+      .count(),
+    0,
+  );
+  assert.equal(
+    await guestBanner
+      .getByRole("button", { name: "Download backup", exact: true })
+      .count(),
+    0,
+  );
+
+  // Verify padding matches .app-header and floating X never overlaps text or buttons across viewports.
+  for (const width of [1440, 1280, 900, 390, 320]) {
+    await p.setViewportSize({ width, height: 840 });
+    const layout = await p.evaluate(() => {
+      const header = document.querySelector("header.app-header")!;
+      const b = document.querySelector("section.guest-banner")!;
+      const close = b.querySelector(".guest-banner-close")!;
+      const body = b.querySelector(".guest-banner-body p")!;
+      const actions = b.querySelector(".actions")!;
+      const dismissBtn = b.querySelector(".guest-banner-dismiss")!;
+      const hStyle = getComputedStyle(header);
+      const bStyle = getComputedStyle(b);
+      const cRect = close.getBoundingClientRect();
+      const bRect = b.getBoundingClientRect();
+      const bodyRect = body.getBoundingClientRect();
+      const actRect = actions.getBoundingClientRect();
+      return {
+        headerPadding: hStyle.padding,
+        bannerPadding: bStyle.padding,
+        closeTopRight:
+          cRect.top >= bRect.top &&
+          cRect.right <= bRect.right &&
+          cRect.top - bRect.top <= 16 &&
+          bRect.right - cRect.right <= 16,
+        overlapsBody:
+          bodyRect.left < cRect.right &&
+          bodyRect.right > cRect.left &&
+          bodyRect.top < cRect.bottom &&
+          bodyRect.bottom > cRect.top,
+        overlapsActions:
+          actRect.left < cRect.right &&
+          actRect.right > cRect.left &&
+          actRect.top < cRect.bottom &&
+          actRect.bottom > cRect.top,
+        dismissBg: getComputedStyle(dismissBtn).backgroundColor,
+        docOverflow:
+          document.documentElement.scrollWidth >
+          document.documentElement.clientWidth,
+      };
+    });
+    assert.equal(
+      layout.bannerPadding,
+      layout.headerPadding,
+      `guest-banner padding should match app-header at ${width}px`,
+    );
+    assert.equal(
+      layout.closeTopRight,
+      true,
+      `floating X should sit in top-right corner at ${width}px`,
+    );
+    assert.equal(
+      layout.overlapsBody,
+      false,
+      `floating X must not overlap banner text at ${width}px`,
+    );
+    assert.equal(
+      layout.overlapsActions,
+      false,
+      `floating X must not overlap banner actions at ${width}px`,
+    );
+    assert.notEqual(layout.dismissBg, "rgb(255, 255, 255)");
+    assert.equal(layout.docOverflow, false, `no overflow at ${width}px`);
+  }
+
+  // Sign up button opens Create account dialog.
+  await p.setViewportSize({ width: 1280, height: 840 });
+  await guestBanner
+    .getByRole("button", { name: "Sign up", exact: true })
+    .click();
+  const signupDialog = p.getByRole("dialog", { name: "Create account" });
+  await signupDialog.waitFor();
+  await p.keyboard.press("Escape");
+  await signupDialog.waitFor({ state: "detached" });
+
+  // Clicking Dismiss hides the banner and stores a ~4-hour expiration that survives reload.
+  const beforeDismiss = Date.now();
+  await guestBanner
+    .getByRole("button", { name: "Dismiss", exact: true })
+    .click();
+  await guestBanner.waitFor({ state: "detached" });
+  const storedUntil = Number(
+    await p.evaluate(() =>
+      localStorage.getItem("cms.guestBannerDismissedUntil"),
+    ),
+  );
+  const fourHoursMs = 4 * 60 * 60 * 1000;
+  assert(
+    storedUntil >= beforeDismiss + fourHoursMs - 5000 &&
+      storedUntil <= beforeDismiss + fourHoursMs + 10000,
+    `Expected ~4 hour dismissal timestamp, got delta ${storedUntil - beforeDismiss}ms`,
+  );
+  await p.reload();
+  await text(p).waitFor();
+  assert.equal(await guestBanner.count(), 0);
+
+  // When the 4-hour expiration elapses, the banner shows up again.
+  await p.evaluate(() =>
+    localStorage.setItem(
+      "cms.guestBannerDismissedUntil",
+      String(Date.now() - 1000),
+    ),
+  );
+  await p.reload();
+  await guestBanner.waitFor();
+
+  // Clicking the floating X icon also dismisses the banner for 4 hours and survives reload.
+  const beforeClose = Date.now();
+  await guestBanner
+    .getByRole("button", { name: "Dismiss banner", exact: true })
+    .click();
+  await guestBanner.waitFor({ state: "detached" });
+  const storedAfterX = Number(
+    await p.evaluate(() =>
+      localStorage.getItem("cms.guestBannerDismissedUntil"),
+    ),
+  );
+  assert(
+    storedAfterX >= beforeClose + fourHoursMs - 5000 &&
+      storedAfterX <= beforeClose + fourHoursMs + 10000,
+    `Expected ~4 hour dismissal timestamp after X click, got delta ${storedAfterX - beforeClose}ms`,
+  );
+  await p.reload();
+  await text(p).waitFor();
+  assert.equal(await guestBanner.count(), 0);
+
+  // A short expiration re-shows the banner automatically while the tab stays open.
+  await p.evaluate(() =>
+    localStorage.setItem(
+      "cms.guestBannerDismissedUntil",
+      String(Date.now() + 250),
+    ),
+  );
+  await p.reload();
+  await text(p).waitFor();
+  await guestBanner.waitFor({ timeout: 3000 });
 });

@@ -9,6 +9,7 @@ import {
   type SetStateAction,
 } from "react";
 import {
+  CaretDown,
   DotsSixVertical,
   DotsThree,
   Keyboard,
@@ -406,6 +407,8 @@ export function Sidebar({
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<string | undefined>(undefined);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [mobileExpanded, setMobileExpanded] = useState(false);
+  const sidebarBodyId = useId();
   const shortcutsBtnRef = useRef<HTMLButtonElement>(null);
 
   const rows = treeRows(tree, branchRoot, collapsed, search);
@@ -482,7 +485,7 @@ export function Sidebar({
     } else if (rowBox.bottom > box.bottom) {
       list.scrollTop += rowBox.bottom - box.bottom;
     }
-  }, [activeId, draftId, searchActive]);
+  }, [activeId, draftId, searchActive, mobileExpanded]);
 
   const latestRef = useRef({
     rows,
@@ -616,284 +619,325 @@ export function Sidebar({
   const canGoParentBranch = !sync.failed && parentBranchTarget !== null;
   const canShowAllItems = !sync.failed && (!!branchRoot || searchActive);
   const currentSortMode = tree.modes.get(branchItem?.id ?? null) ?? defaultSort;
+  const activeParentItem = activeItem?.parentId
+    ? tree.visible.get(activeItem.parentId)
+    : undefined;
+  const mobileHeading = activeItem
+    ? activeParentItem
+      ? title(tree, activeParentItem)
+      : sync.space.name
+    : branchItem
+      ? title(tree, branchItem)
+      : sync.space.name;
+  const asideClass = [
+    dragMode ? "drag-mode" : "",
+    mobileExpanded ? "mobile-expanded" : "mobile-collapsed",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
-    <aside className={dragMode ? "drag-mode" : undefined}>
-      <div className="sidebar-top">
-        <div className="sidebar-search-row">
-          <input
-            type="search"
-            placeholder="Search items"
-            aria-label="Search items"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <button
-            type="button"
-            className="primary sidebar-new"
-            disabled={!editing}
-            onClick={() => onAdd(branchRoot ?? null, false)}
-          >
-            + New item
-          </button>
-        </div>
-        <div
-          className="sidebar-toolbar"
-          role="toolbar"
-          aria-label="Outline controls"
-        >
-          <button
-            type="button"
-            className={"sidebar-btn" + (dragMode ? " active-toggle" : "")}
-            aria-pressed={dragMode}
-            disabled={!editing}
-            title={
-              dragMode
-                ? "Hide drag handles and checkboxes"
-                : "Show drag handles and checkboxes to reorder or move items"
-            }
-            onClick={() => setDragMode((v) => !v)}
-          >
-            <DotsSixVertical size={13} weight="bold" aria-hidden />
-            {dragMode ? "Done dragging" : "Drag to order"}
-          </button>
-          <button
-            type="button"
-            className="sidebar-btn sort-trigger"
-            disabled={!editing || !!(branchRoot && !branchItem)}
-            aria-haspopup="dialog"
-            aria-label={branchItem ? "Sort this branch" : "Sort workspace"}
-            title={
-              (branchItem ? "Sort this branch" : "Sort workspace") +
-              " · " +
-              sortLabel(currentSortMode)
-            }
-            onClick={(e) =>
-              onOpenSortMenu({
-                id: branchItem?.id ?? null,
-                anchor: e.currentTarget,
-              })
-            }
-          >
-            <SortAscending size={13} aria-hidden />
-            {sortLabel(currentSortMode)}
-          </button>
-          <button
-            type="button"
-            className="sidebar-btn"
-            disabled={!canGoParentBranch}
-            title="Move up to the parent branch"
-            onClick={() => {
-              if (parentBranchTarget) onFocusBranch(parentBranchTarget);
-            }}
-          >
-            Parent branch
-          </button>
-          <button
-            type="button"
-            className="sidebar-btn"
-            disabled={!canShowAllItems}
-            title="Show all items in this workspace"
-            onClick={() => {
-              setSearch("");
-              onFocusBranch(undefined);
-            }}
-          >
-            All items
-          </button>
-          <button
-            type="button"
-            className="sidebar-btn"
-            disabled={!collapsed.size}
-            onClick={() => {
-              setSearch("");
-              setCollapsed(new Set());
-            }}
-          >
-            Expand all
-          </button>
-          <button
-            type="button"
-            className="sidebar-btn"
-            onClick={() => {
-              setSearch("");
-              setCollapsed(
-                new Set(
-                  [...tree.children.keys()].filter((k): k is string => !!k),
-                ),
-              );
-            }}
-          >
-            Collapse all
-          </button>
-          <button
-            ref={shortcutsBtnRef}
-            type="button"
-            className="sidebar-btn"
-            aria-haspopup="dialog"
-            aria-expanded={showShortcuts}
-            title="Keyboard shortcuts and editing tips"
-            onClick={() => setShowShortcuts((v) => !v)}
-          >
-            <Keyboard size={13} aria-hidden />
-            Shortcuts
-          </button>
-        </div>
-        {showShortcuts && shortcutsBtnRef.current && (
-          <MenuPopup
-            open
-            disableTransition
-            anchorElement={shortcutsBtnRef.current}
-            placement={["bottom-start", "bottom-end", "top-start", "top-end"]}
-            offset={6}
-            onClose={() => setShowShortcuts(false)}
-            className="sort-popup"
-          >
-            <div
-              className="shortcuts-panel"
-              role="dialog"
-              aria-label="Shortcuts"
+    <aside className={asideClass}>
+      <button
+        type="button"
+        className="sidebar-mobile-toggle"
+        aria-label={"Outline: " + mobileHeading}
+        aria-expanded={mobileExpanded}
+        aria-controls={sidebarBodyId}
+        onClick={() =>
+          setMobileExpanded((open) => {
+            if (open) setShowShortcuts(false);
+            return !open;
+          })
+        }
+      >
+        <span className="sidebar-mobile-label" title={mobileHeading}>
+          {mobileHeading}
+        </span>
+        <CaretDown
+          size={16}
+          weight="bold"
+          className="sidebar-mobile-caret"
+          aria-hidden
+        />
+      </button>
+      <div id={sidebarBodyId} className="sidebar-body">
+        <div className="sidebar-top">
+          <div className="sidebar-search-row">
+            <input
+              type="search"
+              placeholder="Search items"
+              aria-label="Search items"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            <button
+              type="button"
+              className="primary sidebar-new"
+              disabled={!editing}
+              onClick={() => onAdd(branchRoot ?? null, false)}
             >
-              <strong>Shortcuts &amp; tips</strong>
-              <ul>
-                <li>
-                  <strong>Sidebar edit:</strong> Click an item once to select,
-                  click a second time to edit its first line inline (body below
-                  stays safe; auto-saves). Press <kbd>Enter</kbd> or{" "}
-                  <kbd>Esc</kbd> to finish.
-                </li>
-                <li>
-                  <strong>Preview edit:</strong> Click any item text once to
-                  edit; click <strong>Save</strong> to close.
-                </li>
-                <li>
-                  <strong>Navigate rows:</strong> <kbd>Alt</kbd> + <kbd>↑</kbd>/
-                  <kbd>↓</kbd> moves between inline editors.
-                </li>
-                <li>
-                  <strong>Quick add:</strong> <kbd>Cmd/Ctrl</kbd> +{" "}
-                  <kbd>Enter</kbd> adds a sibling (<kbd>+ Shift</kbd> for a
-                  child). In Preview and Item view, <kbd>Enter</kbd> inserts a
-                  newline.
-                </li>
-                <li>
-                  <strong>Reorder &amp; multi-move:</strong> Toggle{" "}
-                  <strong>Drag to order</strong> to reveal handles and
-                  checkboxes (<kbd>Shift</kbd>+click for a range). Drop on a
-                  row’s center to nest or edges to place before/after.
-                </li>
-                <li>
-                  <strong>Keyboard move:</strong> Press <kbd>Space</kbd> on a
-                  drag handle (<kbd>↑</kbd>/<kbd>↓</kbd> row, <kbd>←</kbd>/
-                  <kbd>→</kbd> placement, <kbd>Home</kbd> root, <kbd>Enter</kbd>{" "}
-                  drop, <kbd>Esc</kbd> cancel).
-                </li>
-              </ul>
-            </div>
-          </MenuPopup>
-        )}
-        {branchRoot && (
-          <div className="branch-bar">
-            <small title={branchItem ? title(tree, branchItem) : undefined}>
-              Branch:{" "}
-              <strong>
-                {branchItem ? title(tree, branchItem) : "Unavailable"}
-              </strong>
-            </small>
+              + New item
+            </button>
+          </div>
+          <div
+            className="sidebar-toolbar"
+            role="toolbar"
+            aria-label="Outline controls"
+          >
+            <button
+              type="button"
+              className={"sidebar-btn" + (dragMode ? " active-toggle" : "")}
+              aria-pressed={dragMode}
+              disabled={!editing}
+              title={
+                dragMode
+                  ? "Hide drag handles and checkboxes"
+                  : "Show drag handles and checkboxes to reorder or move items"
+              }
+              onClick={() => setDragMode((v) => !v)}
+            >
+              <DotsSixVertical size={13} weight="bold" aria-hidden />
+              {dragMode ? "Done dragging" : "Drag to order"}
+            </button>
+            <button
+              type="button"
+              className="sidebar-btn sort-trigger"
+              disabled={!editing || !!(branchRoot && !branchItem)}
+              aria-haspopup="dialog"
+              aria-label={branchItem ? "Sort this branch" : "Sort workspace"}
+              title={
+                (branchItem ? "Sort this branch" : "Sort workspace") +
+                " · " +
+                sortLabel(currentSortMode)
+              }
+              onClick={(e) =>
+                onOpenSortMenu({
+                  id: branchItem?.id ?? null,
+                  anchor: e.currentTarget,
+                })
+              }
+            >
+              <SortAscending size={13} aria-hidden />
+              {sortLabel(currentSortMode)}
+            </button>
             <button
               type="button"
               className="sidebar-btn"
-              onClick={() => onFocusBranch(undefined)}
+              disabled={!canGoParentBranch}
+              title="Move up to the parent branch"
+              onClick={() => {
+                if (parentBranchTarget) onFocusBranch(parentBranchTarget);
+              }}
             >
-              Show all
+              Parent branch
+            </button>
+            <button
+              type="button"
+              className="sidebar-btn"
+              disabled={!canShowAllItems}
+              title="Show all items in this workspace"
+              onClick={() => {
+                setSearch("");
+                onFocusBranch(undefined);
+              }}
+            >
+              All items
+            </button>
+            <button
+              type="button"
+              className="sidebar-btn"
+              disabled={!collapsed.size}
+              onClick={() => {
+                setSearch("");
+                setCollapsed(new Set());
+              }}
+            >
+              Expand all
+            </button>
+            <button
+              type="button"
+              className="sidebar-btn"
+              onClick={() => {
+                setSearch("");
+                setCollapsed(
+                  new Set(
+                    [...tree.children.keys()].filter((k): k is string => !!k),
+                  ),
+                );
+              }}
+            >
+              Collapse all
+            </button>
+            <button
+              ref={shortcutsBtnRef}
+              type="button"
+              className="sidebar-btn"
+              aria-haspopup="dialog"
+              aria-expanded={showShortcuts}
+              title="Keyboard shortcuts and editing tips"
+              onClick={() => setShowShortcuts((v) => !v)}
+            >
+              <Keyboard size={13} aria-hidden />
+              Shortcuts
             </button>
           </div>
-        )}
-        {dragMode && visibleSelected.size > 0 && (
-          <div
-            className="selection-bar"
-            role="region"
-            aria-label="Selected items"
-          >
-            <span>
-              <strong>{visibleSelected.size} selected</strong>
-              {topSelected.length !== visibleSelected.size && (
-                <small>
-                  {" "}
-                  ({topSelected.length}{" "}
-                  {topSelected.length === 1 ? "branch" : "branches"})
-                </small>
-              )}
-            </span>
-            <div className="selection-actions">
+          {showShortcuts && shortcutsBtnRef.current && (
+            <MenuPopup
+              open
+              disableTransition
+              anchorElement={shortcutsBtnRef.current}
+              placement={["bottom-start", "bottom-end", "top-start", "top-end"]}
+              offset={6}
+              onClose={() => setShowShortcuts(false)}
+              className="sort-popup"
+            >
+              <div
+                className="shortcuts-panel"
+                role="dialog"
+                aria-label="Shortcuts"
+              >
+                <strong>Shortcuts &amp; tips</strong>
+                <ul>
+                  <li>
+                    <strong>Sidebar edit:</strong> Click an item once to select,
+                    click a second time to edit its first line inline (body
+                    below stays safe; auto-saves). Press <kbd>Enter</kbd> or{" "}
+                    <kbd>Esc</kbd> to finish.
+                  </li>
+                  <li>
+                    <strong>Preview edit:</strong> Click any item text once to
+                    edit; click <strong>Save</strong> to close.
+                  </li>
+                  <li>
+                    <strong>Navigate rows:</strong> <kbd>Alt</kbd> +{" "}
+                    <kbd>↑</kbd>/<kbd>↓</kbd> moves between inline editors.
+                  </li>
+                  <li>
+                    <strong>Quick add:</strong> <kbd>Cmd/Ctrl</kbd> +{" "}
+                    <kbd>Enter</kbd> adds a sibling (<kbd>+ Shift</kbd> for a
+                    child). In Preview and Item view, <kbd>Enter</kbd> inserts a
+                    newline.
+                  </li>
+                  <li>
+                    <strong>Reorder &amp; multi-move:</strong> Toggle{" "}
+                    <strong>Drag to order</strong> to reveal handles and
+                    checkboxes (<kbd>Shift</kbd>+click for a range). Drop on a
+                    row’s center to nest or edges to place before/after.
+                  </li>
+                  <li>
+                    <strong>Keyboard move:</strong> Press <kbd>Space</kbd> on a
+                    drag handle (<kbd>↑</kbd>/<kbd>↓</kbd> row, <kbd>←</kbd>/
+                    <kbd>→</kbd> placement, <kbd>Home</kbd> root,{" "}
+                    <kbd>Enter</kbd> drop, <kbd>Esc</kbd> cancel).
+                  </li>
+                </ul>
+              </div>
+            </MenuPopup>
+          )}
+          {branchRoot && (
+            <div className="branch-bar">
+              <small title={branchItem ? title(tree, branchItem) : undefined}>
+                Branch:{" "}
+                <strong>
+                  {branchItem ? title(tree, branchItem) : "Unavailable"}
+                </strong>
+              </small>
               <button
                 type="button"
-                className="primary"
-                disabled={!editing || !topSelected.length}
-                onClick={() => onGroupSelected(topSelected, clearSelection)}
+                className="sidebar-btn"
+                onClick={() => onFocusBranch(undefined)}
               >
-                Group into new item…
-              </button>
-              <button type="button" onClick={clearSelection}>
-                Clear
+                Show all
               </button>
             </div>
-          </div>
+          )}
+          {dragMode && visibleSelected.size > 0 && (
+            <div
+              className="selection-bar"
+              role="region"
+              aria-label="Selected items"
+            >
+              <span>
+                <strong>{visibleSelected.size} selected</strong>
+                {topSelected.length !== visibleSelected.size && (
+                  <small>
+                    {" "}
+                    ({topSelected.length}{" "}
+                    {topSelected.length === 1 ? "branch" : "branches"})
+                  </small>
+                )}
+              </span>
+              <div className="selection-actions">
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={!editing || !topSelected.length}
+                  onClick={() => onGroupSelected(topSelected, clearSelection)}
+                >
+                  Group into new item…
+                </button>
+                <button type="button" onClick={clearSelection}>
+                  Clear
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {branchRoot && !branchItem ? (
+          <p className="sidebar-empty">
+            Item unavailable. Choose All items to view the workspace.
+          </p>
+        ) : (
+          <nav
+            ref={canvas}
+            aria-label="Outline"
+            className={
+              rows.length > 300 ? "sidebar-tree long-tree" : "sidebar-tree"
+            }
+            {...handlers}
+          >
+            {rows.map(({ item: i, depth }) => {
+              const hasKids = !!tree.children.get(i.id)?.length;
+              const expanded = searchActive || !collapsed.has(i.id);
+              const itemName = i.id === draftId ? "new item" : title(tree, i);
+              return (
+                <SidebarRow
+                  key={i.id}
+                  item={i}
+                  depth={depth}
+                  name={itemName}
+                  active={i.id === activeId}
+                  armed={i.id === armedSidebarId && i.id === activeId}
+                  inlineEditing={editingSidebarId === i.id}
+                  fresh={i.id === draftId}
+                  disabled={!editing || restoring.has(i.id)}
+                  syncFailed={sync.failed}
+                  pending={pending.has(i.id)}
+                  dragMode={dragMode}
+                  selected={visibleSelected.has(i.id)}
+                  hasChildren={hasKids}
+                  expanded={expanded}
+                  searchActive={searchActive}
+                  isBranchRoot={branchRoot === i.id}
+                  drop={indicator(i.id)}
+                  mode={tree.modes.get(i.id) ?? defaultSort}
+                  actions={rowActions.current}
+                />
+              );
+            })}
+            {!rows.length && (
+              <p className="sidebar-empty">
+                {searchActive ? "No matching items" : "Your outline is empty."}
+              </p>
+            )}
+          </nav>
+        )}
+        {dragMode && editing && (
+          <div className="sidebar-drag-footer">{feedback}</div>
         )}
       </div>
-
-      {branchRoot && !branchItem ? (
-        <p className="sidebar-empty">
-          Item unavailable. Choose All items to view the workspace.
-        </p>
-      ) : (
-        <nav
-          ref={canvas}
-          aria-label="Outline"
-          className={
-            rows.length > 300 ? "sidebar-tree long-tree" : "sidebar-tree"
-          }
-          {...handlers}
-        >
-          {rows.map(({ item: i, depth }) => {
-            const hasKids = !!tree.children.get(i.id)?.length;
-            const expanded = searchActive || !collapsed.has(i.id);
-            const itemName = i.id === draftId ? "new item" : title(tree, i);
-            return (
-              <SidebarRow
-                key={i.id}
-                item={i}
-                depth={depth}
-                name={itemName}
-                active={i.id === activeId}
-                armed={i.id === armedSidebarId && i.id === activeId}
-                inlineEditing={editingSidebarId === i.id}
-                fresh={i.id === draftId}
-                disabled={!editing || restoring.has(i.id)}
-                syncFailed={sync.failed}
-                pending={pending.has(i.id)}
-                dragMode={dragMode}
-                selected={visibleSelected.has(i.id)}
-                hasChildren={hasKids}
-                expanded={expanded}
-                searchActive={searchActive}
-                isBranchRoot={branchRoot === i.id}
-                drop={indicator(i.id)}
-                mode={tree.modes.get(i.id) ?? defaultSort}
-                actions={rowActions.current}
-              />
-            );
-          })}
-          {!rows.length && (
-            <p className="sidebar-empty">
-              {searchActive ? "No matching items" : "Your outline is empty."}
-            </p>
-          )}
-        </nav>
-      )}
-      {dragMode && editing && (
-        <div className="sidebar-drag-footer">{feedback}</div>
-      )}
     </aside>
   );
 }

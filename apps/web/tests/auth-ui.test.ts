@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { test, type TestContext } from "node:test";
 import { chromium, type Page } from "playwright";
 import { fixture } from "./fixture.ts";
-import { headerAction } from "./picker.ts";
+import { expandMobileSidebar, guestSaved, headerAction } from "./picker.ts";
 import type { SmsConfig } from "../server/sms.ts";
 import type { Snapshot } from "@cms/core/model";
 
@@ -156,12 +156,12 @@ test("create account from Temporary automatically creates Personal workspace and
   await p.goto(origin);
   await text(p).waitFor();
   await text(p).fill("Trip");
-  await count(p, "1 item, 0 files");
+  await guestSaved(p, 1, 0);
   await p.getByLabel("Number", { exact: true }).fill("0.00");
   await text(p).focus();
   await chooseItemOption(p, "+ Child");
   await attach(p, "notes.txt", "Itinerary");
-  await count(p, "2 items, 1 file");
+  await guestSaved(p, 2, 1);
   await chooseItemOption(p, "+ Child");
   await text(p).fill("Flight");
   await chooseItemOption(p, "Link to…");
@@ -169,12 +169,13 @@ test("create account from Temporary automatically creates Personal workspace and
     .getByRole("dialog", { name: "Link to" })
     .getByRole("button", { name: "Trip", exact: true })
     .click();
+  await expandMobileSidebar(p);
   await click(p, "+ New item");
   await text(p).fill("Groceries");
-  await count(p, "4 items, 1 file");
+  await guestSaved(p, 4, 1);
 
   // Attempt with taken username first — temporary edits remain intact.
-  await click(p, "Create account");
+  await click(p, "Sign up");
   const dialog = p.getByRole("dialog");
   await dialog.getByText(/4 items, 1 file/).waitFor();
   await dialog.getByLabel("Username").fill("paul");
@@ -220,6 +221,7 @@ test("create account from Temporary automatically creates Personal workspace and
   await p.reload();
   await load(p);
   assert.equal(await banner(p).count(), 0);
+  await expandMobileSidebar(p);
   await click(p, "Trip");
   assert.equal(await text(p).inputValue(), "Trip");
 });
@@ -231,12 +233,12 @@ test("create account auto-merge falls back to banner for invalid file repair and
   await p.goto(origin);
   await text(p).waitFor();
   await attach(p, "broken.png", "not-a-png");
-  await count(p, "1 item, 1 file");
+  await guestSaved(p, 1, 1);
   await chooseItemOption(p, "+ Child");
   await text(p).fill("Line item");
-  await count(p, "2 items, 1 file");
+  await guestSaved(p, 2, 1);
 
-  await click(p, "Create account");
+  await click(p, "Sign up");
   const dialog = p.getByRole("dialog");
   await dialog.getByLabel("Username").fill("repairuser");
   await dialog.getByLabel("Password").fill("pass 1234");
@@ -269,10 +271,10 @@ test("create account auto-merge falls back to banner for invalid file repair and
   await text(p).waitFor();
   await text(p).fill("Recovered note");
   await attach(p, "doc.txt", "Saved bytes");
-  await count(p, "1 item, 1 file");
+  await guestSaved(p, 1, 1);
 
   await loseResponse(p, "/register$");
-  await click(p, "Create account");
+  await click(p, "Sign up");
   const dialog2 = p.getByRole("dialog");
   await dialog2.getByLabel("Username").fill("recoveruser");
   await dialog2.getByLabel("Password").fill("pass 5678");
@@ -295,10 +297,10 @@ test("create account auto-merge falls back to banner for invalid file repair and
   await p.getByRole("link", { name: "Write without signing in" }).click();
   await text(p).waitFor();
   await attach(p, "resume.txt", "Resume bytes");
-  await count(p, "1 item, 1 file");
+  await guestSaved(p, 1, 1);
 
   await loseResponse(p, "/guest/.+/files/");
-  await click(p, "Create account");
+  await click(p, "Sign up");
   const dialog3 = p.getByRole("dialog");
   await dialog3.getByLabel("Username").fill("resumeuser");
   await dialog3.getByLabel("Password").fill("pass 9012");
@@ -320,7 +322,7 @@ test("create account auto-merge falls back to banner for invalid file repair and
   await p.getByRole("link", { name: "Write without signing in" }).click();
   await text(p).waitFor();
   await text(p).fill("Standalone note");
-  await count(p, "1 item, 0 files");
+  await guestSaved(p, 1, 0);
   await p.goto(origin + "/signup");
   await p.getByText(/1 item, 0 files.*moved into it automatically/i).waitFor();
   await p.getByLabel("Username").fill("standaloneuser");
@@ -337,8 +339,8 @@ test("create account auto-merge falls back to banner for invalid file repair and
   await p.getByRole("link", { name: "Write without signing in" }).click();
   await text(p).waitFor();
   await text(p).fill("Manual choice note");
-  await count(p, "1 item, 0 files");
-  await click(p, "Create account");
+  await guestSaved(p, 1, 0);
+  await click(p, "Sign up");
   const dialog4 = p.getByRole("dialog");
   await dialog4.getByLabel("Username").fill("paul");
   await dialog4.getByLabel("Password").fill("pass 2222");
@@ -359,14 +361,14 @@ test("create account auto-merge falls back to banner for invalid file repair and
   await p.getByRole("link", { name: "Write without signing in" }).click();
   await text(p).waitFor();
   await text(p).fill("Guest off note");
-  await count(p, "1 item, 0 files");
+  await guestSaved(p, 1, 0);
   const priorGuestEnv = process.env.CMS_GUEST;
   process.env.CMS_GUEST = "off";
   t.after(() => {
     if (priorGuestEnv === undefined) delete process.env.CMS_GUEST;
     else process.env.CMS_GUEST = priorGuestEnv;
   });
-  await click(p, "Create account");
+  await click(p, "Sign up");
   const dialog5 = p.getByRole("dialog");
   await dialog5.getByLabel("Username").fill("guestoffuser");
   await dialog5.getByLabel("Password").fill("pass 3333");
@@ -552,7 +554,7 @@ test("Sign in / Create account tab switcher works on /login, workspace gate and 
   await p.setViewportSize({ width: 390, height: 840 });
   await text(p).waitFor();
   await text(p).fill("Quick switch note");
-  await count(p, "1 item, 0 files");
+  await guestSaved(p, 1, 0);
   await click(p, "Sign in");
   const dialog = p.getByRole("dialog");
   const overflow = await p.evaluate(() => {
@@ -791,8 +793,8 @@ test("auth form distinguishes server errors and post-registration sign-in failur
   await p.goto(origin);
   await text(p).waitFor();
   await text(p).fill("Keep me");
-  await count(p, "1 item, 0 files");
-  await click(p, "Create account");
+  await guestSaved(p, 1, 0);
+  await click(p, "Sign up");
   const dialog = p.getByRole("dialog");
   let intercepted500 = false;
   await p.route("**/api/v1/me", (route) => {
